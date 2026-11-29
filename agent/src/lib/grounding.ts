@@ -24,7 +24,11 @@ const ROW_ID_PATTERN =
 const CITATION_PATTERN = /\[([a-zA-Z0-9_-]+)\](?!\()/g;
 // $1,234.56 · -$12 · $ 40.00 · $1.2k is not matched (no shorthand in answers).
 const DOLLAR_PATTERN = /-?\$\s?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\$\s?\d+(?:\.\d+)?/g;
-const NUMBER_IN_TEXT = /-?\d[\d,]*(?:\.\d+)?/g;
+// A standalone number inside text ("Coffee for $4.50", "100000"). Digits that
+// are part of a date, time or identifier ("2026-03-02", "14:30", "txn_001")
+// are not figures: counting them let "$2,026" or "$3" pass against a record
+// dated 2026-03-02.
+const NUMBER_IN_TEXT = /(?<![\w.:/-])-?\d[\d,]*(?:\.\d+)?(?![\w:/-]|\.\d)/g;
 const NUMBER_WORDS: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
   seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
@@ -32,11 +36,41 @@ const NUMBER_WORDS: Record<string, number> = {
 const COUNT_PATTERN = new RegExp(
   String.raw`\b(\d{1,5}|${Object.keys(NUMBER_WORDS).join("|")})\s+(?:[A-Za-z'-]+\s+){0,2}?` +
     String.raw`(?:transactions?|purchases?|orders?|trades?|payments?|charges?|deposits?|withdrawals?|` +
-    String.raw`events?|meetings?|appointments?|visits?)\b`,
+    String.raw`events?|meetings?|appointments?|visits?|` +
+    // Advisor book records.
+    String.raw`accounts?|households?|clients?|positions?|holdings?|members?|notes?|emails?|tasks?|proposals?|reviews?)\b`,
   "gi",
 );
 
 export type Evidence = Map<string, Set<number>>;
+
+/**
+ * List sizes each id vouches for (a household's 3 accounts, a result's 12
+ * clients), kept apart from Evidence so a list length can support a count
+ * ("3 accounts") but never a dollar amount ("$3").
+ */
+const listSizes = new WeakMap<Evidence, Map<string, Set<number>>>();
+
+function sizesFor(evidence: Evidence): Map<string, Set<number>> {
+  let sizes = listSizes.get(evidence);
+  if (!sizes) {
+    sizes = new Map();
+    listSizes.set(evidence, sizes);
+  }
+  return sizes;
+}
+
+function arrayLengths(value: unknown, out: Set<number>, deep: boolean): void {
+  if (Array.isArray(value)) {
+    out.add(value.length);
+    if (deep) value.forEach((v) => arrayLengths(v, out, deep));
+  } else if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) {
+      if (Array.isArray(child)) out.add(child.length);
+      if (deep) arrayLengths(child, out, deep);
+    }
+  }
+}
 
 export interface GroundingWarning {
   /** The figure exactly as written in the answer, e.g. "$1,234.56" or "3 transactions". */
@@ -68,6 +102,13 @@ function numbersIn(value: unknown, out: Set<number>): void {
   }
 }
 
+function addSizes(evidence: Evidence, id: string, sizes: Set<number>): void {
+  const all = sizesFor(evidence);
+  const existing = all.get(id) ?? new Set<number>();
+  sizes.forEach((n) => existing.add(n));
+  all.set(id, existing);
+}
+
 function addEvidence(evidence: Evidence, id: string, numbers: Set<number>): void {
   const existing = evidence.get(id) ?? new Set<number>();
   numbers.forEach((n) => existing.add(n));
@@ -95,13 +136,20 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
     const record = value as Record<string, unknown>;
     const scope = new Set<number>();
     numbersIn(record, scope);
+    const scopeSizes = new Set<number>();
+    arrayLengths(record, scopeSizes, false);
     for (const key of [
       "row_id", "result_id", "household_id", "account_id", "position_id",
       "transaction_id", "note_id", "email_id", "event_id", "task_id", "proposal_id", "doc_id",
     ] as const) {
       const id = record[key];
       if (typeof id === "string" && ROW_ID_PATTERN.test(id)) {
-        addEvidence(evidence, id, key === "result_id" ? allNumbers(parsed) : scope);
+        const whole = key === "result_id";
+        addEvidence(evidence, id, whole ? allNumbers(parsed) : scope);
+        const sizes = new Set<number>();
+        if (whole) arrayLengths(parsed, sizes, true);
+        else scopeSizes.forEach((n) => sizes.add(n));
+        addSizes(evidence, id, sizes);
       }
     }
     const samples = record["sample_row_ids"];
@@ -160,7 +208,11 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
     if (amounts.length === 0 && counts.length === 0) continue;
     const citedIds = [...new Set([...sentence.matchAll(CITATION_PATTERN)].map((m) => m[1]!))];
     const pool = new Set<number>();
-    for (const id of citedIds) evidence.get(id)?.forEach((n) => pool.add(n));
+    const sizes = new Set<number>();
+    for (const id of citedIds) {
+      evidence.get(id)?.forEach((n) => pool.add(n));
+      listSizes.get(evidence)?.get(id)?.forEach((n) => sizes.add(n));
+    }
     const flag = (figure: string, kind: GroundingWarning["kind"], supported: boolean) => {
       if (citedIds.length === 0) warnings.push({ figure, kind, sentence, reason: "uncited", citedIds });
       else if (!supported) warnings.push({ figure, kind, sentence, reason: "not_in_source", citedIds });
@@ -171,7 +223,7 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
       flag(figure, "amount", matches(value, pool, !figure.includes(".")));
     }
     for (const { figure, value } of counts) {
-      flag(figure, "count", pool.has(value) || citedIds.length === value);
+      flag(figure, "count", pool.has(value) || sizes.has(value) || citedIds.length === value);
     }
   }
   return warnings;

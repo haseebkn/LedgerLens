@@ -2,7 +2,7 @@ import type { Pool, PoolClient } from "pg";
 import { withTenantContext, type TenantContext } from "../db/client.js";
 import { searchAdvisorNotes, type NoteSearchHit } from "../db/advisor-repo.js";
 import { createResultId } from "../lib/result-id.js";
-import { rememberComputedResult } from "../lib/result-store.js";
+import { getOwnedComputedResult, rememberComputedResult, tenantOwner } from "../lib/result-store.js";
 import { guardPgSql } from "./sql-guard-pg.js";
 
 /**
@@ -157,6 +157,7 @@ export async function findClients(
   const resultId = createResultId("clients", payload);
   rememberComputedResult({
     resultId,
+    owner: tenantOwner(ctx),
     kind: "query",
     sql: sql.trim(),
     params: values,
@@ -332,6 +333,7 @@ export async function getClientActivity(
       const resultId = createResultId("activity", payload);
       rememberComputedResult({
         resultId,
+        owner: tenantOwner(ctx),
         kind: "spend",
         sql: sql.trim(),
         params: values,
@@ -524,6 +526,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
       const resultId = createResultId("review", payload);
       rememberComputedResult({
         resultId,
+        owner: tenantOwner(ctx),
         kind: "query",
         sql: `-- Deterministic portfolio review for ${payload.household_id} (${payload.household_name}) across accounts, positions, and 12m transactions`,
         rows: holdings as unknown as Record<string, unknown>[],
@@ -579,6 +582,7 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
   const resultId = createResultId("pgquery", { sql: guard.sql, rows: limited });
   rememberComputedResult({
     resultId,
+    owner: tenantOwner(ctx),
     kind: "query",
     sql: guard.sql!,
     rows: limited,
@@ -593,6 +597,23 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
 
 /** Resolves an advisor-mode cited record ID under RLS for the UI source drawer. */
 export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: string) {
+  // Computed results (portfolio reviews, client lists, activity totals, SQL
+  // answers) are the citations behind most figures. They live in the
+  // in-process result store, readable only by the tenant that produced them.
+  if (rowId.startsWith("computed_")) {
+    const entry = getOwnedComputedResult(tenantOwner(ctx), rowId);
+    return entry
+      ? {
+          kind: "computed" as const,
+          rowId,
+          resultKind: entry.kind,
+          sql: entry.sql,
+          params: entry.params,
+          rows: entry.rows,
+          summary: entry.summary,
+        }
+      : null;
+  }
   return withTenantContext(
     pool,
     ctx,
@@ -683,6 +704,32 @@ export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: s
               source: "task",
               eventTimestamp: r.due_date ? String(r.due_date) : null,
               summaryText: `${r.title} (${r.status}, ${r.priority} priority)`,
+              payload: r,
+            }
+          : null;
+      }
+      if (rowId.startsWith("pos_")) {
+        const r = (await client.query(`SELECT * FROM positions WHERE position_id = $1 LIMIT 1`, [rowId])).rows[0];
+        return r
+          ? {
+              kind: "source" as const,
+              rowId,
+              source: "position",
+              eventTimestamp: r.as_of_date ? String(r.as_of_date) : null,
+              summaryText: `${r.quantity} ${r.symbol} (${r.asset_class}) worth $${r.market_value}, cost basis $${r.cost_basis}`,
+              payload: r,
+            }
+          : null;
+      }
+      if (rowId.startsWith("evt_")) {
+        const r = (await client.query(`SELECT * FROM calendar_events WHERE event_id = $1 LIMIT 1`, [rowId])).rows[0];
+        return r
+          ? {
+              kind: "source" as const,
+              rowId,
+              source: "calendar",
+              eventTimestamp: r.starts_at ? String(r.starts_at) : null,
+              summaryText: `${r.title}${r.location ? ` at ${r.location}` : ""}`,
               payload: r,
             }
           : null;

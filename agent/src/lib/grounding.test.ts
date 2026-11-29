@@ -107,6 +107,63 @@ describe("count grounding", () => {
   });
 });
 
+describe("dates, times and identifiers are not figures", () => {
+  // One cited transaction: $412.30 on 2026-03-02.
+  const wire = () => extractEvidence(JSON.stringify([
+    { row_id: "txn_001", amount: 412.3, date: "2026-03-02", text: "Wire on 2026-03-02 at 14:30, ref txn_001" },
+  ]));
+
+  it("still accepts the real amount", () => {
+    expect(checkNumericGrounding("The wire was $412.30 [txn_001].", wire())).toEqual([]);
+  });
+
+  it.each(["$2,026", "$2026", "$3.00", "$2", "$14", "$30", "$1"])(
+    "flags %s, which only appears inside a date, time or id",
+    (figure) => {
+      expect(checkNumericGrounding(`The wire was ${figure} [txn_001].`, wire())).toMatchObject([
+        { figure, reason: "not_in_source" },
+      ]);
+    },
+  );
+
+  it("keeps standalone numbers in text, including numeric strings", () => {
+    const e = extractEvidence(JSON.stringify([{ row_id: "acct_1", note: "Rollover of $25,000.00 pending", market_value: "180250.40" }]));
+    expect(checkNumericGrounding("A $25,000.00 rollover is pending [acct_1].", e)).toEqual([]);
+    expect(checkNumericGrounding("The account is worth $180,250.40 [acct_1].", e)).toEqual([]);
+  });
+});
+
+describe("advisor counts", () => {
+  const profile = () => extractEvidence(JSON.stringify({
+    row_id: "hh_nair",
+    name: "Nair household",
+    accounts: [{ row_id: "acct_1" }, { row_id: "acct_2" }, { row_id: "acct_3" }],
+  }));
+  const clients = () => extractEvidence(JSON.stringify({ result_id: "computed_clients_x", client_count: 12, clients: [] }));
+
+  it("flags uncited advisor counts such as 99 accounts", () => {
+    expect(checkNumericGrounding("You have 99 accounts.", profile())).toMatchObject([
+      { figure: "99 accounts", kind: "count", reason: "uncited" },
+    ]);
+    expect(checkNumericGrounding("Priya's 7 households hold MSFT.", profile())).toMatchObject([{ kind: "count" }]);
+  });
+
+  it("accepts a count backed by the cited list's length or a count field", () => {
+    expect(checkNumericGrounding("The Nairs have 3 accounts [hh_nair].", profile())).toEqual([]);
+    expect(checkNumericGrounding("12 clients hold MSFT [computed_clients_x].", clients())).toEqual([]);
+  });
+
+  it("flags a count the cited record does not support", () => {
+    expect(checkNumericGrounding("The Nairs have 4 accounts [hh_nair].", profile())).toMatchObject([
+      { figure: "4 accounts", reason: "not_in_source" },
+    ]);
+  });
+
+  it("never lets a list length support a dollar amount", () => {
+    expect(checkNumericGrounding("The Nairs hold $3 [hh_nair].", profile())).toMatchObject([{ figure: "$3", reason: "not_in_source" }]);
+  });
+});
+
 describe("splitClaims", () => {
   it("keeps a trailing citation with its sentence and does not split on decimals", () => {
     expect(splitClaims("It was $4.50. [plaid_d] Next sentence.")).toEqual(["It was $4.50. [plaid_d] Next sentence."]);
