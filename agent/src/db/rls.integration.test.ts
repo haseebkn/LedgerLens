@@ -241,8 +241,16 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     // 5. query_warehouse over allowlisted views + RLS-scoped source drawer row lookup
     const wh = await queryAdvisorWarehouse(pool, SARAH, "SELECT COUNT(*)::int AS n FROM v_households");
     expect(wh.rows[0]?.["n"]).toBe(36);
-    expect((await getAdvisorRowById(pool, SARAH, "note_chen_tuition"))?.source).toBe("meeting_note");
+    expect(await getAdvisorRowById(pool, SARAH, "note_chen_tuition")).toMatchObject({ source: "meeting_note" });
     expect(await getAdvisorRowById(pool, SARAH, "hh_marcus_anchor")).toBeNull();
+    // Computed results open for the advisor who produced them, and only them.
+    expect(await getAdvisorRowById(pool, SARAH, wh.result_id)).toMatchObject({ kind: "computed", rowId: wh.result_id });
+    expect(await getAdvisorRowById(pool, MARCUS, wh.result_id)).toBeNull();
+    // Position citations resolve under RLS too.
+    const pos = await queryAdvisorWarehouse(pool, SARAH, "SELECT position_id FROM v_positions ORDER BY position_id LIMIT 1");
+    const positionId = String(pos.rows[0]?.["position_id"]);
+    expect(await getAdvisorRowById(pool, SARAH, positionId)).toMatchObject({ source: "position" });
+    expect(await getAdvisorRowById(pool, MARCUS, positionId)).toBeNull();
   });
 
   it("enforces approval-before-writes and records an append-only audit trail (Plan 3.3)", async () => {
@@ -407,7 +415,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(emlResult.document.docId).toMatch(/^email_ing_/);
     expect(emlResult.proposals).toHaveLength(1);
     expect(emlResult.proposals[0]!.sources).toEqual([emlResult.document.docId]);
-    expect((await getAdvisorRowById(pool, SARAH, emlResult.document.docId))?.source).toBe("email");
+    expect(await getAdvisorRowById(pool, SARAH, emlResult.document.docId)).toMatchObject({ source: "email" });
     expect(await getAdvisorRowById(pool, MARCUS, emlResult.document.docId)).toBeNull();
   });
 

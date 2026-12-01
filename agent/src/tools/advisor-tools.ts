@@ -249,7 +249,8 @@ export function makeAdvisorTools(ctx: AdvisorToolContext) {
     name: "query_warehouse",
     description:
       "Runs a read-only Postgres SELECT query against allowlisted advisor views under Row-Level Security and a 5-second timeout. " +
-      `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. Prefer the structured advisor tools first.`,
+      `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. Prefer the structured advisor tools first. ` +
+      "Name count columns after what they count (household_count, account_count) so cited counts can be verified.",
     inputSchema: z
       .object({
         sql: z.string().min(1).describe("Single read-only Postgres SELECT query against allowlisted v_* views."),
