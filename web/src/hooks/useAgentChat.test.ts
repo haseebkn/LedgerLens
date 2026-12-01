@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { buildChatHistory, MAX_MESSAGE_CHARS, useAgentChat, type ChatMessage, type StreamFn } from "./useAgentChat.js";
+import { buildChatHistory, MAX_MESSAGE_CHARS, restoreMessage, useAgentChat, type ChatMessage, type StreamFn } from "./useAgentChat.js";
 import type { AgentStreamEvent } from "financial-context-agent/streaming-types";
 
 async function* fakeStream(events: AgentStreamEvent[]): AsyncGenerator<AgentStreamEvent> {
@@ -20,6 +20,21 @@ const DONE_EVENT: AgentStreamEvent = {
 };
 
 describe("useAgentChat", () => {
+  it("restores citations, warnings, completed traces and proposal cards after a reload", () => {
+    const saved = restoreMessage({role: "assistant", content: "Total $12 [hh_priya].", traceId: "t1", events: [
+      {type: "span_start", traceId: "t1", spanId: "s1", spanType: "llm_call"},
+      {type: "span_end", traceId: "t1", spanId: "s1", spanType: "llm_call", durationMs: 50, isError: false},
+      {type: "citation", traceId: "t1", rowId: "hh_priya", source: "hh"},
+      {type: "citation_warning", traceId: "t1", figure: "$12", sentence: "Total $12.", kind: "amount", reason: "not_in_source", citedIds: ["hh_priya"]},
+      {type: "proposal_created", traceId: "t1", proposal: {proposalId: "prop_1", householdId: "hh_priya", householdName: "Priya",
+        kind: "create_task", status: "approved", summary: "Review", before: {}, after: {}, sources: [], model: "m",
+        traceId: "t1", createdAt: "", decidedAt: "today", decidedBy: "adv_sarah"}},
+      DONE_EVENT,
+    ]}, 1);
+    expect(saved).toMatchObject({content: "Total $12 [hh_priya].", citedRowIds: ["hh_priya"], status: "done",
+      citationWarnings: [{figure: "$12"}], proposals: [{status: "approved"}], spans: [{durationMs: 50, status: "done"}]});
+    expect(restoreMessage({role: "assistant", traceId: null, content: "Legacy message"}, 2).content).toBe("Legacy message");
+  });
   it("appends a user message and a streaming assistant message on send", async () => {
     const streamFn: StreamFn = () => fakeStream([DONE_EVENT]);
     const { result } = renderHook(() => useAgentChat(streamFn));

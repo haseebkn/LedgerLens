@@ -17,6 +17,11 @@ Deliberate real-world mess baked in for testing and evals:
 
 Usage:
     python scripts/seed/generate_advisor_book.py --out .demo/advisor_book/book.json
+
+Add --with-alpaca-fixture to replay the bundled Alpaca paper account's filled
+order into Priya's TFSA. The option reads synthetic captures locally and uses
+no credentials. Current holding IDs stay stable. Historical snapshots use
+dated IDs and are available under v_position_history after seeding Postgres.
 """
 
 from __future__ import annotations
@@ -24,7 +29,9 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from collections import defaultdict
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 DEFAULT_SEED = 20261130
@@ -341,7 +348,73 @@ def _build_anchor_households(end: date) -> tuple[list[dict], list[dict]]:
     return households, members
 
 
-def generate_advisor_book(seed: int = DEFAULT_SEED, end: date = DEFAULT_END) -> dict:
+def _sandbox_fills(accounts: list[dict], start: date, end: date) -> list[dict]:
+    """Replay the paired synthetic Alpaca account and orders captures into one owned account."""
+    raw = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "raw" / "alpaca"
+    account = json.loads((raw / "account/2026-01-01/account_fixture.json").read_text())["raw_payload"]
+    orders = json.loads((raw / "orders/2026-01-01/orders_fixture.json").read_text())["raw_payload"]
+    if account["id"] != "fixture-account-1":
+        raise ValueError("The captured Alpaca paper account has no advisor mapping")
+    target = next((a for a in accounts if a["account_id"] == "acct_priya_tfsa"), None)
+    if target is None or (target["firm_id"], target["advisor_id"], target["household_id"]) != (
+        FIRM_ID, "adv_sarah", "hh_priya_nair",
+    ):
+        raise ValueError("The mapped advisor account does not belong to Priya Nair")
+
+    transactions = []
+    for order in orders:
+        if order["status"] != "filled":
+            continue
+        day = date.fromisoformat(order["filled_at"][:10])
+        if not start <= day <= end:
+            continue
+        quantity = Decimal(order.get("filled_qty", order["qty"]))
+        value = quantity * Decimal(order["filled_avg_price"])
+        sign = {"buy": -1, "sell": 1}[order["side"]]
+        transactions.append({
+            "transaction_id": "txn_alpaca_" + order["id"].replace("-", "_"),
+            "firm_id": target["firm_id"], "advisor_id": target["advisor_id"],
+            "household_id": target["household_id"], "account_id": target["account_id"],
+            "custodian": target["custodian"], "txn_type": order["side"], "symbol": order["symbol"],
+            "quantity": float(quantity), "amount": float(round(sign * value, 2)),
+            "txn_date": day.isoformat(),
+            "description": f"Alpaca paper fixture {account['id']}, filled order {order['id']}",
+        })
+    return transactions
+
+
+def _position_history(positions: list[dict], transactions: list[dict], months: list[date], seed: int) -> list[dict]:
+    # Work backwards from the closing holdings; a given security has one synthetic price per date.
+    rng = random.Random(seed + 5)
+    prices = {symbol: price for symbol, (_, price) in SECURITIES.items()}
+    trades = defaultdict(list)
+    for txn in transactions:
+        if txn["txn_type"] in ("buy", "sell"):
+            delta = txn["quantity"] if txn["txn_type"] == "buy" else -txn["quantity"]
+            trades[(txn["account_id"], txn["symbol"])].append((txn["txn_date"], delta))
+    snapshots = []
+    for start in reversed(months[1:]):
+        day = (start - timedelta(days=1)).isoformat()
+        for symbol, (asset_class, _) in SECURITIES.items():
+            low, high = {"equity": (-0.04, 0.07), "fixed_income": (-0.012, 0.02), "cash": (0, 0.003)}[asset_class]
+            prices[symbol] = round(prices[symbol] / (1 + rng.uniform(low, high)), 4)
+        for pos in positions:
+            fills = trades[(pos["account_id"], pos["symbol"])]
+            qty = pos["quantity"] - sum(delta for trade_date, delta in fills if trade_date > day)
+            if qty <= 0:
+                continue
+            price = prices[pos["symbol"]]
+            snapshots.append({
+                **pos,
+                "position_id": f"{pos['position_id']}_{day.replace('-', '')}",
+                "snapshot_of": pos["position_id"], "as_of_date": day,
+                "quantity": qty, "market_price": price, "market_value": round(price * qty, 2),
+                "cost_basis": round(pos["cost_basis"] * qty / pos["quantity"], 2),
+            })
+    return snapshots
+
+
+def generate_advisor_book(seed: int = DEFAULT_SEED, end: date = DEFAULT_END, *, with_alpaca_fixture: bool = False) -> dict:
     rng_hh = random.Random(seed)
     rng_acct = random.Random(seed + 1)
     rng_txn = random.Random(seed + 2)
@@ -828,6 +901,11 @@ def generate_advisor_book(seed: int = DEFAULT_SEED, end: date = DEFAULT_END) -> 
             }
         )
 
+    # A custom mid-month close must not include scheduled activity after the close.
+    transactions = [t for t in transactions if t["txn_date"] <= end.isoformat()]
+    if with_alpaca_fixture:
+        transactions.extend(_sandbox_fills(accounts, months[0], end))
+    history = _position_history(positions, transactions, months, seed)
     return {
         "meta": {
             "synthetic": True,
@@ -840,7 +918,7 @@ def generate_advisor_book(seed: int = DEFAULT_SEED, end: date = DEFAULT_END) -> 
         "households": households,
         "household_members": members,
         "accounts": accounts,
-        "positions": positions,
+        "positions": positions + history,
         "transactions": transactions,
         "meeting_notes": meeting_notes,
         "emails": emails,
@@ -849,8 +927,8 @@ def generate_advisor_book(seed: int = DEFAULT_SEED, end: date = DEFAULT_END) -> 
     }
 
 
-def write_book(out_path: Path, seed: int = DEFAULT_SEED, end: date = DEFAULT_END) -> dict[str, int]:
-    book = generate_advisor_book(seed=seed, end=end)
+def write_book(out_path: Path, seed: int = DEFAULT_SEED, end: date = DEFAULT_END, *, with_alpaca_fixture: bool = False) -> dict[str, int]:
+    book = generate_advisor_book(seed=seed, end=end, with_alpaca_fixture=with_alpaca_fixture)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(book, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return {
@@ -867,8 +945,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path(".demo/advisor_book/book.json"))
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--end-date", type=date.fromisoformat, default=DEFAULT_END)
+    parser.add_argument("--with-alpaca-fixture", action="store_true", help="Map the offline Alpaca paper fixture to Priya's TFSA")
     args = parser.parse_args()
-    counts = write_book(args.out, seed=args.seed, end=args.end_date)
+    counts = write_book(args.out, seed=args.seed, end=args.end_date, with_alpaca_fixture=args.with_alpaca_fixture)
     print(json.dumps({"out": str(args.out), **counts}))
 
 

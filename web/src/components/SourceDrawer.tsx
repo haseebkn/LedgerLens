@@ -79,6 +79,7 @@ function drawerTitle(rowId: string): string {
   if (source === "Alpaca") return "Alpaca order";
   if (source === "Client") return "Client household";
   if (source === "Account") return "Custodian account";
+  if (source === "Position") return "Portfolio position";
   if (source === "Transaction") return "Account transaction";
   if (source === "Meeting Note") return "Meeting transcript";
   if (source === "Email") return "Client email";
@@ -102,13 +103,24 @@ function keyFields(row: Extract<RowLookup, { kind: "source" }>): [string, unknow
   const p = asRecord(row.payload);
   const pick = (...keys: string[]) => keys.map((k) => p[k]).find((v) => v !== undefined && v !== null && v !== "");
   const fields: [string, unknown][] = [
-    ["Merchant", pick("merchant_name", "name", "merchant")],
+    ["Household", row.source === "household" ? p.name : p.household_id],
+    ["Risk profile", p.risk_profile],
+    ["Account", p.account_id],
+    ["Account type", p.account_type],
+    ["Custodian", p.custodian],
+    ["Merchant", pick("merchant_name", "merchant") ?? (row.source === "plaid" ? p.name : undefined)],
     ["Amount", pick("amount")],
-    ["Date", pick("date", "authorized_date", "start_time_utc", "source_start") ?? row.eventTimestamp],
+    [p.as_of_date ? "As of" : "Date", pick("as_of_date", "date", "authorized_date", "start_time_utc", "source_start") ?? row.eventTimestamp],
     ["Category", pick("category", "personal_finance_category")],
-    ["Title", pick("summary", "symbol")],
+    ["Title", pick("title", "subject", "summary")],
+    ["Symbol", p.symbol],
     ["Side", pick("side")],
     ["Quantity", pick("quantity")],
+    ["Market value", p.market_value],
+    ["Cost basis", p.cost_basis],
+    ["Cash balance", p.cash_balance],
+    ["Status", p.status],
+    ["Priority", p.priority],
   ];
   return fields.filter(([, v]) => v !== undefined && v !== null && v !== "");
 }
@@ -117,14 +129,16 @@ function RowDetails({ row }: { row: RowLookup }) {
   if (row.kind === "computed") {
     return (
       <>
-        <h3 className="source-drawer-subtitle">SQL</h3>
-        <pre className="source-drawer-pre">{row.sql}</pre>
-        {row.params && row.params.length > 0 && (
-          <p className="muted">Parameters: {row.params.map(display).join(", ")}</p>
-        )}
         {row.summary && <FieldList fields={Object.entries(row.summary)} />}
         <h3 className="source-drawer-subtitle">Result ({row.rows.length} rows)</h3>
         <ResultTable rows={row.rows} />
+        <details className="source-drawer-raw">
+          <summary>{row.rowId.startsWith("computed_review_") ? "Calculation details" : "SQL"}</summary>
+          <pre className="source-drawer-pre">{row.sql}</pre>
+          {row.params && row.params.length > 0 && (
+            <p className="muted">Parameters: {row.params.map(display).join(", ")}</p>
+          )}
+        </details>
       </>
     );
   }

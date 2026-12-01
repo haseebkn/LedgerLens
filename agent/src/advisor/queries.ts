@@ -2,13 +2,13 @@ import type { Pool, PoolClient } from "pg";
 import { withTenantContext, type TenantContext } from "../db/client.js";
 import { searchAdvisorNotes, type NoteSearchHit } from "../db/advisor-repo.js";
 import { createResultId } from "../lib/result-id.js";
-import { getOwnedComputedResult, rememberComputedResult, tenantOwner } from "../lib/result-store.js";
+import { readComputedSnapshot, saveComputedSnapshot } from "../db/computed-results.js";
 import { guardPgSql } from "./sql-guard-pg.js";
 
 /**
  * Deterministic, parameterized advisor queries running strictly inside
  * Postgres Row-Level Security (`withTenantContext`). Every aggregate and
- * computed report stores a content-hashed `computed_*` result in result-store
+ * computed report stores a content-hashed `computed_*` result in Postgres
  * so citations open cleanly in the UI source drawer.
  */
 
@@ -97,7 +97,7 @@ export async function findClients(
         household_id,
         ROUND(SUM(market_value)::numeric, 2)::double precision AS holding_value,
         ROUND(SUM(quantity)::numeric, 4)::double precision AS holding_shares
-      FROM positions
+      FROM v_positions
       WHERE ($1::text IS NOT NULL AND UPPER(symbol) = $1)
       GROUP BY household_id
     )
@@ -124,48 +124,47 @@ export async function findClients(
   `;
 
   const values = [holding, minAum, lastReviewBefore, namePattern, limit];
-  const rows = await withTenantContext(
+  return withTenantContext(
     pool,
     ctx,
-    async (client) => (await client.query(sql, values)).rows,
-    { readOnly: true, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
+    async (client) => {
+      const rows = (await client.query(sql, values)).rows;
+      const payload = {
+        filters: { holding, min_aum: minAum, last_review_before: lastReviewBefore, name: params.name ?? null },
+        client_count: rows.length,
+        clients: rows.map((r) => ({
+          row_id: String(r["household_id"]),
+          household_id: String(r["household_id"]),
+          name: String(r["name"]),
+          risk_profile: String(r["risk_profile"]),
+          last_review_date: String(r["last_review_date"]),
+          next_review_date: r["next_review_date"] ? String(r["next_review_date"]) : null,
+          total_aum: round2(Number(r["total_aum"] ?? 0)),
+          account_count: Number(r["account_count"] ?? 0),
+          custodians: (r["custodians"] as string[] | null) ?? [],
+          ...(holding
+            ? {
+                holding_symbol: holding,
+                holding_value: round2(Number(r["holding_value"] ?? 0)),
+                holding_shares: Number(r["holding_shares"] ?? 0),
+              }
+            : {}),
+        })),
+      };
+
+      const resultId = createResultId("clients", payload);
+      await saveComputedSnapshot(client, ctx, resultId, {
+        kind: "query",
+        sql: sql.trim(),
+        params: values,
+        rows: payload.clients as unknown as Record<string, unknown>[],
+        summary: { client_count: payload.client_count, ...payload.filters },
+      });
+
+      return { result_id: resultId, ...payload };
+    },
+    { statementTimeoutMs: 5_000 },
   );
-
-  const payload = {
-    filters: { holding, min_aum: minAum, last_review_before: lastReviewBefore, name: params.name ?? null },
-    client_count: rows.length,
-    clients: rows.map((r) => ({
-      row_id: String(r["household_id"]),
-      household_id: String(r["household_id"]),
-      name: String(r["name"]),
-      risk_profile: String(r["risk_profile"]),
-      last_review_date: String(r["last_review_date"]),
-      next_review_date: r["next_review_date"] ? String(r["next_review_date"]) : null,
-      total_aum: round2(Number(r["total_aum"] ?? 0)),
-      account_count: Number(r["account_count"] ?? 0),
-      custodians: (r["custodians"] as string[] | null) ?? [],
-      ...(holding
-        ? {
-            holding_symbol: holding,
-            holding_value: round2(Number(r["holding_value"] ?? 0)),
-            holding_shares: Number(r["holding_shares"] ?? 0),
-          }
-        : {}),
-    })),
-  };
-
-  const resultId = createResultId("clients", payload);
-  rememberComputedResult({
-    resultId,
-    owner: tenantOwner(ctx),
-    kind: "query",
-    sql: sql.trim(),
-    params: values,
-    rows: payload.clients as unknown as Record<string, unknown>[],
-    summary: { client_count: payload.client_count, ...payload.filters },
-  });
-
-  return { result_id: resultId, ...payload };
 }
 
 export async function getClientProfile(pool: Pool, ctx: TenantContext, clientIdOrName: string) {
@@ -331,9 +330,7 @@ export async function getClientActivity(
       };
 
       const resultId = createResultId("activity", payload);
-      rememberComputedResult({
-        resultId,
-        owner: tenantOwner(ctx),
+      await saveComputedSnapshot(client, ctx, resultId, {
         kind: "spend",
         sql: sql.trim(),
         params: values,
@@ -343,7 +340,7 @@ export async function getClientActivity(
 
       return { result_id: resultId, ...payload };
     },
-    { readOnly: true, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
+    { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
   );
 }
 
@@ -383,7 +380,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
                   market_price::double precision AS market_price,
                   market_value::double precision AS market_value,
                   cost_basis::double precision AS cost_basis
-           FROM positions WHERE household_id = $1 ORDER BY market_value DESC`,
+           FROM v_positions WHERE household_id = $1 ORDER BY market_value DESC`,
           [resolved.householdId],
         ),
         client.query(
@@ -392,7 +389,13 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
              COALESCE(SUM(CASE WHEN txn_type = 'withdrawal' THEN amount ELSE 0 END), 0)::double precision AS withdrawals,
              COALESCE(SUM(CASE WHEN txn_type = 'dividend' THEN amount ELSE 0 END), 0)::double precision AS dividends,
              COUNT(*)::int AS txn_count
-           FROM transactions WHERE household_id = $1`,
+           FROM transactions
+           CROSS JOIN (
+             SELECT MAX(as_of_date) AS as_of FROM accounts WHERE household_id = $1 AND status = 'active'
+           ) period
+           WHERE household_id = $1
+             AND txn_date > period.as_of - INTERVAL '1 year'
+             AND txn_date <= period.as_of`,
           [resolved.householdId],
         ),
         client.query(
@@ -524,9 +527,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
       };
 
       const resultId = createResultId("review", payload);
-      rememberComputedResult({
-        resultId,
-        owner: tenantOwner(ctx),
+      await saveComputedSnapshot(client, ctx, resultId, {
         kind: "query",
         sql: `-- Deterministic portfolio review for ${payload.household_id} (${payload.household_name}) across accounts, positions, and 12m transactions`,
         rows: holdings as unknown as Record<string, unknown>[],
@@ -542,7 +543,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
 
       return { result_id: resultId, ...payload };
     },
-    { readOnly: true, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
+    { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
   );
 }
 
@@ -580,13 +581,11 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
 
   const limited = rows.slice(0, 200);
   const resultId = createResultId("pgquery", { sql: guard.sql, rows: limited });
-  rememberComputedResult({
-    resultId,
-    owner: tenantOwner(ctx),
+  await withTenantContext(pool, ctx, (client) => saveComputedSnapshot(client, ctx, resultId, {
     kind: "query",
     sql: guard.sql!,
     rows: limited,
-  });
+  }), { statementTimeoutMs: 5_000 });
 
   const countUnit = countUnitOf(guard.sql!);
   return {
@@ -614,27 +613,19 @@ export function countUnitOf(sql: string): string | undefined {
 
 /** Resolves an advisor-mode cited record ID under RLS for the UI source drawer. */
 export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: string) {
-  // Computed results (portfolio reviews, client lists, activity totals, SQL
-  // answers) are the citations behind most figures. They live in the
-  // in-process result store, readable only by the tenant that produced them.
-  if (rowId.startsWith("computed_")) {
-    const entry = getOwnedComputedResult(tenantOwner(ctx), rowId);
-    return entry
-      ? {
-          kind: "computed" as const,
-          rowId,
-          resultKind: entry.kind,
-          sql: entry.sql,
-          params: entry.params,
-          rows: entry.rows,
-          summary: entry.summary,
-        }
-      : null;
-  }
   return withTenantContext(
     pool,
     ctx,
     async (client) => {
+      if (rowId.startsWith("computed_")) {
+        const entry = await readComputedSnapshot(client, ctx, rowId);
+        return entry
+          ? {
+              kind: "computed" as const, rowId, resultKind: entry.kind, sql: entry.sql,
+              params: entry.params, rows: entry.rows, summary: entry.summary,
+            }
+          : null;
+      }
       if (rowId.startsWith("hh_")) {
         const r = (await client.query(`SELECT * FROM households WHERE household_id = $1 LIMIT 1`, [rowId])).rows[0];
         return r
@@ -670,7 +661,7 @@ export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: s
       if (rowId.startsWith("email_")) {
         const r = (
           await client.query(
-            `SELECT email_id, household_id, sent_at::text AS sent_at, direction, sender, recipient, subject, body
+            `SELECT email_id, household_id, sent_at::text AS sent_at, drafted_at::text AS drafted_at, direction, sender, recipient, subject, body
              FROM emails WHERE email_id = $1 LIMIT 1`,
             [rowId],
           )
@@ -680,8 +671,8 @@ export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: s
               kind: "source" as const,
               rowId,
               source: "email",
-              eventTimestamp: String(r.sent_at),
-              summaryText: `${r.subject}\nFrom: ${r.sender} → To: ${r.recipient}\n\n${r.body}`,
+              eventTimestamp: String(r.sent_at ?? r.drafted_at),
+              summaryText: `${r.direction === "draft" ? "Unsent draft: " : ""}${r.subject}\nFrom: ${r.sender} → To: ${r.recipient}\n\n${r.body}`,
               payload: r,
             }
           : null;
@@ -766,6 +757,7 @@ export async function getAdvisorRowById(pool: Pool, ctx: TenantContext, rowId: s
       }
       return null;
     },
-    { readOnly: true, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
+    // Drawers use app-table grants even when only the SQL tool has a separate role.
+    { readOnly: true, role: process.env.DB_APP_ROLE ?? "", statementTimeoutMs: 5_000 },
   );
 }

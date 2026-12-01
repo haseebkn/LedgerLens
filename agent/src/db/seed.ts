@@ -37,7 +37,7 @@ export interface AdvisorBookData {
   positions: {
     position_id: string; firm_id: string; advisor_id: string; account_id: string;
     household_id: string; symbol: string; asset_class: string; quantity: number;
-    market_price: number; market_value: number; cost_basis: number; as_of_date: string;
+    market_price: number; market_value: number; cost_basis: number; as_of_date: string; snapshot_of?: string;
   }[];
   transactions: {
     transaction_id: string; firm_id: string; advisor_id: string; account_id: string;
@@ -90,6 +90,15 @@ export async function seedAdvisorBook(pool: Pool, book: AdvisorBookData): Promis
   const noteVecById = new Map(book.meeting_notes.map((n, i) => [n.note_id, toPgVectorLiteral(noteEmbeddings[i]!)]));
   const emailVecById = new Map(book.emails.map((e, i) => [e.email_id, toPgVectorLiteral(emailEmbeddings[i]!)]));
 
+  // A fresh local setup often uses postgres for migrations and bookkeeping.
+  // Drop that administrative identity for the tenant portion of the seed.
+  let seedRole = process.env.DB_APP_ROLE;
+  if (!seedRole) {
+    const current = await pool.query<{ privileged: boolean }>(
+      "SELECT rolsuper OR rolbypassrls AS privileged FROM pg_catalog.pg_roles WHERE rolname = current_user",
+    );
+    if (current.rows[0]?.privileged) seedRole = "ledgerlens_app";
+  }
   // Seed each advisor's rows strictly inside that advisor's RLS context.
   for (const adv of book.advisors) {
     await withTenantContext(pool, { firmId: adv.firm_id, advisorId: adv.advisor_id }, async (client) => {
@@ -143,21 +152,21 @@ export async function seedAdvisorBook(pool: Pool, book: AdvisorBookData): Promis
         );
       }
 
-      for (const p of book.positions.filter((r) => r.advisor_id === adv.advisor_id)) {
-        await client.query(
-          `INSERT INTO positions (
-             position_id, firm_id, advisor_id, account_id, household_id, symbol,
-             asset_class, quantity, market_price, market_value, cost_basis, as_of_date
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-           ON CONFLICT (position_id) DO UPDATE SET
-             quantity = EXCLUDED.quantity, market_price = EXCLUDED.market_price,
-             market_value = EXCLUDED.market_value, cost_basis = EXCLUDED.cost_basis`,
-          [
-            p.position_id, p.firm_id, p.advisor_id, p.account_id, p.household_id, p.symbol,
-            p.asset_class, p.quantity, p.market_price, p.market_value, p.cost_basis, p.as_of_date,
-          ],
-        );
-      }
+      const positions = book.positions.filter((p) => p.advisor_id === adv.advisor_id);
+      await client.query(
+        `INSERT INTO positions (
+           position_id, firm_id, advisor_id, account_id, household_id, symbol,
+           asset_class, quantity, market_price, market_value, cost_basis, as_of_date, snapshot_of
+         )
+         SELECT position_id, firm_id, advisor_id, account_id, household_id, symbol,
+                asset_class, quantity, market_price, market_value, cost_basis, as_of_date, snapshot_of
+         FROM jsonb_populate_recordset(NULL::positions, $1::jsonb)
+         ON CONFLICT (position_id) DO UPDATE SET
+           quantity = EXCLUDED.quantity, market_price = EXCLUDED.market_price,
+           market_value = EXCLUDED.market_value, cost_basis = EXCLUDED.cost_basis,
+           as_of_date = EXCLUDED.as_of_date, snapshot_of = EXCLUDED.snapshot_of`,
+        [JSON.stringify(positions)],
+      );
 
       for (const t of book.transactions.filter((r) => r.advisor_id === adv.advisor_id)) {
         await client.query(
@@ -219,7 +228,7 @@ export async function seedAdvisorBook(pool: Pool, book: AdvisorBookData): Promis
           ],
         );
       }
-    });
+    }, { role: seedRole });
   }
 
   return {

@@ -17,6 +17,9 @@ export interface TenantContext {
   advisorId: string;
 }
 
+// Keep reads scoped when a local operator connects with a maintenance role.
+export const TENANT_FILTER = "firm_id = current_setting('app.firm_id', true) AND advisor_id = current_setting('app.advisor_id', true)";
+
 export interface TenantQueryOptions {
   readOnly?: boolean;
   statementTimeoutMs?: number;
@@ -79,10 +82,17 @@ export async function withTenantContext<T>(
     if (role) {
       await client.query(`SET LOCAL ROLE ${role}`);
     }
-    await client.query("SELECT set_config('app.firm_id', $1, true), set_config('app.advisor_id', $2, true)", [
-      ctx.firmId,
-      ctx.advisorId,
-    ]);
+    // FORCE ROW LEVEL SECURITY still exempts superusers and BYPASSRLS roles.
+    // Check the effective role after SET LOCAL ROLE, on this connection.
+    const context = await client.query<{ enforces_rls: boolean }>(
+      `SELECT set_config('app.firm_id', $1, true), set_config('app.advisor_id', $2, true),
+              NOT (rolsuper OR rolbypassrls) AS enforces_rls
+       FROM pg_catalog.pg_roles WHERE rolname = current_user`,
+      [ctx.firmId, ctx.advisorId],
+    );
+    if (context.rows[0]?.enforces_rls !== true) {
+      throw new Error("Advisor queries require a Postgres role subject to row-level security. Configure DB_APP_ROLE and DB_RO_ROLE.");
+    }
     if (options.statementTimeoutMs && Number.isInteger(options.statementTimeoutMs) && options.statementTimeoutMs > 0) {
       await client.query("SELECT set_config('statement_timeout', $1, true)", [`${options.statementTimeoutMs}ms`]);
     }

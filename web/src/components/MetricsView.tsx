@@ -25,24 +25,46 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub?: s
   );
 }
 
-export function MetricsView() {
+export function MetricsView({ advisorMode = false }: { advisorMode?: boolean }) {
   const [metrics, setMetrics] = useState<AggregateMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [request, setRequest] = useState(0);
+
+  function refresh() {
+    setError(null);
+    setMetrics(null);
+    setRequest((previous) => previous + 1);
+  }
 
   useEffect(() => {
-    apiFetch("/api/metrics")
+    const controller = new AbortController();
+    apiFetch("/api/metrics", { signal: controller.signal })
       .then(async (r) => {
-        if (!r.ok) throw new Error(await errorMessage(r, `${r.status}`));
-        return r.json();
+        if (!r.ok) throw new Error(await errorMessage(r, "Metrics are unavailable right now."));
+        return r.json() as Promise<AggregateMetrics>;
       })
-      .then(setMetrics)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, []);
+      .then((result) => { if (!controller.signal.aborted) setMetrics(result); })
+      .catch((e: unknown) => {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Metrics are unavailable right now.");
+      });
+    return () => controller.abort();
+  }, [request]);
 
-  if (error) return <p className="empty-state">Failed to load metrics: {error}</p>;
+  if (error) return (
+    <div className="empty-state">
+      <p role="alert">{error}</p>
+      <button type="button" className="link-button" onClick={refresh}>Retry</button>
+    </div>
+  );
   if (!metrics) return <p className="empty-state">Loading metrics…</p>;
 
   if (metrics.turns === 0) {
+    if (advisorMode) return (
+      <div className="empty-state">
+        <p role="status">No advisor turns recorded in the last 30 days. Complete a chat turn to see its metrics here.</p>
+        <button type="button" className="link-button" onClick={refresh}>Refresh</button>
+      </div>
+    );
     return (
       <p className="empty-state">
         No agent turns recorded yet. Chat with the agent, then run <code>dbt build</code> to pick up

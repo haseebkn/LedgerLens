@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool } from "pg";
 import { closePool, createPool, withTenantContext } from "./client.js";
+import { saveComputedSnapshot } from "./computed-results.js";
 import { runMigrations } from "./migrate.js";
 import { seedAdvisorBook, type AdvisorBookData } from "./seed.js";
 import { searchAdvisorNotes } from "./advisor-repo.js";
@@ -20,8 +22,14 @@ import {
   listAuditLog,
   listProposals,
   ProposalConflictError,
+  ProposalNotFoundError,
 } from "../advisor/proposals.js";
-import { ingestDocument } from "../advisor/ingest.js";
+import { ingestDocument, type IngestDocumentResult } from "../advisor/ingest.js";
+import { createApp } from "../index.js";
+import { UsageLimiter } from "../lib/usage-limits.js";
+import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
+import { buildTraceRecord } from "../lib/trace-accumulator.js";
+import { beginThreadTurn, createThread, finishThreadTurn, getThread, ThreadBusyError, ThreadNotFoundError } from "./threads.js";
 
 /**
  * Real Postgres + pgvector + Row-Level Security integration suite.
@@ -56,6 +64,108 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
   afterAll(async () => {
     if (pool) await closePool(pool);
+  });
+
+  it("keeps computed citations across connections, isolated per advisor and bounded by age and count", async () => {
+    const reader = createPool(DATABASE_URL!);
+    try {
+      const filter = { name: `snapshot fixture ${randomUUID()}` };
+      const first = await findClients(pool, SARAH, filter);
+      expect(await getAdvisorRowById(reader, SARAH, first.result_id)).toMatchObject({
+        resultKind: "query", rows: [], summary: { client_count: 0 },
+      });
+      expect(await getAdvisorRowById(reader, MARCUS, first.result_id)).toBeNull();
+      // Exercise the policy itself, independently of the application's WHERE clause.
+      const hidden = await withTenantContext(reader, MARCUS, (c) =>
+        c.query("SELECT snapshot FROM advisor_computed_results WHERE result_id = $1", [first.result_id]),
+        { role: APP_ROLE });
+      expect(hidden.rows).toEqual([]);
+
+      const same = await findClients(pool, MARCUS, filter);
+      expect(same.result_id).toBe(first.result_id);
+      await withTenantContext(pool, SARAH, (c) => c.query(
+        "UPDATE advisor_computed_results SET saved_at = now() - interval '2 hours' WHERE result_id = $1",
+        [first.result_id],
+      ), { role: APP_ROLE });
+      expect(await getAdvisorRowById(reader, SARAH, first.result_id)).toBeNull();
+      expect(await getAdvisorRowById(reader, MARCUS, same.result_id)).toMatchObject({ rowId: same.result_id });
+
+      await withTenantContext(pool, SARAH, async (c) => {
+        // Roll back the bulk eviction fixture so neighboring tests keep their citations.
+        await c.query("SAVEPOINT quota_fixture");
+        await c.query(
+          `INSERT INTO advisor_computed_results (firm_id, advisor_id, result_id, snapshot)
+           SELECT $1, $2, 'quota_example_' || i, '{}'::json FROM generate_series(1, 501) i`,
+          [SARAH.firmId, SARAH.advisorId],
+        );
+        await saveComputedSnapshot(c, SARAH, "computed_quota_latest", { kind: "query", sql: "SELECT 1", rows: [] });
+        const retained = await c.query("SELECT result_id FROM advisor_computed_results");
+        expect(retained.rows).toHaveLength(500);
+        expect(retained.rows).toContainEqual({ result_id: "computed_quota_latest" });
+        expect(retained.rows).not.toContainEqual({ result_id: first.result_id });
+        await c.query("ROLLBACK TO SAVEPOINT quota_fixture");
+      }, { role: APP_ROLE });
+    } finally {
+      await closePool(reader);
+    }
+  });
+
+  it("persists one compact trace per turn and only returns it to the owning advisor", async () => {
+    const traceId = randomUUID();
+    const before = await getAdvisorMetrics(pool, SARAH, 1);
+    const trace = buildTraceRecord([{
+      type: "done", traceId, stopReason: "end_turn", totalDurationMs: 420, timeToFirstTokenMs: 150,
+      iterations: 1, repaired: false, usage: {
+        inputTokens: 100, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 50, estimatedCostUsd: 0.001,
+      },
+    }], "Private conversation text");
+    await recordAgentTurn(pool, SARAH, trace);
+    await recordAgentTurn(pool, SARAH, trace);
+    expect(await getAdvisorMetrics(pool, SARAH, 1)).toMatchObject({ turns: before.turns + 1 });
+    const stored = await getAdvisorTrace(pool, SARAH, traceId);
+    expect(stored).toMatchObject({ trace_id: traceId, time_to_first_token_ms: 150 });
+    expect(stored).not.toHaveProperty("question");
+    expect(await getAdvisorTrace(pool, MARCUS, traceId)).toBeNull();
+  });
+
+  it("reopens a completed conversation with its evidence, audit decision and warnings under the owner's tenant", async () => {
+    const thread = await createThread(pool, SARAH);
+    const traceId = randomUUID();
+    const evidence = {id: "tc1", name: "get_client_profile", input: {client_id: "hh_priya_nair"},
+      content: '{"row_id":"hh_priya_nair","total_aum":42}'};
+    const evicted = {id: "tc2", name: "query_warehouse", input: {sql: "SELECT 1"},
+      content: '{"result_id":"computed_missing_snapshot","rows":[{"total":77}]}'};
+    expect(await getThread(pool, MARCUS, thread.id)).toBeNull();
+    await expect(beginThreadTurn(pool, MARCUS, thread.id, randomUUID(), 10, 30_000)).rejects.toBeInstanceOf(ThreadNotFoundError);
+    expect(await beginThreadTurn(pool, SARAH, thread.id, traceId, 10, 30_000)).toEqual([]);
+    await expect(beginThreadTurn(pool, SARAH, thread.id, randomUUID(), 10, 30_000)).rejects.toBeInstanceOf(ThreadBusyError);
+    const proposal = await createProposal(pool, SARAH, {clientId: "hh_priya_nair", kind: "create_task",
+      summary: "Saved thread integration", after: {title: "Review"}, sources: [], model: "fixture", traceId});
+    const warning = {type: "citation_warning", traceId, figure: "$17", kind: "amount", reason: "uncited", sentence: "$17.", citedIds: []} as const;
+    await finishThreadTurn(pool, SARAH, thread.id, traceId, {question: "Review?", answer: "There was $17.",
+      results: [evidence, evicted], events: [{...warning, citedIds: []}, {type: "proposal_created", traceId, proposal}]});
+    await decideProposal(pool, SARAH, {proposalId: proposal.proposalId, decision: "reject", actorId: SARAH.advisorId});
+    const reopened = await getThread(pool, SARAH, thread.id);
+    expect(reopened?.messages[1]).toMatchObject({content: "There was $17.", traceId,
+      events: [warning, {type: "proposal_created", proposal: {status: "rejected", proposalId: proposal.proposalId}}]});
+    expect(reopened?.messages[1]).not.toHaveProperty("results");
+    const nextTrace = randomUUID();
+    const history = await beginThreadTurn(pool, SARAH, thread.id, nextTrace, 12, 30_000);
+    expect(history).toContainEqual({role: "user", content: [{type: "tool_result", tool_use_id: "tc1", content: evidence.content}]});
+    expect(JSON.stringify(history)).not.toContain("computed_missing_snapshot");
+    await finishThreadTurn(pool, SARAH, thread.id, nextTrace);
+    expect((await getThread(pool, SARAH, thread.id))?.messages).toHaveLength(2);
+  });
+
+  it("rejects the administrative connection before tenant work when no safe role is selected", async (test) => {
+    const { rows } = await pool.query<{ name: string; privileged: boolean }>(
+      "SELECT rolname AS name, rolsuper OR rolbypassrls AS privileged FROM pg_catalog.pg_roles WHERE rolname = current_user",
+    );
+    if (!rows[0]?.privileged) return test.skip("The integration connection already enforces RLS");
+    let ran = false;
+    await expect(withTenantContext(pool, SARAH, async () => { ran = true; }, { role: rows[0].name }))
+      .rejects.toThrow("subject to row-level security");
+    expect(ran).toBe(false);
   });
 
   it("enforces Row-Level Security: advisor A never sees advisor B's households or data", async () => {
@@ -253,6 +363,56 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(await getAdvisorRowById(pool, MARCUS, positionId)).toBeNull();
   });
 
+  it("separates current holdings from month-end snapshots and respects the advisor on both", async () => {
+    const current = await findClients(pool, SARAH, { name: "Priya", holding: "MSFT" });
+    expect(current.clients[0]).toMatchObject({ household_id: "hh_priya_nair", holding_shares: 250 });
+    const history = await queryAdvisorWarehouse(pool, SARAH,
+      "SELECT position_id, quantity::int AS shares FROM v_position_history " +
+      "WHERE account_id = 'acct_priya_rrsp' AND symbol = 'MSFT' ORDER BY as_of_date");
+    expect(history.rows).toHaveLength(12);
+    expect(history.rows[9]).toMatchObject({ position_id: "pos_0001_20260930", shares: 150 });
+    expect(history.rows[11]).toMatchObject({ position_id: "pos_0001", shares: 160 });
+    const rowId = String(history.rows[9]!["position_id"]);
+    expect(await getAdvisorRowById(pool, SARAH, rowId)).toMatchObject({ source: "position", rowId });
+    expect(await getAdvisorRowById(pool, MARCUS, rowId)).toBeNull();
+    const other = await queryAdvisorWarehouse(pool, MARCUS,
+      "SELECT position_id FROM v_position_history WHERE account_id = 'acct_priya_rrsp'");
+    expect(other.rows).toEqual([]);
+  });
+
+  it("keeps the opt-in paper fill scoped to the mapped household and outside contribution totals", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    const id = "txn_alpaca_fixture_order_1";
+    const activity = await getClientActivity(pool, SARAH,
+      { clientId: "hh_priya_nair", start: "2026-01-01", end: "2026-02-01" });
+    const fill = activity?.transactions.find(t => t.row_id === id);
+    if (book.transactions.some(t => t.transaction_id === id)) {
+      expect(fill).toMatchObject({ account_id: "acct_priya_tfsa", symbol: "AAPL", txn_type: "buy", amount: -951.25 });
+    }
+    expect(activity?.totals.net_flows).toBe(2000);
+    expect(await getAdvisorRowById(pool, MARCUS, id)).toBeNull();
+  });
+
+  it("limits portfolio-review cash flows to the year ending at the account snapshot", async () => {
+    const transactionId = `txn_history_test_${crypto.randomUUID()}`;
+    const expected = await getClientActivity(pool, SARAH,
+      { clientId: "hh_priya_nair", start: "2025-12-01", end: "2026-12-01" });
+    await withTenantContext(pool, SARAH, c => c.query(
+      `INSERT INTO transactions (transaction_id, firm_id, advisor_id, household_id, account_id,
+         txn_type, amount, txn_date, description, custodian)
+       VALUES ($1, $2, $3, 'hh_priya_nair', 'acct_priya_rrsp', 'contribution', 5000,
+         '2025-11-30', 'Out-of-window test contribution', 'Harbour Clearing')`,
+      [transactionId, SARAH.firmId, SARAH.advisorId]), { role: APP_ROLE });
+    try {
+      const review = await preparePortfolioReview(pool, SARAH, "hh_priya_nair");
+      expect(review?.cash_flows_12m.contributions).toBe(expected!.totals.contributions);
+      expect(review?.cash_flows_12m.transaction_count).toBe(expected!.totals.transaction_count);
+    } finally {
+      await withTenantContext(pool, SARAH, c => c.query(
+        "DELETE FROM transactions WHERE transaction_id = $1", [transactionId]), { role: APP_ROLE });
+    }
+  });
+
   it("enforces approval-before-writes and records an append-only audit trail (Plan 3.3)", async () => {
     // Creating a CRM update proposal must NOT modify households until approved.
     const prop = await createProposal(pool, SARAH, {
@@ -314,6 +474,96 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const audit = await listAuditLog(pool, SARAH, 20);
     expect(audit.some((a) => a.auditId === approved.auditEntry.auditId)).toBe(true);
     expect(audit.some((a) => a.auditId === rejected.auditEntry.auditId)).toBe(true);
+  });
+
+  it("keeps competing CRM decisions, edited tasks, and unsent drafts consistent and tenant-scoped", async () => {
+    const base = {
+      clientId: "hh_chen_family", summary: "Review follow-up", sources: ["hh_chen_family"],
+      model: "fake-model", traceId: "review_workflow",
+    };
+    const proposed = await Promise.all(["first summary", "second summary"].map((notes_summary) =>
+      createProposal(pool, SARAH, { ...base, kind: "crm_update", after: { notes_summary } }),
+    ));
+    const approve = (proposalId: string, editedAfter?: Record<string, unknown>) =>
+      decideProposal(pool, SARAH, { proposalId, decision: "approve", actorId: SARAH.advisorId, editedAfter });
+    const outcomes = await Promise.allSettled(proposed.map((p) => approve(p.proposalId)));
+    expect(outcomes.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const denied = outcomes.findIndex((r) => r.status === "rejected");
+    expect(outcomes[denied]).toMatchObject({ status: "rejected", reason: expect.any(ProposalConflictError) });
+    expect((await listProposals(pool, SARAH, { status: "pending" })).some((p) => p.proposalId === proposed[denied]!.proposalId)).toBe(true);
+
+    const profile = await getClientProfile(pool, SARAH, base.clientId);
+    const edit = await createProposal(pool, SARAH, { ...base, kind: "crm_update", after: { notes_summary: "Call booked" } });
+    const edited = await approve(edit.proposalId, { address: "10 Example Street" });
+    expect(edited.proposal.before.address).toBe(profile?.household.address);
+    expect(edited.auditEntry.diff.address).toEqual({ old: profile?.household.address, new: "10 Example Street" });
+
+    const task = await createProposal(pool, SARAH, { ...base, kind: "create_task", after: { title: "Book call" } });
+    const draft = await createProposal(pool, SARAH, {
+      ...base, kind: "draft_follow_up",
+      after: { recipient: "test@example.com", subject: "Follow up", body: "First draft" },
+    });
+    await expect(decideProposal(pool, MARCUS, { proposalId: draft.proposalId, decision: "approve", actorId: MARCUS.advisorId }))
+      .rejects.toBeInstanceOf(ProposalNotFoundError);
+    const approvedTask = await approve(task.proposalId, { priority: "high" });
+    const approvedDraft = await approve(draft.proposalId, { body: "Advisor-reviewed draft" });
+    expect(await getAdvisorRowById(pool, SARAH, approvedTask.auditEntry.targetId)).toMatchObject({
+      source: "task", payload: { title: "Book call", priority: "high", status: "open", source_ref: "hh_chen_family" },
+    });
+    expect(await getAdvisorRowById(pool, SARAH, approvedDraft.auditEntry.targetId)).toMatchObject({
+      source: "email", summaryText: expect.stringContaining("Unsent draft"),
+      payload: { direction: "draft", sent_at: null, drafted_at: expect.any(String), body: "Advisor-reviewed draft" },
+    });
+    expect(await getAdvisorRowById(pool, MARCUS, approvedDraft.auditEntry.targetId)).toBeNull();
+    await expect(approve(draft.proposalId)).rejects.toBeInstanceOf(ProposalConflictError);
+    const audit = (await listAuditLog(pool, SARAH)).filter((a) => a.proposalId === draft.proposalId);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ model: base.model, traceId: base.traceId, sources: base.sources,
+      diff: { email: { new: { direction: "draft", body: "Advisor-reviewed draft" } } } });
+  });
+
+  it("replays concurrent uploads once per advisor and rejects a changed payload for the same key", async () => {
+    let extractions = 0;
+    const app = createApp({
+      advisorPool: pool, authMode: "cognito", verify: async (sub) => ({ sub }),
+      limiter: new UsageLimiter({ turnsPerHour: 1, userTokensPerDay: 100, globalTokensPerDay: 300 }),
+      ingestExtractFn: async ({ clientHint }) => {
+        extractions++;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return { inputTokens: 5, outputTokens: 5, extraction: {
+          client_name_or_id: clientHint!, title: "Advisor review", attendees: [], life_events: [],
+          action_items: [{ title: "Prepare next review", priority: "medium" }], injection_detected: false,
+        } };
+      },
+    });
+    const key = randomUUID();
+    const content = `Prepare the next review. Case ${key}.`;
+    const send = (user: string = SARAH.advisorId, household = "hh_priya_nair", text = content, requestKey: string = key) =>
+      app.request("/api/ingest", { method: "POST", headers: {
+        Authorization: `Bearer ${user}`, "Content-Type": "application/json", "Idempotency-Key": requestKey,
+      }, body: JSON.stringify({ kind: "transcript", clientId: household, content: text }) });
+    expect((await send(SARAH.advisorId, "hh_priya_nair", content, "invalid")).status).toBe(400);
+    const [first, retry] = await Promise.all([send(), send()]);
+    expect(first.status).toBe(201);
+    expect(retry.status).toBe(201);
+    const saved = await first.json() as IngestDocumentResult;
+    expect(await retry.json()).toEqual(saved);
+    expect(saved.proposals).toHaveLength(1);
+    expect(extractions).toBe(1);
+    expect((await send(SARAH.advisorId, "hh_priya_nair", "Changed upload")).status).toBe(409);
+    // Only the original extractor invocation spent Sarah's turn and token budget.
+    expect((await send(SARAH.advisorId, "hh_priya_nair", content, randomUUID())).status).toBe(429);
+    const anotherAdvisor = await send(MARCUS.advisorId, "hh_marcus_anchor");
+    expect(anotherAdvisor.status).toBe(201);
+    expect((await anotherAdvisor.json() as IngestDocumentResult).document.docId).not.toBe(saved.document.docId);
+    expect(extractions).toBe(2);
+    const records = await withTenantContext(pool, SARAH, (c) => c.query(
+      `SELECT (SELECT count(*)::int FROM meeting_notes WHERE transcript = $1) AS documents,
+              (SELECT count(*)::int FROM proposals WHERE $2 = ANY(sources)) AS proposals,
+              (SELECT count(*)::int FROM ingest_receipts WHERE request_key = $3) AS receipts`,
+      [content, saved.document.docId, key],
+    ), { role: APP_ROLE });
+    expect(records.rows[0]).toEqual({ documents: 1, proposals: 1, receipts: 1 });
   });
 
   it("ingests transcripts and .eml emails with pgvector search and pending-only proposals (Plan 3.5)", async () => {

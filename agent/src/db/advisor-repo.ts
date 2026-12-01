@@ -77,7 +77,7 @@ export async function searchAdvisorNotes(
             e.embedding
           FROM emails e
           JOIN households h ON h.household_id = e.household_id
-          WHERE ($2::text IS NULL OR e.household_id = $2)
+          WHERE e.direction <> 'draft' AND ($2::text IS NULL OR e.household_id = $2)
         ),
         vec_rank AS (
           SELECT

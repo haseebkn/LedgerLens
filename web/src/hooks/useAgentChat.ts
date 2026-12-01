@@ -77,19 +77,19 @@ export function buildChatHistory(messages: ChatMessage[], userText: string) {
   return history;
 }
 
-const defaultStreamFn: StreamFn = async function* (message, history, signal) {
-  const response = await apiFetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, history }),
-    signal,
-  });
-  if (!response.ok) {
-    // 429 carries the limit and when it resets; 401 means sign in again.
-    throw new Error(await errorMessage(response, `Chat request failed: ${response.status}`));
-  }
-  yield* streamAgentEvents(response);
-};
+export function chatStream(threadId?: string): StreamFn {
+  return async function* (message, history, signal) {
+    const response = await apiFetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(threadId ? { message, thread_id: threadId } : { message, history }),
+      signal,
+    });
+    if (!response.ok) throw new Error(await errorMessage(response, `Chat request failed: ${response.status}`));
+    yield* streamAgentEvents(response);
+  };
+}
+const defaultStreamFn = chatStream();
 
 function applyEvent(message: ChatMessage, event: AgentStreamEvent): ChatMessage {
   switch (event.type) {
@@ -162,6 +162,21 @@ function applyEvent(message: ChatMessage, event: AgentStreamEvent): ChatMessage 
   }
 }
 
+export interface SavedMessage {
+  role: ChatMessage["role"];
+  content: string;
+  traceId: string | null;
+  events?: AgentStreamEvent[];
+}
+
+export function restoreMessage(saved: SavedMessage, index: number): ChatMessage {
+  const message: ChatMessage = {
+    id: `saved-${index}`, role: saved.role, content: saved.content, traceId: saved.traceId ?? undefined,
+    status: "done", toolTimeline: [], spans: [], citedRowIds: [],
+  };
+  return (saved.events ?? []).reduce(applyEvent, message);
+}
+
 function failMessage(message: ChatMessage, errorMessage: string, status: "error" | "stopped" = "error"): ChatMessage {
   return {
     ...message,
@@ -180,8 +195,8 @@ function nextId(): string {
   return `msg-${idCounter}`;
 }
 
-export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+export function useAgentChat(streamFn: StreamFn = defaultStreamFn, initialMessages: ChatMessage[] = [], onCompleted?: () => void) {
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [isStreaming, setIsStreaming] = useState(false);
   const activeRef = useRef<AbortController | null>(null);
 
@@ -231,6 +246,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
           updateAssistant((m) => applyEvent(m, event));
           if (event.type === "done" || (event.type === "error" && event.fatal)) {
             terminal = true;
+            if (event.type === "done") onCompleted?.();
             break;
           }
         }
@@ -248,7 +264,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
         setIsStreaming(false);
       }
     },
-    [messages, streamFn]
+    [messages, streamFn, onCompleted]
   );
 
   const updateProposal = useCallback((updated: ProposalPayload) => {

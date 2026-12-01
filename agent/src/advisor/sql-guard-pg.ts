@@ -16,6 +16,7 @@ export const ALLOWED_ADVISOR_VIEWS = new Set([
   "v_household_members",
   "v_accounts",
   "v_positions",
+  "v_position_history",
   "v_transactions",
   "v_meeting_notes",
   "v_emails",

@@ -190,7 +190,7 @@ export function makeAdvisorTools(ctx: AdvisorToolContext) {
   const draftFollowUpTool = betaZodTool({
     name: "draft_follow_up",
     description:
-      "Creates a PENDING follow-up email draft proposal for a client household. Nothing is sent or logged as outbound until the advisor approves.",
+      "Creates a PENDING follow-up email draft proposal for a client household. Approval saves an unsent draft for the advisor.",
     inputSchema: z
       .object({
         client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),

@@ -1,0 +1,65 @@
+name: ledgerlens-advisor
+
+x-agent-build: &agent-build
+  context: .
+  dockerfile: agent/Dockerfile
+  target: advisor-demo
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ledgerlens
+      POSTGRES_PASSWORD: local_setup_only
+    volumes:
+      - advisor-book:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "ledgerlens"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  seed:
+    build: *agent-build
+    command: ["node", "bootstrap-advisor.mjs"]
+    environment:
+      DATABASE_URL: postgres://postgres:local_setup_only@postgres/ledgerlens
+      DB_APP_ROLE: ledgerlens_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  agent:
+    build: *agent-build
+    image: ledgerlens-agent:advisor-demo
+    environment:
+      DATABASE_URL: postgres://ledgerlens_demo:local_demo_only@postgres/ledgerlens
+      DB_APP_ROLE: ledgerlens_app
+      DB_RO_ROLE: ledgerlens_ro
+      DEFAULT_ADVISOR_ID: adv_sarah
+      RETRIEVAL_MODE: local
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    volumes:
+      - ./web/nginx.demo.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      agent:
+        condition: service_healthy
+
+volumes:
+  advisor-book:

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { IngestPanel } from "./IngestPanel.js";
 import { SourceDrawerProvider } from "./SourceDrawer.js";
 
@@ -9,6 +9,51 @@ afterEach(() => {
 });
 
 describe("IngestPanel", () => {
+  it("reuses the document submission key on retry and renews it after an edit or success", async () => {
+    const keys: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_path: string, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get("Idempotency-Key"));
+      if (keys.length !== 3) throw new Error("Connection lost");
+      return Response.json({
+        document: { householdName: "Priya Nair", date: "2026-11-30", docId: "note_1" },
+        extraction: { attendees: [], lifeEvents: [], injectionDetected: false }, proposals: [],
+      }, { status: 201 });
+    }));
+    render(<IngestPanel onIngested={() => {}} />);
+    const content = screen.getByLabelText("Meeting transcript");
+    const submit = screen.getByRole("button", { name: "Extract & Propose" });
+    fireEvent.change(content, { target: { value: "Meeting notes" } });
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    fireEvent.change(screen.getByLabelText("Client hint (optional)"), { target: { value: "Priya Nair" } });
+    fireEvent.click(submit);
+    await screen.findByText("Priya Nair");
+    fireEvent.change(content, { target: { value: "Meeting notes" } });
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(keys[0]).toMatch(/^[\da-f-]{36}$/i);
+    expect(keys[1]).toBe(keys[0]);
+    expect(new Set(keys)).toHaveProperty("size", 3);
+  });
+
+  it("keeps the latest selected file paired with its contents when file reads finish out of order", async () => {
+    let finishFirst!: (contents: string) => void;
+    const slowRead = new Promise<string>((resolve) => { finishFirst = resolve; });
+    const first = { name: "old-note.txt", text: () => slowRead };
+    const latest = { name: "new-email.eml", text: async () => "From: client@example.test\n\nNew email" };
+    render(<IngestPanel onIngested={() => {}} />);
+    const input = screen.getByLabelText(/Upload .txt, .md, or .eml/);
+    fireEvent.change(input, { target: { files: [first] } });
+    expect(screen.getByRole("button", { name: "Extract & Propose" })).toBeDisabled();
+    fireEvent.change(input, { target: { files: [latest] } });
+    const contents = screen.getByRole("textbox", { name: "Raw .eml email contents" });
+    await waitFor(() => expect(contents).toHaveValue("From: client@example.test\n\nNew email"));
+    await act(async () => finishFirst("Old note"));
+    expect(contents).toHaveValue("From: client@example.test\n\nNew email");
+    expect(screen.getByText("File: new-email.eml")).toBeVisible();
+  });
   it("submits a pasted transcript, renders source citation + injection warning, and triggers reload", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(

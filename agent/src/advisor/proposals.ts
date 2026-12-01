@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { z } from "zod/v4";
 import { withTenantContext, type TenantContext } from "../db/client.js";
 import { embedTexts, toPgVectorLiteral } from "../db/embeddings.js";
@@ -21,7 +21,7 @@ export const CrmUpdateFieldsSchema = z
     phone: z.string().trim().min(1).max(50).optional(),
     primary_email: z.string().trim().email().max(200).optional(),
     risk_profile: z.enum(["conservative", "balanced", "growth"]).optional(),
-    next_review_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD").optional(),
+    next_review_date: z.iso.date().optional(),
     notes_summary: z.string().trim().min(1).max(1000).optional(),
   })
   .strict()
@@ -39,7 +39,7 @@ export const CreateTaskFieldsSchema = z
   .object({
     title: z.string().trim().min(1).max(300),
     priority: z.enum(["low", "medium", "high"]).default("medium"),
-    due_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD").optional(),
+    due_date: z.iso.date().optional(),
   })
   .strict();
 
@@ -86,7 +86,7 @@ const ALLOWED_CRM_COLUMNS: Record<string, string> = {
   notes_summary: "notes_summary",
 };
 
-function mapProposalRow(row: Record<string, unknown>): ProposalRecord {
+export function mapProposalRow(row: Record<string, unknown>): ProposalRecord {
   return {
     proposalId: String(row["proposal_id"]),
     householdId: String(row["household_id"]),
@@ -105,18 +105,30 @@ function mapProposalRow(row: Record<string, unknown>): ProposalRecord {
   };
 }
 
-export async function createProposal(
-  pool: Pool,
+export interface NewProposal {
+  clientId: string;
+  kind: ProposalKind;
+  summary: string;
+  after: Record<string, unknown>;
+  sources: string[];
+  model: string;
+  traceId: string;
+}
+
+export async function createProposal(pool: Pool, ctx: TenantContext, input: NewProposal): Promise<ProposalRecord> {
+  return withTenantContext(pool, ctx, async (client) => {
+    const household = await resolveHousehold(client, input.clientId);
+    if (!household) throw new Error(`Household "${input.clientId}" not found in your book.`);
+    return insertPendingProposal(client, ctx, household, input);
+  }, { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 });
+}
+
+/** Inserts a pending change in the caller's tenant-scoped transaction. */
+export async function insertPendingProposal(
+  client: PoolClient,
   ctx: TenantContext,
-  input: {
-    clientId: string;
-    kind: ProposalKind;
-    summary: string;
-    after: Record<string, unknown>;
-    sources: string[];
-    model: string;
-    traceId: string;
-  },
+  household: { householdId: string; name: string },
+  input: Omit<NewProposal, "clientId">,
 ): Promise<ProposalRecord> {
   const validatedAfter =
     input.kind === "crm_update"
@@ -125,54 +137,42 @@ export async function createProposal(
         ? DraftFollowUpSchema.parse(input.after)
         : CreateTaskFieldsSchema.parse(input.after);
 
-  return withTenantContext(
-    pool,
-    ctx,
-    async (client) => {
-      const resolved = await resolveHousehold(client, input.clientId);
-      if (!resolved) {
-        throw new Error(`Household "${input.clientId}" not found in your book.`);
-      }
+  const beforeJson: Record<string, unknown> = {};
+  if (input.kind === "crm_update") {
+    const hhRes = await client.query(
+      `SELECT address, phone, primary_email, risk_profile, next_review_date::text AS next_review_date, notes_summary
+       FROM households WHERE household_id = $1`,
+      [household.householdId],
+    );
+    const current = hhRes.rows[0] as Record<string, unknown>;
+    for (const key of Object.keys(validatedAfter)) {
+      beforeJson[key] = current[key] ?? null;
+    }
+  }
 
-      let beforeJson: Record<string, unknown> = {};
-      if (input.kind === "crm_update") {
-        const hhRes = await client.query(
-          `SELECT address, phone, primary_email, risk_profile, next_review_date::text AS next_review_date, notes_summary
-           FROM households WHERE household_id = $1`,
-          [resolved.householdId],
-        );
-        const current = hhRes.rows[0] as Record<string, unknown>;
-        for (const key of Object.keys(validatedAfter)) {
-          beforeJson[key] = current[key] ?? null;
-        }
-      }
-
-      const proposalId = `prop_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      const res = await client.query(
-        `INSERT INTO proposals (
-           proposal_id, firm_id, advisor_id, household_id, kind, status, summary,
-           before_json, after_json, sources, model, trace_id
-         ) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7::jsonb,$8::jsonb,$9,$10,$11)
-         RETURNING *, $12::text AS household_name`,
-        [
-          proposalId,
-          ctx.firmId,
-          ctx.advisorId,
-          resolved.householdId,
-          input.kind,
-          input.summary,
-          JSON.stringify(beforeJson),
-          JSON.stringify(validatedAfter),
-          input.sources,
-          input.model,
-          input.traceId,
-          resolved.name,
-        ],
-      );
-      return mapProposalRow(res.rows[0] as Record<string, unknown>);
-    },
-    { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
+  const proposalId = `prop_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const res = await client.query(
+    `INSERT INTO proposals (
+       proposal_id, firm_id, advisor_id, household_id, kind, status, summary,
+       before_json, after_json, sources, model, trace_id
+     ) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7::jsonb,$8::jsonb,$9,$10,$11)
+     RETURNING *, $12::text AS household_name`,
+    [
+      proposalId,
+      ctx.firmId,
+      ctx.advisorId,
+      household.householdId,
+      input.kind,
+      input.summary,
+      JSON.stringify(beforeJson),
+      JSON.stringify(validatedAfter),
+      input.sources,
+      input.model,
+      input.traceId,
+      household.name,
+    ],
   );
+  return mapProposalRow(res.rows[0] as Record<string, unknown>);
 }
 
 export async function listProposals(
@@ -275,9 +275,21 @@ export async function decideProposal(
         if (kind === "crm_update") {
           targetTable = "households";
           targetId = householdId;
+          // Compare the reviewed values under a lock before applying the edit.
+          const current = await client.query(
+            `SELECT address, phone, primary_email, risk_profile, next_review_date::text AS next_review_date, notes_summary
+             FROM households WHERE household_id = $1 FOR UPDATE`,
+            [householdId],
+          );
+          const live = current.rows[0] as Record<string, unknown>;
           const setClauses: string[] = [];
           const values: unknown[] = [];
           for (const [key, val] of Object.entries(finalAfter)) {
+            if (Object.hasOwn(beforeJson, key) && live[key] !== beforeJson[key]) {
+              throw new ProposalConflictError(`The reviewed ${key} field has changed. Create a new proposal to review its current value.`);
+            }
+            // An advisor can explicitly add a field while editing the proposal.
+            beforeJson[key] = live[key] ?? null;
             const col = ALLOWED_CRM_COLUMNS[key];
             if (!col) throw new Error(`Field "${key}" is not allowed in CRM updates.`);
             values.push(val);
@@ -321,11 +333,11 @@ export async function decideProposal(
           const sender = advRes.rows[0]?.email ?? `${ctx.advisorId}@atlanticharbour.example`;
           const [vec] = await embedTexts([`${draft.subject}\n${draft.body}`]);
           await client.query(
-            `INSERT INTO emails (email_id, firm_id, advisor_id, household_id, sent_at, direction, sender, recipient, subject, body, embedding)
-             VALUES ($1,$2,$3,$4,now(),'outbound',$5,$6,$7,$8,$9::vector)`,
+            `INSERT INTO emails (email_id, firm_id, advisor_id, household_id, drafted_at, direction, sender, recipient, subject, body, embedding)
+             VALUES ($1,$2,$3,$4,now(),'draft',$5,$6,$7,$8,$9::vector)`,
             [emailId, ctx.firmId, ctx.advisorId, householdId, sender, draft.recipient, draft.subject, draft.body, toPgVectorLiteral(vec!)],
           );
-          diffJson["email"] = { old: null, new: { email_id: emailId, recipient: draft.recipient, subject: draft.subject } };
+          diffJson["email"] = { old: null, new: { email_id: emailId, ...draft, direction: "draft" } };
         }
       } else {
         diffJson["rejected_proposal"] = { before: beforeJson, proposed_after: originalAfter };
@@ -333,10 +345,10 @@ export async function decideProposal(
 
       const updatedProp = await client.query(
         `UPDATE proposals
-         SET status = $1, after_json = $2::jsonb, decided_at = now(), decided_by = $3
+         SET status = $1, after_json = $2::jsonb, decided_at = now(), decided_by = $3, before_json = $6::jsonb
          WHERE proposal_id = $4
          RETURNING *, $5::text AS household_name`,
-        [nextStatus, JSON.stringify(finalAfter), params.actorId, params.proposalId, String(row["household_name"])],
+        [nextStatus, JSON.stringify(finalAfter), params.actorId, params.proposalId, String(row["household_name"]), JSON.stringify(beforeJson)],
       );
 
       const auditId = `audit_${randomUUID().replace(/-/g, "").slice(0, 12)}`;

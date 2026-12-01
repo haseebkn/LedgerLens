@@ -1,4 +1,5 @@
 import { env } from "../config.js";
+import type { Pool } from "pg";
 import { queryRows } from "./duckdb.js";
 
 /**
@@ -53,7 +54,23 @@ export async function checkRetrieval(fetchImpl: typeof fetch = fetch): Promise<C
   }
 }
 
-export async function checkReadiness(): Promise<Readiness> {
+export async function checkReadiness(advisorPool?: Pool): Promise<Readiness> {
+  if (advisorPool) {
+    try {
+      const result = await withTimeout(advisorPool.query<{ warehouse: boolean; retrieval: boolean }>(`
+        SELECT to_regclass('v_positions') IS NOT NULL
+          AND to_regclass('threads') IS NOT NULL
+          AND to_regclass('advisor_computed_results') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM firms JOIN advisors USING (firm_id))
+          AND to_regclass('proposals') IS NOT NULL AS warehouse,
+          EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS retrieval`), TIMEOUT_MS);
+      const warehouse = result.rows[0]?.warehouse ? "ok" : "failed";
+      const retrieval = result.rows[0]?.retrieval ? "ok" : "failed";
+      return { ready: warehouse === "ok" && retrieval === "ok", checks: { warehouse, retrieval } };
+    } catch {
+      return { ready: false, checks: { warehouse: "failed", retrieval: "failed" } };
+    }
+  }
   const [warehouse, retrieval] = await Promise.all([checkWarehouse(), checkRetrieval()]);
   return { ready: warehouse === "ok" && retrieval === "ok", checks: { warehouse, retrieval } };
 }

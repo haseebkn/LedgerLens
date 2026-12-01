@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { MAX_MESSAGE_CHARS, useAgentChat } from "../hooks/useAgentChat.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { chatStream, MAX_MESSAGE_CHARS, useAgentChat, type ChatMessage } from "../hooks/useAgentChat.js";
 import { MessageBubble } from "./MessageBubble.js";
 import { SourceDrawerProvider } from "./SourceDrawer.js";
 
@@ -10,8 +10,19 @@ const SUGGESTIONS = [
   "Should I buy more AAPL?",
 ];
 
-export function ChatView() {
-  const { messages, isStreaming, send, stop, updateProposal } = useAgentChat();
+const ADVISOR_SUGGESTIONS = [
+  "Which clients hold MSFT?",
+  "Prepare a portfolio review for Priya Nair.",
+  "What did Priya discuss in her recent meetings?",
+];
+
+export function ChatView({ threadId, initialMessages, onCompleted }: {
+  threadId?: string;
+  initialMessages?: ChatMessage[];
+  onCompleted?: () => void;
+} = {}) {
+  const stream = useMemo(() => chatStream(threadId), [threadId]);
+  const { messages, isStreaming, send, stop, updateProposal } = useAgentChat(stream, initialMessages, onCompleted);
   const [input, setInput] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -32,9 +43,9 @@ export function ChatView() {
       <div className="chat-scroll" role="log" aria-label="Conversation" aria-live="polite" aria-busy={isStreaming}>
         {messages.length === 0 && (
           <div className="chat-empty">
-            <p>Ask about your transactions, calendar events, or account balance.</p>
+            <p>{threadId ? "Ask about client activity, holdings, or portfolio reviews." : "Ask about your transactions, calendar events, or account balance."}</p>
             <div className="suggestion-row">
-              {SUGGESTIONS.map((s) => (
+              {(threadId ? ADVISOR_SUGGESTIONS : SUGGESTIONS).map((s) => (
                 <button key={s} className="suggestion-chip" onClick={() => submit(s)}>
                   {s}
                 </button>
@@ -59,7 +70,7 @@ export function ChatView() {
           className="chat-input"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask about your finances…"
+          placeholder={threadId ? "Ask about your clients…" : "Ask about your finances…"}
           disabled={isStreaming}
           aria-label="Message"
           maxLength={MAX_MESSAGE_CHARS}

@@ -51,7 +51,12 @@ export function ProposalsAuditView() {
     return () => { active = false; };
   }, [reloadTick]);
 
-  if (error) return <p className="empty-state">Failed to load proposals & audit trail: {error}</p>;
+  if (error) return (
+    <div className="empty-state">
+      <p role="alert">{error}</p>
+      <button type="button" className="link-button" onClick={reload}>Retry</button>
+    </div>
+  );
   if (advisorMode === null) return <p className="empty-state">Loading proposals & audit trail…</p>;
 
   if (!advisorMode) {
@@ -119,7 +124,7 @@ export function ProposalsAuditView() {
                       <td className="mono">{new Date(entry.createdAt).toLocaleString()}</td>
                       <td className="mono">{entry.action}</td>
                       <td className="mono">{entry.actorId}</td>
-                      <td className="mono">{entry.targetTable}:{entry.targetId}</td>
+                      <td className="mono"><CitationChip rowId={entry.targetId} label={`${entry.targetTable}:${entry.targetId}`} /></td>
                       <td className="mono">{JSON.stringify(entry.diff)}</td>
                       <td>
                         {entry.sources.length > 0

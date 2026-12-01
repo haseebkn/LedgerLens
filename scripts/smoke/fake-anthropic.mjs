@@ -12,6 +12,7 @@
 //
 //   node scripts/smoke/fake-anthropic.mjs        (PORT, default 9999)
 import { createServer } from "node:http";
+import { advisorChatReply, advisorExtraction } from "./fake-advisor.mjs";
 
 const PORT = Number(process.env.PORT ?? 9999);
 const PAUSE_MS = Number(process.env.FAKE_PAUSE_MS ?? 150);
@@ -72,7 +73,23 @@ createServer(async (req, res) => {
   let raw = "";
   for await (const chunk of req) raw += chunk;
   const body = JSON.parse(raw);
-  const result = toolResultText(body.messages ?? []);
+  // Previous turns can contain tool results. Only the current last message
+  // determines whether the model needs to request a tool or answer its result.
+  const result = toolResultText((body.messages ?? []).slice(-1));
+  try {
+    if (body.tool_choice?.name === "record_extraction") {
+      const extraction = advisorExtraction(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify(extraction));
+    }
+    if (body.tools?.some((tool) => tool.name === "find_clients")) {
+      const reply = advisorChatReply(body.messages, result, `toolu_fake_${requests + 1}`);
+      return stream(res, body.model, reply.blocks, reply.stopReason);
+    }
+  } catch (error) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: error.message } }));
+  }
 
   if (result === null) {
     return stream(res, body.model, [

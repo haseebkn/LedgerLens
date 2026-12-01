@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createApp } from "../index.js";
+import { UsageLimiter } from "../lib/usage-limits.js";
 import type { Pool } from "pg";
 import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema } from "./proposals.js";
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
@@ -23,6 +25,7 @@ describe("Advisor proposals schemas & toolset", () => {
 
     expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", priority: "high", due_date: "2026-12-10" }).success).toBe(true);
     expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", due_date: "next week" }).success).toBe(false);
+    expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", due_date: "2026-02-31" }).success).toBe(false);
   });
 
   it("exposes all 8 structured advisor tools plus read-only query_warehouse", () => {
@@ -43,5 +46,26 @@ describe("Advisor proposals schemas & toolset", () => {
       "create_task",
       "query_warehouse",
     ]);
+  });
+});
+
+describe("proposal approval request", () => {
+  it("rejects malformed or misspelled edits before deciding the proposal", async () => {
+    const lookup = vi.fn().mockResolvedValue({ rows: [] });
+    const app = createApp({
+      advisorPool: { query: lookup } as unknown as Pool,
+      authMode: "none",
+      limiter: new UsageLimiter({ turnsPerHour: 10, userTokensPerDay: 1000, globalTokensPerDay: 1000 }),
+    });
+    const approve = (body?: string) => app.request("/api/proposals/prop_demo/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body,
+    });
+    for (const malformed of ['{"after":', '{"aftr":{"address":"123 Water St"}}', 'null']) {
+      expect((await approve(malformed)).status).toBe(400);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    // A bodyless approval and an empty JSON object still reach the advisor check.
+    expect((await approve()).status).toBe(403);
+    expect((await approve("{}")).status).toBe(403);
   });
 });
