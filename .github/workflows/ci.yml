@@ -173,7 +173,7 @@ jobs:
 
   advisor-workflows:
     name: Advisor workflows (Chromium, Postgres, demo images)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       COMPOSE: docker compose -f docker-compose.advisor.yml -f docker-compose.ci.yml
