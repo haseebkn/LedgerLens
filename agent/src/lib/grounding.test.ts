@@ -164,6 +164,66 @@ describe("advisor counts", () => {
   });
 });
 
+describe("grounding with units and record types", () => {
+  const mixed = extractEvidence(JSON.stringify({
+    row_id: "hh_sample",
+    members: [{ name: "A" }, { name: "B" }, { name: "C" }],
+    accounts: [{ account_id: "acct_first" }, { account_id: "acct_second" }],
+    total_aum: 45,
+  }));
+
+  it("uses the matching list or count and never considers dollars a count", () => {
+    expect(checkNumericGrounding("2 accounts and 3 members [hh_sample].", mixed)).toEqual([]);
+    for (const figure of ["3 accounts", "2 members", "45 accounts", "1 account"]) {
+      expect(checkNumericGrounding(figure + " [hh_sample].", mixed)).toMatchObject([{ figure, reason: "not_in_source" }]);
+    }
+  });
+
+  it("counts distinct cited records of the requested type", () => {
+    expect(checkNumericGrounding("2 accounts [acct_first] [acct_second].", mixed)).toEqual([]);
+    expect(checkNumericGrounding("2 accounts [hh_sample] [acct_first].",
+      extractEvidence(JSON.stringify([{ row_id: "hh_sample" }, { row_id: "acct_first" }]))))
+      .toMatchObject([{ figure: "2 accounts", reason: "not_in_source" }]);
+    expect(checkNumericGrounding("2 accounts [acct_first] [acct_first].", mixed))
+      .toMatchObject([{ figure: "2 accounts", reason: "not_in_source" }]);
+  });
+
+  it("retains the unit of an explicit numeric count field", () => {
+    const e = extractEvidence(JSON.stringify({ result_id: "computed_lookup", rows: [{ account_count: "4" }] }));
+    expect(checkNumericGrounding("4 accounts [computed_lookup].", e)).toEqual([]);
+    for (const figure of ["4 households", "$4"]) {
+      expect(checkNumericGrounding(figure + " [computed_lookup].", e)).toMatchObject([{ figure, reason: "not_in_source" }]);
+    }
+  });
+
+  it("does not read a count inside a currency amount", () => {
+    const e = extractEvidence(JSON.stringify({ account_id: "acct_sample", market_value: "2500.00", fee_amount: 95.5 }));
+    expect(checkNumericGrounding("The $2,500 account balance is current [acct_sample].", e)).toEqual([]);
+    expect(checkNumericGrounding("The $95.50 account fee was paid [acct_sample].", e)).toEqual([]);
+  });
+
+  it("accepts explicitly denominated money in prose and excludes written dates, IDs and other units", () => {
+    const e = extractEvidence(JSON.stringify({
+      note_id: "note_fixture", quantity: 25, total_shares: "17", target_equity_pct: 60,
+      note: "On March 2, 2026 (2026-03-02) the wire was USD 4.50. A fee of 7 CAD applies.",
+      account_number: "9182",
+    }));
+    for (const amount of ["$4.50", "$7", "USD 4.50", "7 CAD"]) {
+      expect(checkNumericGrounding("The figure was " + amount + " [note_fixture].", e)).toEqual([]);
+    }
+    for (const figure of ["$2,026", "$2", "$3", "$25", "$17", "$60", "$9,182", "USD 25", "17 CAD"]) {
+      expect(checkNumericGrounding("The figure was " + figure + " [note_fixture].", e)).toMatchObject([{ figure, reason: "not_in_source" }]);
+    }
+  });
+
+  it("grounds a transaction amount against the transaction itself", () => {
+    const e = extractEvidence(JSON.stringify({ row_id: "txn_sample", account_id: "acct_parent", amount: 42 }));
+    expect(checkNumericGrounding("The transaction was $42 [txn_sample].", e)).toEqual([]);
+    expect(checkNumericGrounding("The account balance was $42 [acct_parent].", e))
+      .toMatchObject([{ figure: "$42", reason: "not_in_source" }]);
+  });
+});
+
 describe("splitClaims", () => {
   it("keeps a trailing citation with its sentence and does not split on decimals", () => {
     expect(splitClaims("It was $4.50. [plaid_d] Next sentence.")).toEqual(["It was $4.50. [plaid_d] Next sentence."]);

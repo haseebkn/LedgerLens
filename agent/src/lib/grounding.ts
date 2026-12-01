@@ -12,9 +12,8 @@
  *
  * Counts are claims like "3 transactions" or "five Starbucks purchases":
  * a number (digits or one–twelve), up to two words, then a record noun. A
- * count passes when a cited record contains that number (e.g. a
- * summarize_spend group's count) or when the sentence cites exactly that
- * many distinct rows. Zero counts ("no transactions") are not checked.
+ * count passes against a count or list of the same record type, or that
+ * many distinct cited records of the requested type. Zero counts are skipped.
  *
  * Not checked: percentages, dates, and counts of other nouns.
  */
@@ -23,54 +22,32 @@ const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
 const CITATION_PATTERN = /\[([a-zA-Z0-9_-]+)\](?!\()/g;
 // $1,234.56 · -$12 · $ 40.00 · $1.2k is not matched (no shorthand in answers).
-const DOLLAR_PATTERN = /-?\$\s?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\$\s?\d+(?:\.\d+)?/g;
-// A standalone number inside text ("Coffee for $4.50", "100000"). Digits that
-// are part of a date, time or identifier ("2026-03-02", "14:30", "txn_001")
-// are not figures: counting them let "$2,026" or "$3" pass against a record
-// dated 2026-03-02.
-const NUMBER_IN_TEXT = /(?<![\w.:/-])-?\d[\d,]*(?:\.\d+)?(?![\w:/-]|\.\d)/g;
+const CURRENCY_PATTERN = /-?(?:\$|\b(?:USD|CAD)\s+)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![\w.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s+(?:USD|CAD)\b/gi;
+const MONEY_FIELD = /^(?:grand_total|total|sum|avg|min|max)$|(?:^|_)(?:usd|cad|amount|balance|price|cost|value|cash|equity|aum|spend|spent|spending|income|revenue|fee|fees|gain|loss|dividends|contributions|withdrawals|flows|notional)(?:_|$)|^buying_power$/i;
+const NON_MONEY_FIELD = /(?:^|_)(?:pct|percent|percentage|rate|ratio|weight|quantity|qty|shares|count|rows|id|number)(?:_|$)/i;
 const NUMBER_WORDS: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
   seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
 };
+const RECORD_NOUNS = "transaction|purchase|order|trade|payment|charge|deposit|withdrawal|contribution|event|meeting|appointment|visit|account|household|client|position|holding|member|note|email|task|proposal|review";
 const COUNT_PATTERN = new RegExp(
-  String.raw`\b(\d{1,5}|${Object.keys(NUMBER_WORDS).join("|")})\s+(?:[A-Za-z'-]+\s+){0,2}?` +
-    String.raw`(?:transactions?|purchases?|orders?|trades?|payments?|charges?|deposits?|withdrawals?|` +
-    String.raw`events?|meetings?|appointments?|visits?|` +
-    // Advisor book records.
-    String.raw`accounts?|households?|clients?|positions?|holdings?|members?|notes?|emails?|tasks?|proposals?|reviews?)\b`,
-  "gi",
+  String.raw`(?<![\w.,:/-])(\d{1,3}(?:,\d{3})+|\d+|${Object.keys(NUMBER_WORDS).join("|")})\s+` +
+  String.raw`(?:[A-Za-z'-]+\s+){0,2}?(${RECORD_NOUNS})s?\b`, "gi",
 );
+const NOUN_SET = new Set(RECORD_NOUNS.split("|"));
+const ID_NOUNS: Record<string, string[]> = {
+  hh: ["household", "client"], acct: ["account"], pos: ["position", "holding"],
+  txn: ["transaction"], plaid: ["transaction", "purchase"], alpaca: ["order"],
+  note: ["note"], email: ["email"], evt: ["event"], calendar: ["event"],
+  task: ["task"], prop: ["proposal"],
+};
 
 export type Evidence = Map<string, Set<number>>;
 
-/**
- * List sizes each id vouches for (a household's 3 accounts, a result's 12
- * clients), kept apart from Evidence so a list length can support a count
- * ("3 accounts") but never a dollar amount ("$3").
- */
-const listSizes = new WeakMap<Evidence, Map<string, Set<number>>>();
-
-function sizesFor(evidence: Evidence): Map<string, Set<number>> {
-  let sizes = listSizes.get(evidence);
-  if (!sizes) {
-    sizes = new Map();
-    listSizes.set(evidence, sizes);
-  }
-  return sizes;
-}
-
-function arrayLengths(value: unknown, out: Set<number>, deep: boolean): void {
-  if (Array.isArray(value)) {
-    out.add(value.length);
-    if (deep) value.forEach((v) => arrayLengths(v, out, deep));
-  } else if (value !== null && typeof value === "object") {
-    for (const child of Object.values(value)) {
-      if (Array.isArray(child)) out.add(child.length);
-      if (deep) arrayLengths(child, out, deep);
-    }
-  }
-}
+// Preserve the Evidence map's public amount-set API. Count facts belong to
+// the same per-source set and have units, e.g. "2 account" and "3 member".
+const countsBySource = new WeakMap<Set<number>, Set<string>>();
+interface Figures { amounts: Set<number>; counts: Set<string> }
 
 export interface GroundingWarning {
   /** The figure exactly as written in the answer, e.g. "$1,234.56" or "3 transactions". */
@@ -83,36 +60,30 @@ export interface GroundingWarning {
 }
 
 function toNumber(raw: string): number | null {
-  const n = Number(raw.replace(/[$,\s]/g, ""));
+  const n = Number(raw.replace(/USD|CAD|[$,\s]/gi, ""));
   return Number.isFinite(n) ? n : null;
 }
 
-function numbersIn(value: unknown, out: Set<number>): void {
-  if (typeof value === "number") {
-    if (Number.isFinite(value)) out.add(value);
-  } else if (typeof value === "string") {
-    for (const m of value.matchAll(NUMBER_IN_TEXT)) {
-      const n = toNumber(m[0]);
-      if (n !== null) out.add(n);
-    }
-  } else if (Array.isArray(value)) {
-    value.forEach((v) => numbersIn(v, out));
-  } else if (value !== null && typeof value === "object") {
-    Object.values(value).forEach((v) => numbersIn(v, out));
-  }
+function scalarNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  return typeof value === "string" && /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(value.trim())
+    ? toNumber(value) : null;
 }
 
-function addSizes(evidence: Evidence, id: string, sizes: Set<number>): void {
-  const all = sizesFor(evidence);
-  const existing = all.get(id) ?? new Set<number>();
-  sizes.forEach((n) => existing.add(n));
-  all.set(id, existing);
+function fieldNoun(key: string): string | undefined {
+  const noun = key.replace(/_ids$/, "").split("_").at(-1)!.replace(/s$/, "");
+  if (noun === "txn") return "transaction";
+  return NOUN_SET.has(noun) ? noun : undefined;
 }
 
-function addEvidence(evidence: Evidence, id: string, numbers: Set<number>): void {
-  const existing = evidence.get(id) ?? new Set<number>();
-  numbers.forEach((n) => existing.add(n));
-  evidence.set(id, existing);
+function addEvidence(evidence: Evidence, id: unknown, figures: Figures): void {
+  if (typeof id !== "string" || !ROW_ID_PATTERN.test(id)) return;
+  const amounts = evidence.get(id) ?? new Set<number>();
+  figures.amounts.forEach((amount) => amounts.add(amount));
+  evidence.set(id, amounts);
+  const counts = countsBySource.get(amounts) ?? new Set<string>();
+  figures.counts.forEach((count) => counts.add(count));
+  countsBySource.set(amounts, counts);
 }
 
 /**
@@ -127,47 +98,59 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
   } catch {
     return evidence;
   }
-  const visit = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
+  function visit(value: unknown, key = "", monetary = true): Figures {
+    const figures: Figures = { amounts: new Set(), counts: new Set() };
+    if (value === null || typeof value !== "object") {
+      if (monetary && MONEY_FIELD.test(key) && !NON_MONEY_FIELD.test(key)) {
+        const amount = scalarNumber(value);
+        if (amount !== null) figures.amounts.add(amount);
+      }
+      if (typeof value === "string") {
+        // A date written as "March 2, 2026" and a quantity written as
+        // "25 shares" carry no monetary unit. Only explicit currency in
+        // free text is eligible, regardless of the language's date format.
+        for (const match of value.matchAll(CURRENCY_PATTERN)) {
+          const amount = toNumber(match[0]);
+          if (amount !== null) figures.amounts.add(amount);
+        }
+      }
+      return figures;
     }
-    if (value === null || typeof value !== "object") return;
-    const record = value as Record<string, unknown>;
-    const scope = new Set<number>();
-    numbersIn(record, scope);
-    const scopeSizes = new Set<number>();
-    arrayLengths(record, scopeSizes, false);
-    for (const key of [
-      "row_id", "result_id", "household_id", "account_id", "position_id",
-      "transaction_id", "note_id", "email_id", "event_id", "task_id", "proposal_id", "doc_id",
-    ] as const) {
-      const id = record[key];
-      if (typeof id === "string" && ROW_ID_PATTERN.test(id)) {
-        const whole = key === "result_id";
-        addEvidence(evidence, id, whole ? allNumbers(parsed) : scope);
-        const sizes = new Set<number>();
-        if (whole) arrayLengths(parsed, sizes, true);
-        else scopeSizes.forEach((n) => sizes.add(n));
-        addSizes(evidence, id, sizes);
+    for (const [field, child] of Object.entries(value)) {
+      const nested = visit(child, field, monetary && !/(?:^|_)(?:pct|percent|percentage|ratio)(?:_|$)/i.test(field));
+      nested.amounts.forEach((amount) => figures.amounts.add(amount));
+      // A member's own list sizes do not establish household-wide counts.
+      // A single SQL aggregate row and grouped spend totals carry named counts.
+      if (!Array.isArray(value) || key === "breakdown" || (key === "rows" && value.length === 1)) {
+        nested.counts.forEach((count) => figures.counts.add(count));
+      }
+      if (Array.isArray(child)) {
+        const noun = fieldNoun(field);
+        if (noun) figures.counts.add(child.length + " " + noun);
+      } else if (field.endsWith("_count") || field === "count") {
+        const noun = field === "count" && "sample_row_ids" in value
+          ? "transaction" : fieldNoun(field.replace(/_count$/, ""));
+        const count = scalarNumber(child);
+        if (noun && count !== null && Number.isSafeInteger(count)) figures.counts.add(count + " " + noun);
       }
     }
-    const samples = record["sample_row_ids"];
-    if (Array.isArray(samples)) {
-      for (const id of samples) {
-        if (typeof id === "string" && ROW_ID_PATTERN.test(id)) addEvidence(evidence, id, scope);
+    if (!Array.isArray(value)) {
+      const record = value as Record<string, unknown>;
+      // In a transaction with an explicit row_id, its account_id is only
+      // a reference. The transaction amount does not attest to that account's balance.
+      const sourceKeys = record.row_id ? ["row_id", "result_id"] : [
+        "result_id", "household_id", "account_id", "position_id",
+        "transaction_id", "note_id", "email_id", "event_id", "task_id", "proposal_id", "doc_id",
+      ];
+      for (const idKey of sourceKeys) addEvidence(evidence, record[idKey], figures);
+      if (Array.isArray(record.sample_row_ids)) {
+        for (const id of record.sample_row_ids) addEvidence(evidence, id, figures);
       }
     }
-    Object.values(record).forEach(visit);
-  };
+    return figures;
+  }
   visit(parsed);
   return evidence;
-}
-
-function allNumbers(value: unknown): Set<number> {
-  const out = new Set<number>();
-  numbersIn(value, out);
-  return out;
 }
 
 /** Splits an answer into the units a reader treats as one claim. */
@@ -194,24 +177,20 @@ function matches(figure: number, candidates: Set<number>, wholeDollars: boolean)
 function countValue(token: string): number | null {
   const word = NUMBER_WORDS[token.toLowerCase()];
   if (word !== undefined) return word;
-  const n = Number(token);
+  const n = Number(token.replaceAll(",", ""));
   return Number.isSafeInteger(n) ? n : null;
 }
 
 export function checkNumericGrounding(answerText: string, evidence: Evidence): GroundingWarning[] {
   const warnings: GroundingWarning[] = [];
   for (const sentence of splitClaims(answerText)) {
-    const amounts = [...sentence.matchAll(DOLLAR_PATTERN)].map((m) => m[0]);
-    const counts = [...sentence.matchAll(COUNT_PATTERN)]
-      .map((m) => ({ figure: m[0], value: countValue(m[1]!) }))
-      .filter((c): c is { figure: string; value: number } => c.value !== null && c.value > 0);
+    const amounts = [...sentence.matchAll(CURRENCY_PATTERN)].map((m) => m[0]);
+    const counts = [...sentence.replace(CURRENCY_PATTERN, " ").matchAll(COUNT_PATTERN)];
     if (amounts.length === 0 && counts.length === 0) continue;
     const citedIds = [...new Set([...sentence.matchAll(CITATION_PATTERN)].map((m) => m[1]!))];
     const pool = new Set<number>();
-    const sizes = new Set<number>();
     for (const id of citedIds) {
       evidence.get(id)?.forEach((n) => pool.add(n));
-      listSizes.get(evidence)?.get(id)?.forEach((n) => sizes.add(n));
     }
     const flag = (figure: string, kind: GroundingWarning["kind"], supported: boolean) => {
       if (citedIds.length === 0) warnings.push({ figure, kind, sentence, reason: "uncited", citedIds });
@@ -222,8 +201,19 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
       if (value === null) continue;
       flag(figure, "amount", matches(value, pool, !figure.includes(".")));
     }
-    for (const { figure, value } of counts) {
-      flag(figure, "count", pool.has(value) || sizes.has(value) || citedIds.length === value);
+    for (const match of counts) {
+      const value = countValue(match[1]!);
+      if (value === null || value <= 0) continue;
+      const noun = match[2]!.toLowerCase();
+      const stated = citedIds.some((id) => {
+        const source = evidence.get(id);
+        return source && countsBySource.get(source)?.has(value + " " + noun);
+      });
+      const records = citedIds.filter((id) => {
+        const prefix = id.startsWith("alpaca_account_") ? "acct" : id.split("_", 1)[0]!;
+        return evidence.has(id) && ID_NOUNS[prefix]?.includes(noun);
+      });
+      flag(match[0], "count", stated || records.length === value);
     }
   }
   return warnings;

@@ -168,14 +168,14 @@ export function createApp(options: AppOptions) {
     const rowId = c.req.param("rowId");
     if (!ROW_ID_FORMAT.test(rowId)) return c.json({ error: "Invalid row id" }, 400);
     try {
-      if (options.advisorPool && !rowId.startsWith("computed_")) {
+      let row;
+      if (options.advisorPool) {
         const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
-        if (session) {
-          const advisorRow = await getAdvisorRowById(options.advisorPool, session, rowId);
-          if (advisorRow) return c.json(advisorRow);
-        }
+        if (!session) return c.json({ error: "Advisor account not found" }, 403);
+        row = await getAdvisorRowById(options.advisorPool, session, rowId);
+      } else {
+        row = await getRowById(rowId);
       }
-      const row = await getRowById(rowId);
       if (!row) {
         return c.json({
           error: rowId.startsWith("computed_")
