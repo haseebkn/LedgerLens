@@ -588,11 +588,28 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
     rows: limited,
   });
 
+  const countUnit = countUnitOf(guard.sql!);
   return {
     result_id: resultId,
     rows: limited,
+    // Lets numeric grounding check "36 households" against COUNT(*) AS n.
+    ...(countUnit ? { count_unit: countUnit } : {}),
     ...(rows.length === 0 ? { note: "Query returned 0 rows." } : {}),
   };
+}
+
+const VIEW_RECORD: Record<string, string> = {
+  v_households: "household", v_household_members: "member", v_accounts: "account",
+  v_positions: "position", v_transactions: "transaction", v_meeting_notes: "note",
+  v_emails: "email", v_calendar_events: "event", v_tasks: "task", v_proposals: "proposal",
+};
+
+/** The record type a query counts, when it reads exactly one view with no join. */
+export function countUnitOf(sql: string): string | undefined {
+  if (/\bjoin\b/i.test(sql)) return undefined;
+  const views = new Set([...sql.matchAll(/\bv_[a-z_]+\b/gi)].map((m) => m[0].toLowerCase()));
+  if (views.size !== 1) return undefined;
+  return VIEW_RECORD[[...views][0]!];
 }
 
 /** Resolves an advisor-mode cited record ID under RLS for the UI source drawer. */

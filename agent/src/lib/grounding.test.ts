@@ -229,3 +229,63 @@ describe("splitClaims", () => {
     expect(splitClaims("It was $4.50. [plaid_d] Next sentence.")).toEqual(["It was $4.50. [plaid_d] Next sentence."]);
   });
 });
+
+describe("count phrases from PR #30 review", () => {
+  const household = () => extractEvidence(JSON.stringify({
+    row_id: "hh_nair",
+    members: [{ name: "Priya" }, { name: "Dev" }],
+    accounts: [{ row_id: "acct_1" }, { row_id: "acct_2" }, { row_id: "acct_3" }],
+  }));
+
+  it("counts the last noun in a compound phrase", () => {
+    expect(checkNumericGrounding("The Nairs have 2 household members [hh_nair].", household())).toEqual([]);
+    expect(checkNumericGrounding("They hold 3 client accounts [hh_nair].", household())).toEqual([]);
+    // The single household citation must not vouch for "1 household member".
+    expect(checkNumericGrounding("The Nairs have 1 household member [hh_nair].", household())).toMatchObject([
+      { figure: "1 household member", kind: "count", reason: "not_in_source" },
+    ]);
+  });
+
+  it("does not take a later noun as the counted one", () => {
+    expect(checkNumericGrounding("Their 3 accounts hold positions [hh_nair].", household())).toEqual([]);
+  });
+
+  it("treats appointments and meetings as events, and trades as orders", () => {
+    const evidence = extractEvidence(JSON.stringify([
+      { row_id: "evt_dentist", title: "Dentist appointment" },
+      { row_id: "alpaca_o1", symbol: "MSFT" },
+      { row_id: "alpaca_o2", symbol: "AAPL" },
+    ]));
+    expect(checkNumericGrounding("You have 1 appointment this week [evt_dentist].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("There was 1 meeting [evt_dentist].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("You placed 2 trades [alpaca_o1] [alpaca_o2].", evidence)).toEqual([]);
+  });
+
+  it("keeps counts from every row of a grouped SQL result", () => {
+    const evidence = extractEvidence(JSON.stringify({
+      result_id: "computed_pgquery_g",
+      rows: [{ custodian: "Fidelity", account_count: 3 }, { custodian: "Schwab", account_count: 2 }],
+    }));
+    expect(checkNumericGrounding("Fidelity has 3 accounts [computed_pgquery_g].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("Schwab has 2 accounts [computed_pgquery_g].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("Schwab has 4 accounts [computed_pgquery_g].", evidence)).toMatchObject([{ reason: "not_in_source" }]);
+  });
+
+  it("uses the SQL tool's count_unit for bare COUNT(*) aliases", () => {
+    const evidence = extractEvidence(JSON.stringify({ result_id: "computed_pgquery_n", rows: [{ n: 36 }], count_unit: "household" }));
+    expect(checkNumericGrounding("You have 36 households [computed_pgquery_n].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("You have 36 accounts [computed_pgquery_n].", evidence)).toMatchObject([{ reason: "not_in_source" }]);
+    const unlabelled = extractEvidence(JSON.stringify({ result_id: "computed_pgquery_u", rows: [{ n: 36 }] }));
+    expect(checkNumericGrounding("You have 36 households [computed_pgquery_u].", unlabelled)).toMatchObject([{ reason: "not_in_source" }]);
+  });
+
+  it("matches client counts to household claims and back", () => {
+    const evidence = extractEvidence(JSON.stringify({
+      result_id: "computed_clients_m", client_count: 2,
+      clients: [{ row_id: "hh_a" }, { row_id: "hh_b" }],
+    }));
+    expect(checkNumericGrounding("2 households hold MSFT [computed_clients_m].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("2 clients hold MSFT [computed_clients_m].", evidence)).toEqual([]);
+    expect(checkNumericGrounding("3 households hold MSFT [computed_clients_m].", evidence)).toMatchObject([{ reason: "not_in_source" }]);
+  });
+});

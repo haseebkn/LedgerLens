@@ -29,3 +29,13 @@ describe("Postgres advisor SQL guard", () => {
     expect(guardPgSql("SELECT * FROM v_households LIMIT 5000").ok).toBe(false);
   });
 });
+
+describe("countUnitOf (numeric grounding for bare COUNT(*) aliases)", () => {
+  it("names the record type for a single-view query and nothing for joins or several views", async () => {
+    const { countUnitOf } = await import("./queries.js");
+    expect(countUnitOf("SELECT COUNT(*)::int AS n FROM v_households")).toBe("household");
+    expect(countUnitOf("SELECT count(*) FROM v_calendar_events WHERE starts_at > now()")).toBe("event");
+    expect(countUnitOf("SELECT count(*) FROM v_accounts a JOIN v_households h USING (household_id)")).toBeUndefined();
+    expect(countUnitOf("SELECT (SELECT count(*) FROM v_accounts), (SELECT count(*) FROM v_tasks)")).toBeUndefined();
+  });
+});

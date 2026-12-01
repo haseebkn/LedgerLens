@@ -11,9 +11,14 @@
  * because nothing it cites states that total.
  *
  * Counts are claims like "3 transactions" or "five Starbucks purchases":
- * a number (digits or one–twelve), up to two words, then a record noun. A
- * count passes against a count or list of the same record type, or that
- * many distinct cited records of the requested type. Zero counts are skipped.
+ * a number (digits or one–twelve), then up to three words that include a
+ * record noun. In a run of nouns the last one is what is counted, so
+ * "2 household members" counts members and "3 client accounts" counts
+ * accounts. Equivalent names are treated as one record type (an
+ * appointment or meeting is an event, a trade is an order, a client is a
+ * household, a holding is a position). A count passes against a count or
+ * list of the same record type, or that many distinct cited records of that
+ * type. Zero counts are skipped.
  *
  * Not checked: percentages, dates, and counts of other nouns.
  */
@@ -30,17 +35,53 @@ const NUMBER_WORDS: Record<string, number> = {
   seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
 };
 const RECORD_NOUNS = "transaction|purchase|order|trade|payment|charge|deposit|withdrawal|contribution|event|meeting|appointment|visit|account|household|client|position|holding|member|note|email|task|proposal|review";
+// A number followed by up to three words; checkNumericGrounding picks the
+// counted noun out of them (see countedNoun).
 const COUNT_PATTERN = new RegExp(
   String.raw`(?<![\w.,:/-])(\d{1,3}(?:,\d{3})+|\d+|${Object.keys(NUMBER_WORDS).join("|")})\s+` +
-  String.raw`(?:[A-Za-z'-]+\s+){0,2}?(${RECORD_NOUNS})s?\b`, "gi",
+  String.raw`((?:[A-Za-z'-]+\s+){0,2}[A-Za-z'-]+)`, "gi",
 );
 const NOUN_SET = new Set(RECORD_NOUNS.split("|"));
+// Names for the same record type, so a cited calendar event supports
+// "1 appointment" and a findClients result's client_count supports
+// "2 households".
+const CANONICAL_NOUN: Record<string, string> = {
+  client: "household", holding: "position", txn: "transaction",
+  appointment: "event", meeting: "event", visit: "event", trade: "order",
+};
+const canonical = (noun: string) => CANONICAL_NOUN[noun] ?? noun;
 const ID_NOUNS: Record<string, string[]> = {
-  hh: ["household", "client"], acct: ["account"], pos: ["position", "holding"],
+  hh: ["household"], acct: ["account"], pos: ["position"],
   txn: ["transaction"], plaid: ["transaction", "purchase"], alpaca: ["order"],
   note: ["note"], email: ["email"], evt: ["event"], calendar: ["event"],
   task: ["task"], prop: ["proposal"],
 };
+// Count columns whose alias names no record type ("COUNT(*) AS n"). They
+// count the result's count_unit, which the SQL tool reports when a query
+// reads a single view.
+const BARE_COUNT_FIELD = /^(?:n|count|cnt|num|total_count|row_count|record_count)$/i;
+
+function singular(word: string): string {
+  const w = word.toLowerCase().replace(/'s$/, "");
+  return w.endsWith("ss") ? w : w.replace(/s$/, "");
+}
+
+/**
+ * The record noun a count phrase is about: the last noun in the first run
+ * of record nouns. "household members" -> member, "client accounts" ->
+ * account, "accounts hold positions" -> account. Returns how many words of
+ * the phrase belong to the figure, so "2 household members" is reported
+ * whole.
+ */
+function countedNoun(phrase: string): { noun: string; words: number } | null {
+  const words = phrase.split(/\s+/);
+  let head = -1;
+  for (let i = 0; i < words.length; i++) {
+    if (NOUN_SET.has(singular(words[i]!))) head = i;
+    else if (head >= 0) break;
+  }
+  return head < 0 ? null : { noun: canonical(singular(words[head]!)), words: head + 1 };
+}
 
 export type Evidence = Map<string, Set<number>>;
 
@@ -73,7 +114,7 @@ function scalarNumber(value: unknown): number | null {
 function fieldNoun(key: string): string | undefined {
   const noun = key.replace(/_ids$/, "").split("_").at(-1)!.replace(/s$/, "");
   if (noun === "txn") return "transaction";
-  return NOUN_SET.has(noun) ? noun : undefined;
+  return NOUN_SET.has(noun) ? canonical(noun) : undefined;
 }
 
 function addEvidence(evidence: Evidence, id: unknown, figures: Figures): void {
@@ -120,8 +161,9 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
       const nested = visit(child, field, monetary && !/(?:^|_)(?:pct|percent|percentage|ratio)(?:_|$)/i.test(field));
       nested.amounts.forEach((amount) => figures.amounts.add(amount));
       // A member's own list sizes do not establish household-wide counts.
-      // A single SQL aggregate row and grouped spend totals carry named counts.
-      if (!Array.isArray(value) || key === "breakdown" || (key === "rows" && value.length === 1)) {
+      // SQL result rows and grouped spend totals carry named counts, one
+      // fact per row ("Fidelity: 3 accounts", "Schwab: 2 accounts").
+      if (!Array.isArray(value) || key === "breakdown" || key === "rows") {
         nested.counts.forEach((count) => figures.counts.add(count));
       }
       if (Array.isArray(child)) {
@@ -136,6 +178,18 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
     }
     if (!Array.isArray(value)) {
       const record = value as Record<string, unknown>;
+      const unit = typeof record.count_unit === "string" ? fieldNoun(record.count_unit) : undefined;
+      if (unit && Array.isArray(record.rows)) {
+        for (const row of record.rows) {
+          if (row === null || typeof row !== "object") continue;
+          for (const [field, cell] of Object.entries(row)) {
+            const count = scalarNumber(cell);
+            if (BARE_COUNT_FIELD.test(field) && count !== null && Number.isSafeInteger(count)) {
+              figures.counts.add(count + " " + unit);
+            }
+          }
+        }
+      }
       // In a transaction with an explicit row_id, its account_id is only
       // a reference. The transaction amount does not attest to that account's balance.
       const sourceKeys = record.row_id ? ["row_id", "result_id"] : [
@@ -204,7 +258,10 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
     for (const match of counts) {
       const value = countValue(match[1]!);
       if (value === null || value <= 0) continue;
-      const noun = match[2]!.toLowerCase();
+      const counted = countedNoun(match[2]!);
+      if (!counted) continue;
+      const noun = counted.noun;
+      const figure = `${match[1]} ${match[2]!.split(/\s+/).slice(0, counted.words).join(" ")}`;
       const stated = citedIds.some((id) => {
         const source = evidence.get(id);
         return source && countsBySource.get(source)?.has(value + " " + noun);
@@ -213,7 +270,7 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
         const prefix = id.startsWith("alpaca_account_") ? "acct" : id.split("_", 1)[0]!;
         return evidence.has(id) && ID_NOUNS[prefix]?.includes(noun);
       });
-      flag(match[0], "count", stated || records.length === value);
+      flag(figure, "count", stated || records.length === value);
     }
   }
   return warnings;
