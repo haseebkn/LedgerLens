@@ -3,7 +3,7 @@ import { withTenantContext, type TenantContext } from "../db/client.js";
 import { searchAdvisorNotes, type NoteSearchHit } from "../db/advisor-repo.js";
 import { createResultId } from "../lib/result-id.js";
 import { readComputedSnapshot, saveComputedSnapshot } from "../db/computed-results.js";
-import { guardPgSql } from "./sql-guard-pg.js";
+import { countsOneSnapshot, guardPgSql } from "./sql-guard-pg.js";
 
 /**
  * Deterministic, parameterized advisor queries running strictly inside
@@ -601,14 +601,22 @@ const VIEW_RECORD: Record<string, string> = {
   v_households: "household", v_household_members: "member", v_accounts: "account",
   v_positions: "position", v_transactions: "transaction", v_meeting_notes: "note",
   v_emails: "email", v_calendar_events: "event", v_tasks: "task", v_proposals: "proposal",
+  v_position_history: "position",
 };
+
+// Views that repeat each record once per snapshot date. Their rows count as
+// records only when the query keeps to one date per row (see countsOneSnapshot);
+// an unfiltered count is position-months, which must not back "N positions".
+const SNAPSHOT_VIEWS = new Set(["v_position_history"]);
 
 /** The record type a query counts, when it reads exactly one view with no join. */
 export function countUnitOf(sql: string): string | undefined {
   if (/\bjoin\b/i.test(sql)) return undefined;
   const views = new Set([...sql.matchAll(/\bv_[a-z_]+\b/gi)].map((m) => m[0].toLowerCase()));
   if (views.size !== 1) return undefined;
-  return VIEW_RECORD[[...views][0]!];
+  const view = [...views][0]!;
+  if (SNAPSHOT_VIEWS.has(view) && !countsOneSnapshot(sql)) return undefined;
+  return VIEW_RECORD[view];
 }
 
 /** Resolves an advisor-mode cited record ID under RLS for the UI source drawer. */

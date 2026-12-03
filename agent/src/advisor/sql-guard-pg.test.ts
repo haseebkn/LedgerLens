@@ -39,3 +39,33 @@ describe("countUnitOf (numeric grounding for bare COUNT(*) aliases)", () => {
     expect(countUnitOf("SELECT (SELECT count(*) FROM v_accounts), (SELECT count(*) FROM v_tasks)")).toBeUndefined();
   });
 });
+
+describe("countUnitOf for the monthly position history view", () => {
+  it.each([
+    ["one snapshot date", "SELECT COUNT(*)::int AS n FROM v_position_history WHERE as_of_date = '2026-09-30'"],
+    ["date ANDed with other filters", "SELECT count(*) FROM v_position_history h WHERE h.household_id = 'hh_priya_nair' AND h.as_of_date = DATE '2026-09-30'"],
+    ["date on the right of =", "SELECT count(*) AS n FROM v_position_history WHERE '2026-09-30' = as_of_date"],
+    ["grouped by date", "SELECT as_of_date, COUNT(*) AS n FROM v_position_history GROUP BY as_of_date ORDER BY as_of_date"],
+    ["grouped by date's position", "SELECT as_of_date, COUNT(*) AS n FROM v_position_history GROUP BY 1"],
+  ])("counts positions for %s", async (_label, sql) => {
+    const { countUnitOf } = await import("./queries.js");
+    expect(countUnitOf(sql)).toBe("position");
+  });
+
+  it.each([
+    ["no date filter (position-months)", "SELECT COUNT(*) AS n FROM v_position_history"],
+    ["a date OR another condition", "SELECT count(*) FROM v_position_history WHERE as_of_date = '2026-09-30' OR symbol = 'MSFT'"],
+    ["a date range", "SELECT count(*) FROM v_position_history WHERE as_of_date >= '2026-01-01'"],
+    ["a date compared with itself", "SELECT count(*) FROM v_position_history WHERE as_of_date = as_of_date"],
+    ["grouped by symbol across months", "SELECT symbol, COUNT(*) AS n FROM v_position_history GROUP BY symbol"],
+    ["grouped by a non-date position", "SELECT symbol, as_of_date, COUNT(*) AS n FROM v_position_history GROUP BY 1"],
+  ])("reports no unit for %s", async (_label, sql) => {
+    const { countUnitOf } = await import("./queries.js");
+    expect(countUnitOf(sql)).toBeUndefined();
+  });
+
+  it("still names current positions without a date filter", async () => {
+    const { countUnitOf } = await import("./queries.js");
+    expect(countUnitOf("SELECT COUNT(*) AS n FROM v_positions")).toBe("position");
+  });
+});
