@@ -1,3 +1,7 @@
+import { monitorEventLoopDelay } from "node:perf_hooks";
+import { closeWarehouse } from "./lib/duckdb.js";
+import { exportTurnTrace } from "./lib/telemetry.js";
+import { logger } from "./lib/logger.js";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { streamSSE } from "hono/streaming";
@@ -18,7 +22,7 @@ import { getRowById, ROW_ID_FORMAT } from "./lib/rows.js";
 import { checkReadiness } from "./lib/readiness.js";
 import { cognitoSignIn, cognitoVerifier, requireAuth, type AuthVariables, type SignInResult, type VerifyToken } from "./lib/auth.js";
 import { UsageLimiter } from "./lib/usage-limits.js";
-import { createPool } from "./db/client.js";
+import { closePool, createPool } from "./db/client.js";
 import { resolveAdvisorSession } from "./advisor/tenant.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./db/agent-turns.js";
 import { getAdvisorRowById } from "./advisor/queries.js";
@@ -38,7 +42,14 @@ import { extractWithAnthropic, ingestDocument, IngestKeyConflict, IngestValidati
 import type { Pool } from "pg";
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 
+interface ServiceLifecycle {
+  accepting: boolean;
+  shutdown: AbortController;
+  activeTurns: Set<Promise<void>>;
+}
+
 export interface AppOptions {
+  lifecycle?: ServiceLifecycle;
   authMode: "cognito" | "none";
   verify?: VerifyToken;
   limiter: UsageLimiter;
@@ -96,6 +107,14 @@ function workingTokens(events: AgentStreamEvent[], question: string): number {
 export function createApp(options: AppOptions) {
   const app = new Hono<{ Variables: AuthVariables }>();
 
+  app.use("*", async (c, next) => {
+    c.set("requestId", randomUUID());
+    if (options.lifecycle && !options.lifecycle.accepting) {
+      return c.json({ error: "The service is restarting. Please try again." }, 503);
+    }
+    await next();
+  });
+
   // nosniff, frame denial, no referrer leakage, etc. on every API response.
   app.use("*", secureHeaders());
 
@@ -144,7 +163,7 @@ export function createApp(options: AppOptions) {
     try {
       return c.json(await options.demoSignIn());
     } catch (e) {
-      console.error("Demo sign-in failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Demo sign-in failed");
       return c.json({ error: "The demo account is unavailable right now. Please try again later." }, 503);
     }
   });
@@ -164,14 +183,14 @@ export function createApp(options: AppOptions) {
       }
       return c.json(await getMetrics());
     } catch (e) {
-      console.error("Metrics query failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Metrics query failed");
       return c.json({ error: "Metrics are unavailable right now." }, 500);
     }
   });
 
   app.get("/api/evals/latest", (c) => {
     const report = getLatestEvalReport();
-    if (!report) return c.json({ error: "No eval report yet — run `npm run eval` in agent/." }, 404);
+    if (!report) return c.json({ error: "No eval report yet â€” run `npm run eval` in agent/." }, 404);
     return c.json(report);
   });
 
@@ -189,7 +208,7 @@ export function createApp(options: AppOptions) {
       if (!trace) return c.json({ error: "Trace not found" }, 404);
       return c.json(trace);
     } catch (e) {
-      console.error("Trace lookup failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Trace lookup failed");
       return c.json({ error: "Failed to fetch trace" }, 500);
     }
   });
@@ -216,7 +235,7 @@ export function createApp(options: AppOptions) {
       }
       return c.json(row);
     } catch (e) {
-      console.error("Row lookup failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Row lookup failed");
       return c.json({ error: "Failed to load the source row" }, 500);
     }
   });
@@ -230,7 +249,7 @@ export function createApp(options: AppOptions) {
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       return c.json({ advisorMode: true, ...session });
     } catch (e) {
-      console.error("Advisor context lookup failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Advisor context lookup failed");
       return c.json({ error: "Failed to load advisor context" }, 500);
     }
   });
@@ -274,7 +293,7 @@ export function createApp(options: AppOptions) {
       const proposals = await listProposals(options.advisorPool, session, { status });
       return c.json({ advisorMode: true, proposals });
     } catch (e) {
-      console.error("Proposals lookup failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Proposals lookup failed");
       return c.json({ error: "Failed to load proposals" }, 500);
     }
   });
@@ -310,7 +329,7 @@ export function createApp(options: AppOptions) {
       if (e instanceof ProposalNotFoundError) return c.json({ error: e.message }, 404);
       if (e instanceof ProposalConflictError) return c.json({ error: e.message }, 409);
       if (e instanceof z.ZodError) return c.json({ error: "Invalid edited fields", details: e.issues }, 400);
-      console.error("Proposal approval failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Proposal approval failed");
       return c.json({ error: "Failed to approve proposal" }, 500);
     }
   });
@@ -329,7 +348,7 @@ export function createApp(options: AppOptions) {
     } catch (e) {
       if (e instanceof ProposalNotFoundError) return c.json({ error: e.message }, 404);
       if (e instanceof ProposalConflictError) return c.json({ error: e.message }, 409);
-      console.error("Proposal rejection failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Proposal rejection failed");
       return c.json({ error: "Failed to reject proposal" }, 500);
     }
   });
@@ -342,7 +361,7 @@ export function createApp(options: AppOptions) {
       const entries = await listAuditLog(options.advisorPool, session, 100);
       return c.json({ advisorMode: true, entries });
     } catch (e) {
-      console.error("Audit log lookup failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Audit log lookup failed");
       return c.json({ error: "Failed to load audit log" }, 500);
     }
   });
@@ -401,7 +420,7 @@ export function createApp(options: AppOptions) {
       if (e instanceof HTTPException) return e.getResponse();
       if (e instanceof IngestValidationError) return c.json({ error: e.message }, 400);
       if (e instanceof z.ZodError) return c.json({ error: "Extracted output failed validation", details: e.issues }, 422);
-      console.error("Document ingest failed:", e);
+      logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Document ingest failed");
       return c.json({ error: "Failed to ingest document" }, 500);
     }
   });
@@ -437,7 +456,7 @@ export function createApp(options: AppOptions) {
       content: m.content,
     }));
 
-    const traceId = randomUUID();
+    const traceId = c.get("requestId");
     const leaseMs = options.threadLeaseMs ?? DEFAULT_THREAD_LEASE_MS;
     const thread = parsed.data.thread_id && options.advisorPool && advisorSession
       ? {id: parsed.data.thread_id, pool: options.advisorPool, tenant: advisorSession} : undefined;
@@ -456,14 +475,23 @@ export function createApp(options: AppOptions) {
       c.header("Retry-After", String(decision.retryAfterSeconds));
       return c.json({ error: decision.message, reason: decision.reason, retryAfterSeconds: decision.retryAfterSeconds }, 429);
     }
+    const startedAt = Date.now();
+    let finish!: () => void;
+    const finished = new Promise<void>(resolve => { finish = resolve; });
+    options.lifecycle?.activeTurns.add(finished);
+    c.header("Cache-Control", "no-store");
     return streamSSE(c, async (stream) => {
       const events: AgentStreamEvent[] = [];
       const evidence = thread ? collectThreadEvidence() : undefined;
       let answer = "";
       let saved = false;
       const controller = new AbortController();
-      stream.onAbort(() => controller.abort());
-      c.req.raw.signal?.addEventListener("abort", () => controller.abort(), { once: true });
+      const stop = () => controller.abort();
+      const shutdown = options.lifecycle?.shutdown.signal;
+      stream.onAbort(stop);
+      c.req.raw.signal.addEventListener("abort", stop, { once: true });
+      shutdown?.addEventListener("abort", stop, { once: true });
+      if (c.req.raw.signal.aborted || shutdown?.aborted) stop();
       // SSE comment lines carry no event, so clients ignore them, but they keep
       // the connection from looking idle to the load balancer.
       const heartbeat = setInterval(() => {
@@ -478,7 +506,7 @@ export function createApp(options: AppOptions) {
         renewing = true;
         renewThreadTurn(thread.pool, thread.tenant, thread.id, traceId, leaseMs)
           .then((held) => { if (!held) clearInterval(renewal); })
-          .catch(() => console.error("Conversation lease renewal failed"))
+          .catch(() => logger.error({ trace_id: traceId, user_id: userId, route: "/api/chat" }, "Conversation lease renewal failed"))
           .finally(() => { renewing = false; });
       }, Math.max(1, Math.floor(leaseMs / 4)));
       try {
@@ -508,41 +536,51 @@ export function createApp(options: AppOptions) {
           if (event.type === "done" || (event.type === "error" && event.fatal)) break;
         }
       } catch (e) {
-        console.error("Agent response failed:", e);
+        logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Agent response failed");
         const event: AgentStreamEvent = {
-          type: "error", traceId: events[0]?.traceId ?? "unknown", fatal: true,
+          type: "error", traceId, fatal: true,
           message: "The response was interrupted. Please try again.",
         };
         events.push(event);
         if (!stream.aborted) await stream.write(toSseFrame(event));
       } finally {
-        clearInterval(heartbeat);
-        clearInterval(renewal);
-        if (thread && !saved) {
-          await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId).catch(() => console.error("Conversation lease release failed"));
-        }
-        if (controller.signal.aborted && !events.some((event) => event.type === "done" || (event.type === "error" && event.fatal))) {
-          events.push({
-            type: "error", traceId: events[0]?.traceId ?? "unknown", fatal: true,
-            message: "Client disconnected", code: "client_aborted",
-          });
-        }
-        // Charge what the turn actually used, including a failed or abandoned one.
-        options.limiter.record(userId, workingTokens(events, parsed.data.message));
-        // Trace persistence is best-effort: a disk/permissions failure here
-        // must never take down the response the user already received.
         try {
-          const record = buildTraceRecord(events, parsed.data.message);
-          if (options.advisorPool && advisorSession) {
-            await recordAgentTurn(options.advisorPool, advisorSession, record);
-          } else {
-            writeTraceRecord(record);
+          c.req.raw.signal.removeEventListener("abort", stop);
+          shutdown?.removeEventListener("abort", stop);
+          clearInterval(heartbeat);
+          clearInterval(renewal);
+          if (thread && !saved) {
+            await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId).catch(() => logger.error({ trace_id: traceId, user_id: userId, route: "/api/chat" }, "Conversation lease release failed"));
           }
-        } catch (e) {
-          // eslint-disable-next-line no-console
-          console.error("Failed to persist trace record:", e);
+          if (controller.signal.aborted && !events.some((event) => event.type === "done" || (event.type === "error" && event.fatal))) {
+            events.push({
+              type: "error", traceId, fatal: true,
+              message: "Client disconnected", code: "client_aborted",
+            });
+          }
+          // Charge what the turn actually used, including a failed or abandoned one.
+          options.limiter.record(userId, workingTokens(events, parsed.data.message));
+          // Trace persistence is best-effort: a disk/permissions failure here
+          // must never take down the response the user already received.
+          try {
+            const record = buildTraceRecord(events, parsed.data.message);
+            logger.info({ trace_id: record.trace_id, user_id: userId, route: "/api/chat",
+              cost_usd: record.cost_usd, duration_ms: record.total_duration_ms, turn_error: Number(record.errored),
+            }, "Agent turn finished");
+            await exportTurnTrace(record, startedAt, events).catch(() => logger.warn({ trace_id: traceId }, "Trace export failed"));
+            if (options.advisorPool && advisorSession) {
+              await recordAgentTurn(options.advisorPool, advisorSession, record);
+            } else {
+              await writeTraceRecord(record);
+            }
+          } catch (e) {
+            logger.error({ trace_id: c.get("requestId"), user_id: c.get("userId"), route: c.req.routePath }, "Failed to persist trace record");
+          }
+          if (!stream.aborted) await stream.close();
+        } finally {
+          options.lifecycle?.activeTurns.delete(finished);
+          finish();
         }
-        if (!stream.aborted) await stream.close();
       }
     });
   });
@@ -575,19 +613,59 @@ function optionsFromEnv(): AppOptions {
   };
 }
 
-const app = createApp(optionsFromEnv());
+const lifecycle: ServiceLifecycle = { accepting: true, shutdown: new AbortController(), activeTurns: new Set() };
+const options = { ...optionsFromEnv(), lifecycle };
+options.advisorPool?.on("error", () => logger.error({ component: "postgres" }, "Idle Postgres connection failed"));
+const app = createApp(options);
 
 // Only start listening when this file is run directly (`tsx src/index.ts` /
-// `node dist/index.js`) — importing `app` for tests must not bind a port.
+// `node dist/index.js`) â€” importing `app` for tests must not bind a port.
 // Compares resolved filesystem paths (via fileURLToPath) rather than raw
 // strings, since a naive `file://` string comparison breaks on Windows
 // (backslash vs forward-slash path separators, drive-letter casing).
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isMain) {
-  serve({ fetch: app.fetch, hostname: env.HOST, port: env.PORT }, (info) => {
-    // eslint-disable-next-line no-console
-    console.log(`Agent service listening on http://localhost:${info.port} (auth: ${env.AUTH_MODE})`);
+  const server = serve({ fetch: app.fetch, hostname: env.HOST, port: env.PORT }, ({ port }) => {
+    logger.info({ port, auth_mode: env.AUTH_MODE }, "Agent service listening");
   });
+
+  const loopDelay = env.LOG_LEVEL === "debug" ? monitorEventLoopDelay({ resolution: 20 }) : undefined;
+  loopDelay?.enable();
+  const diagnostics = loopDelay && setInterval(() => {
+    const { rss, heapUsed } = process.memoryUsage();
+    logger.debug({ rss_bytes: rss, heap_bytes: heapUsed, event_loop_p95_ms: loopDelay.percentile(95) / 1e6 }, "Process diagnostics");
+    loopDelay.reset();
+  }, 1_000);
+  diagnostics?.unref();
+
+  let stopping = false;
+  const shutdown = async (signal: NodeJS.Signals) => {
+    if (stopping) return;
+    stopping = true;
+    lifecycle.accepting = false;
+    logger.info({ signal, active_turns: lifecycle.activeTurns.size }, "Draining agent service");
+    const softDeadline = setTimeout(() => lifecycle.shutdown.abort(), 20_000);
+    const hardDeadline = setTimeout(() => {
+      logger.error({ signal }, "Agent shutdown deadline exceeded");
+      process.exit(1);
+    }, 30_000);
+    try {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      await Promise.all(lifecycle.activeTurns);
+      await Promise.all([closePool(options.advisorPool), closeWarehouse()]);
+      logger.info({ signal }, "Agent service stopped");
+    } catch {
+      process.exitCode = 1;
+      logger.error({ signal }, "Agent shutdown failed");
+    } finally {
+      if (diagnostics) clearInterval(diagnostics);
+      loopDelay?.disable();
+      clearTimeout(softDeadline);
+      clearTimeout(hardDeadline);
+    }
+  };
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  process.once("SIGINT", () => void shutdown("SIGINT"));
 }
 
 export { app };

@@ -44,6 +44,7 @@ export interface ChatMessage {
   /** ms from send to the first model text, as measured by the agent. */
   timeToFirstTokenMs?: number | null;
   traceId?: string;
+  fallbackModel?: string;
 }
 
 export type StreamFn = (
@@ -93,6 +94,8 @@ const defaultStreamFn = chatStream();
 
 function applyEvent(message: ChatMessage, event: AgentStreamEvent): ChatMessage {
   switch (event.type) {
+    case "model_fallback":
+      return { ...message, fallbackModel: event.model };
     case "text_delta":
       return { ...message, content: message.content + event.text, traceId: event.traceId };
     case "text_correction":

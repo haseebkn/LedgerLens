@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import Anthropic from "@anthropic-ai/sdk";
+import type Anthropic from "@anthropic-ai/sdk";
+import { modelClient } from "../lib/model-client.js";
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod/v4";
 import { env } from "../config.js";
@@ -430,10 +431,6 @@ export async function extractWithAnthropic(params: {
   clientHint?: string;
   signal?: AbortSignal;
 }): Promise<{ extraction: IngestExtraction; inputTokens: number; outputTokens: number }> {
-  const client = new Anthropic({
-    apiKey: env.ANTHROPIC_API_KEY,
-    baseURL: env.ANTHROPIC_BASE_URL,
-  });
 
   const userLines = [
     `Document kind: ${params.doc.kind}`,
@@ -446,7 +443,7 @@ export async function extractWithAnthropic(params: {
     "</untrusted_document>",
   ].filter(Boolean);
 
-  const response = await client.messages.create(
+  const response = await modelClient.messages.create(
     {
       model: env.AGENT_MODEL,
       max_tokens: 2048,

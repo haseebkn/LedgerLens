@@ -381,6 +381,30 @@ describe("sign-in and limits (AUTH_MODE=cognito)", () => {
     expect(frames.map((f) => JSON.parse(f.slice(6)).type)).toEqual(["text_delta", "done"]);
   });
 
+  it("drains an active turn and refuses new chat during shutdown", async () => {
+    const lifecycle = { accepting: true, shutdown: new AbortController(), activeTurns: new Set<Promise<void>>() };
+    const started = Promise.withResolvers<void>();
+    mocks.runAgentTurn.mockImplementation(async function* ({ signal }: { signal: AbortSignal }) {
+      const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      started.resolve();
+      await aborted;
+      yield { type: "error", fatal: true, traceId: "route-test", message: "Turn cancelled" };
+    });
+    const draining = createApp({ authMode: "none", limiter: new UsageLimiter(limits), lifecycle });
+    const response = await post(draining);
+    const body = response.text();
+    await started.promise;
+    expect(lifecycle.activeTurns.size).toBe(1);
+    lifecycle.accepting = false;
+    expect((await post(draining)).status).toBe(503);
+    const active = [...lifecycle.activeTurns];
+    lifecycle.shutdown.abort();
+    await Promise.all(active);
+    expect(await body).toContain("Turn cancelled");
+    expect(lifecycle.activeTurns.size).toBe(0);
+    expect(mocks.runAgentTurn).toHaveBeenCalledOnce();
+  });
+
   it("sets security headers on API responses", async () => {
     const res = await app.request("/api/health");
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { hasModelPricing } from "./lib/usage.js";
 
 /**
  * Fail-fast environment schema. The process refuses to boot rather than
@@ -9,7 +10,13 @@ const EnvSchema = z.object({
   HOST: z.string().min(1).default("127.0.0.1"),
   PORT: z.coerce.number().int().positive().max(65535).default(8787),
   ANTHROPIC_API_KEY: z.string().min(1, "ANTHROPIC_API_KEY is required to run the agent loop"),
-  AGENT_MODEL: z.string().default("claude-sonnet-5"),
+  AGENT_MODEL: z.string().refine(hasModelPricing, "AGENT_MODEL has no token pricing configured").default("claude-sonnet-5"),
+  AGENT_FALLBACK_MODEL: z.string().default("claude-haiku-5-5")
+    .refine((value) => value === "" || hasModelPricing(value), "AGENT_FALLBACK_MODEL has no token pricing configured")
+    .transform((value) => value || undefined),
+  ANTHROPIC_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
+  ANTHROPIC_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+  AGENT_TURN_TIMEOUT_MS: z.coerce.number().int().positive().max(600_000).default(90_000),
   // Optional override of the Anthropic API endpoint, for the CI smoke test's
   // fake model server. Empty means "not set", never "use an empty URL".
   ANTHROPIC_BASE_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().url().optional()),
@@ -56,6 +63,8 @@ const EnvSchema = z.object({
   TASK_BUDGET_TOKENS: z.coerce.number().int().min(20000).default(64000),
 
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.preprocess((value) => value === "" ? undefined : value, z.url({ protocol: /^https?$/ }).optional()),
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: z.preprocess((value) => value === "" ? undefined : value, z.url({ protocol: /^https?$/ }).optional()),
 
   // Sign-in. "none" is for local development and tests only: every request
   // is one local user. Deployments set "cognito" (infra/aws/ecs.tf).
