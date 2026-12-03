@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, errorMessage } from "../lib/api.js";
 import { ChatView } from "./ChatView.js";
 import { restoreMessage, type SavedMessage } from "../hooks/useAgentChat.js";
@@ -22,11 +22,23 @@ const threadInUrl = () => new URLSearchParams(window.location.search).get("threa
 
 export function ThreadedChat() {
   const [selected, setSelected] = useState(threadInUrl);
+  // Mirrors `selected` for the popstate listener, which is registered once.
+  const selectedRef = useRef(selected);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [view, setView] = useState<Conversation | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<{ id: string; message: string } | null>(null);
   const [creating, setCreating] = useState(false);
+
+  // A conversation fetched for an earlier selection must not mount the chat:
+  // useAgentChat reads its messages only once, so returning to a thread via
+  // Back/Forward would otherwise show it without the turns saved since.
+  function choose(id: string | null) {
+    if (id === selectedRef.current) return;
+    selectedRef.current = id;
+    setView(null);
+    setSelected(id);
+  }
 
   const refreshList = useCallback((signal?: AbortSignal) => {
     void request<{ threads: Thread[] }>("/api/threads", { signal }).then((result) => {
@@ -40,7 +52,7 @@ export function ThreadedChat() {
   useEffect(() => {
     const controller = new AbortController();
     refreshList(controller.signal);
-    const fromHistory = () => setSelected(threadInUrl());
+    const fromHistory = () => choose(threadInUrl());
     window.addEventListener("popstate", fromHistory);
     return () => {
       controller.abort();
@@ -66,7 +78,7 @@ export function ThreadedChat() {
     const url = new URL(window.location.href);
     url.searchParams.set("thread", id);
     window.history.pushState(null, "", url);
-    setSelected(id);
+    choose(id);
   }
 
   async function start() {
