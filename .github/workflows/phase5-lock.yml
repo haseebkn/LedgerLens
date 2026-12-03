@@ -22,8 +22,8 @@ jobs:
         run: |
           node --input-type=module <<'NODE' > /tmp/pino-packages
           import { createRequire } from 'node:module';
-          import { readFileSync } from 'node:fs';
-          import { dirname, relative } from 'node:path';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { dirname, join, relative } from 'node:path';
           const seen = new Set();
           function collect(file) {
             if (seen.has(file)) return;
@@ -31,7 +31,9 @@ jobs:
             const pkg = JSON.parse(readFileSync(file));
             const resolve = createRequire(file).resolve;
             for (const dep of Object.keys(pkg.dependencies ?? {})) {
-              collect(resolve(dep + '/package.json'));
+              const manifest = resolve.paths(dep).map(dir => join(dir, dep, 'package.json')).find(existsSync);
+              if (!manifest) throw new Error('Missing package ' + dep);
+              collect(manifest);
             }
           }
           collect(createRequire(import.meta.url).resolve('pino/package.json'));
