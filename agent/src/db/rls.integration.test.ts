@@ -29,7 +29,9 @@ import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
 import { buildTraceRecord } from "../lib/trace-accumulator.js";
-import { beginThreadTurn, createThread, finishThreadTurn, getThread, ThreadBusyError, ThreadNotFoundError } from "./threads.js";
+import {
+  beginThreadTurn, createThread, finishThreadTurn, getThread, renewThreadTurn, ThreadBusyError, ThreadNotFoundError,
+} from "./threads.js";
 
 /**
  * Real Postgres + pgvector + Row-Level Security integration suite.
@@ -155,6 +157,26 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(JSON.stringify(history)).not.toContain("computed_missing_snapshot");
     await finishThreadTurn(pool, SARAH, thread.id, nextTrace);
     expect((await getThread(pool, SARAH, thread.id))?.messages).toHaveLength(2);
+  });
+
+  it("renews only the owner's live turn lease, and frees a conversation whose turn stopped renewing", async () => {
+    const thread = await createThread(pool, SARAH);
+    const crashed = randomUUID();
+    await beginThreadTurn(pool, SARAH, thread.id, crashed, 10, 30_000);
+    expect(await renewThreadTurn(pool, SARAH, thread.id, crashed, 30_000)).toBe(true);
+    expect(await renewThreadTurn(pool, SARAH, thread.id, randomUUID(), 30_000)).toBe(false);
+    expect(await renewThreadTurn(pool, MARCUS, thread.id, crashed, 30_000)).toBe(false);
+    // The owner stops renewing (its process died) and its short lease runs out.
+    expect(await renewThreadTurn(pool, SARAH, thread.id, crashed, 1)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const next = randomUUID();
+    expect(await beginThreadTurn(pool, SARAH, thread.id, next, 10, 30_000)).toEqual([]);
+    // The stalled turn can neither renew nor finish once another turn holds the lease.
+    expect(await renewThreadTurn(pool, SARAH, thread.id, crashed, 30_000)).toBe(false);
+    await expect(finishThreadTurn(pool, SARAH, thread.id, crashed, {question: "Late?", answer: "Late."}))
+      .rejects.toBeInstanceOf(ThreadBusyError);
+    await finishThreadTurn(pool, SARAH, thread.id, next);
+    expect(await renewThreadTurn(pool, SARAH, thread.id, next, 30_000)).toBe(false);
   });
 
   it("rejects the administrative connection before tenant work when no safe role is selected", async (test) => {
