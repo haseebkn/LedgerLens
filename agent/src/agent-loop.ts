@@ -18,6 +18,7 @@ import {
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
 import { checkNumericGrounding, extractEvidence, type Evidence } from "./lib/grounding.js";
 import type { AgentStreamEvent, SpanType } from "./streaming-types.js";
+import type { SavedToolResult } from "./lib/thread-evidence.js";
 
 const client = new Anthropic({
   apiKey: env.ANTHROPIC_API_KEY,
@@ -64,6 +65,7 @@ export async function* runAgentTurn(params: {
   now?: Date;
   signal?: AbortSignal;
   advisorContext?: { pool: Pool; tenant: TenantContext };
+  onToolEvidence?: (result: SavedToolResult) => void;
 }): AsyncGenerator<AgentStreamEvent> {
   const traceId = params.traceId ?? randomUUID();
   const seenRowIds = new Set<string>();
@@ -71,6 +73,19 @@ export async function* runAgentTurn(params: {
   let usage = emptyUsage();
   const toolNameById = new Map<string, string>();
   const pendingProposals: ProposalRecord[] = [];
+
+  // Only server-owned threads supply tool_result blocks. User and assistant prose
+  // (including historical answers) cannot grant a citation or support a figure.
+  if (params.advisorContext) {
+    for (const message of params.history) {
+      if (message.role !== "user" || !Array.isArray(message.content)) continue;
+      for (const block of message.content) {
+        if (block.type !== "tool_result" || block.is_error || typeof block.content !== "string") continue;
+        for (const rowId of extractRowIdsFromToolResult(block.content)) seenRowIds.add(rowId);
+        extractEvidence(block.content, evidence);
+      }
+    }
+  }
 
   const activeTools = params.advisorContext
     ? makeAdvisorTools({
@@ -229,6 +244,8 @@ export async function* runAgentTurn(params: {
             if (!block.is_error) {
               for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
               extractEvidence(text, evidence);
+              const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
+              if (call) params.onToolEvidence?.({id: call.id, name: call.name, input: call.input, content: text});
             }
             if (block.is_error) batchHadError = true;
 

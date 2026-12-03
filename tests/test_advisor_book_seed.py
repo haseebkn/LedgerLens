@@ -1,7 +1,9 @@
 import importlib.util
 import sys
+from collections import defaultdict
 from datetime import date
 from pathlib import Path
+from unittest import TestCase
 
 SEED_PATH = (
     Path(__file__).resolve().parents[1]
@@ -110,3 +112,67 @@ def test_advisor_book_contains_all_four_deliberate_messes_and_anchors():
         h for h in book["households"] if h["household_id"] == "hh_marcus_anchor"
     )
     assert owen["advisor_id"] == "adv_marcus"
+
+
+def test_monthly_positions_reconcile_to_current_accounts_and_trades():
+    book = _load_module().generate_advisor_book()
+    current = {p["position_id"]: p for p in book["positions"] if "snapshot_of" not in p}
+    by_holding = defaultdict(list)
+    for p in book["positions"]:
+        by_holding[p.get("snapshot_of", p["position_id"])].append(p)
+
+    assert len({p["position_id"] for p in book["positions"]}) == len(book["positions"])
+    assert set(current) == set(by_holding)
+    for position_id, snapshots in by_holding.items():
+        assert len({p["as_of_date"] for p in snapshots}) == 12
+        account_ids = {p["account_id"] for p in snapshots}
+        assert account_ids == {current[position_id]["account_id"]}
+        for p in snapshots:
+            assert p["market_value"] == round(p["market_price"] * p["quantity"], 2)
+    for account in book["accounts"]:
+        value = sum(
+            p["market_value"]
+            for p in current.values()
+            if p["account_id"] == account["account_id"]
+        )
+        assert round(value + account["cash_balance"], 2) == account["market_value"]
+
+    msft = {p["as_of_date"]: p for p in by_holding["pos_0001"]}
+    assert msft["2026-09-30"]["quantity"] == 150
+    assert msft["2026-10-31"]["quantity"] == msft["2026-11-30"]["quantity"] == 160
+    assert msft["2026-09-30"]["market_price"] != msft["2026-11-30"]["market_price"]
+
+
+def test_alpaca_fixture_attaches_only_the_executed_order_to_its_owned_account():
+    mod = _load_module()
+    plain = mod.generate_advisor_book()
+    book = mod.generate_advisor_book(with_alpaca_fixture=True)
+    assert len(book["transactions"]) == len(plain["transactions"]) + 1
+    assert book["transactions"][:-1] == plain["transactions"]
+    fill = book["transactions"][-1]
+    assert fill["transaction_id"] == "txn_alpaca_fixture_order_1"
+    assert fill["advisor_id"] == "adv_sarah"
+    assert fill["household_id"] == "hh_priya_nair"
+    assert fill["account_id"] == "acct_priya_tfsa"
+    assert (fill["symbol"], fill["quantity"], fill["amount"]) == ("AAPL", 5, -951.25)
+    assert fill["txn_date"] == "2026-01-02"
+    holdings = {
+        p["as_of_date"]: p
+        for p in book["positions"]
+        if p["account_id"] == "acct_priya_tfsa" and p["symbol"] == "AAPL"
+    }
+    assert holdings["2025-12-31"]["quantity"] == 135
+    assert holdings["2026-01-31"]["quantity"] == 140
+    with TestCase().assertRaisesRegex(ValueError, "does not belong"):
+        mod._sandbox_fills(
+            [
+                {
+                    "account_id": "acct_priya_tfsa",
+                    "firm_id": mod.FIRM_ID,
+                    "advisor_id": "adv_marcus",
+                    "household_id": "hh_marcus_anchor",
+                }
+            ],
+            date(2026, 1, 1),
+            date(2026, 11, 30),
+        )

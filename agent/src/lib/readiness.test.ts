@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Pool } from "pg";
 
 const mocks = vi.hoisted(() => ({ queryRows: vi.fn() }));
 vi.mock("./duckdb.js", () => ({ queryRows: mocks.queryRows }));
@@ -24,6 +25,18 @@ describe("readiness checks", () => {
     expect(await checkRetrieval(async () => new Response("{}", { status: 503 }))).toBe("failed");
     expect(await checkRetrieval(async () => { throw new TypeError("fetch failed"); })).toBe("failed");
     expect(await checkRetrieval(async () => new Response("{}", { status: 200 }))).toBe("ok");
+  });
+
+  it("checks Postgres tables and pgvector for the advisor demo", async () => {
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rows: [{ warehouse: true, retrieval: true }] })
+      .mockResolvedValueOnce({ rows: [{ warehouse: true, retrieval: false }] })
+      .mockRejectedValueOnce(new Error("offline"));
+    const pool = { query } as unknown as Pool;
+    expect((await checkReadiness(pool)).ready).toBe(true);
+    expect(await checkReadiness(pool)).toMatchObject({ ready: false, checks: { retrieval: "failed" } });
+    expect(await checkReadiness(pool)).toMatchObject({ ready: false, checks: { warehouse: "failed" } });
+    expect(mocks.queryRows).not.toHaveBeenCalled();
   });
 
   it("is ready only when both checks pass", async () => {

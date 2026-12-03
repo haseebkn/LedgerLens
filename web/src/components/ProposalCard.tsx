@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import type { ProposalPayload } from "financial-context-agent/streaming-types";
 import { apiFetch, errorMessage } from "../lib/api.js";
 import { CitationChip } from "./CitationChip.js";
+import { ProposalDecisions } from "../lib/proposal-decisions.js";
 
 const KIND_LABEL: Record<ProposalPayload["kind"], string> = {
   crm_update: "CRM Update",
@@ -22,16 +23,16 @@ function formatVal(val: unknown): string {
  * the server's append-only audit trail.
  */
 export function ProposalCard({
-  proposal,
+  proposal: original,
   onUpdated,
 }: {
   proposal: ProposalPayload;
   onUpdated?: (updated: ProposalPayload) => void;
 }) {
+  const shared = useContext(ProposalDecisions);
+  const proposal = shared?.decisions[original.proposalId] ?? original;
   const [editing, setEditing] = useState(false);
-  const [draftAfter, setDraftAfter] = useState<Record<string, string>>(() =>
-    Object.fromEntries(Object.entries(proposal.after).map(([k, v]) => [k, formatVal(v)])),
-  );
+  const [draftAfter, setDraftAfter] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -46,6 +47,7 @@ export function ProposalCard({
       });
       if (!res.ok) throw new Error(await errorMessage(res, `Failed to ${decision} proposal (${res.status})`));
       const data = (await res.json()) as { proposal: ProposalPayload };
+      shared?.recordDecision(data.proposal);
       setEditing(false);
       onUpdated?.(data.proposal);
     } catch (e) {
@@ -71,7 +73,7 @@ export function ProposalCard({
       <p className="proposal-summary">{proposal.summary}</p>
 
       <div className="proposal-diff">
-        {editing ? (
+        {editing && isPending ? (
           <div className="proposal-edit-form">
             {fields.map((field) => (
               <label key={field} className="proposal-edit-field">
@@ -139,7 +141,11 @@ export function ProposalCard({
               <button type="button" className="proposal-btn proposal-btn--approve" disabled={busy} onClick={() => void decide("approve")}>
                 {busy ? "Applying…" : "Approve"}
               </button>
-              <button type="button" className="proposal-btn" disabled={busy} onClick={() => setEditing(true)}>
+              <button type="button" className="proposal-btn" disabled={busy} onClick={() => {
+                setDraftAfter(Object.fromEntries(Object.entries(proposal.after).map(([key, value]) => [key, formatVal(value)])));
+                setError(null);
+                setEditing(true);
+              }}>
                 Edit
               </button>
               <button type="button" className="proposal-btn proposal-btn--reject" disabled={busy} onClick={() => void decide("reject")}>

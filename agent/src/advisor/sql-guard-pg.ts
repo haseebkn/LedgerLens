@@ -16,6 +16,7 @@ export const ALLOWED_ADVISOR_VIEWS = new Set([
   "v_household_members",
   "v_accounts",
   "v_positions",
+  "v_position_history",
   "v_transactions",
   "v_meeting_notes",
   "v_emails",
@@ -155,4 +156,52 @@ export function guardPgSql(sqlInput: string): PgGuardResult {
 
   const finalSql = hasExplicitLimit(stmt as unknown as AstNode) ? sql : `${sql}\nLIMIT ${DEFAULT_ROW_LIMIT}`;
   return { ok: true, sql: finalSql };
+}
+
+function columnName(node: unknown): string | undefined {
+  if (!isNode(node) || node.type !== "column_ref") return undefined;
+  const column = node.column;
+  if (typeof column === "string") return column.toLowerCase();
+  if (isNode(column) && isNode(column.expr) && typeof column.expr.value === "string") return column.expr.value.toLowerCase();
+  return undefined;
+}
+
+/** `as_of_date = <value>` inside an AND-only WHERE clause; OR, ranges and column-to-column tests do not count. */
+function pinsDate(where: unknown, column: string): boolean {
+  if (!isNode(where) || where.type !== "binary_expr") return false;
+  const operator = String(where.operator).toUpperCase();
+  if (operator === "AND") return pinsDate(where.left, column) || pinsDate(where.right, column);
+  if (operator !== "=") return false;
+  const isColumn = (node: unknown) => isNode(node) && node.type === "column_ref";
+  return (columnName(where.left) === column && !isColumn(where.right))
+    || (columnName(where.right) === column && !isColumn(where.left));
+}
+
+/**
+ * Whether every row a query counts comes from a single snapshot date, so a
+ * count over a snapshot view (v_position_history repeats each position once
+ * per month end) is a count of positions rather than position-months: the
+ * WHERE clause pins `column` to one value, or the query groups by it (by
+ * name or by its position in the select list).
+ */
+export function countsOneSnapshot(sql: string, column = "as_of_date"): boolean {
+  let statements;
+  try {
+    statements = parser.astify(sql, PARSE_OPTS);
+  } catch {
+    return false;
+  }
+  const stmt = (Array.isArray(statements) ? statements[0] : statements) as unknown;
+  if (!isNode(stmt) || stmt.type !== "select") return false;
+  if (pinsDate(stmt.where, column)) return true;
+  const groupBy = isNode(stmt.groupby) ? stmt.groupby.columns : stmt.groupby;
+  const selected = Array.isArray(stmt.columns) ? stmt.columns : [];
+  return Array.isArray(groupBy) && groupBy.some((item) => {
+    if (columnName(item) === column) return true;
+    if (isNode(item) && item.type === "number" && Number.isInteger(item.value)) {
+      const target = selected[Number(item.value) - 1];
+      return isNode(target) && columnName(target.expr) === column;
+    }
+    return false;
+  });
 }

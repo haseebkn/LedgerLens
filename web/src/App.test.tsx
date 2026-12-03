@@ -24,13 +24,16 @@ const json = (body: unknown, status = 200) =>
 /** Routes fetch by path; `chat` answers POST /api/chat. */
 function stubApi(options: {
   authRequired?: boolean;
+  advisorMode?: boolean;
   chat?: (init?: RequestInit) => Response;
 } = {}) {
   const calls: { path: string; init?: RequestInit }[] = [];
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
     calls.push({ path, init });
-    if (path === "/api/auth/config") return json({ authRequired: options.authRequired ?? false, demoAvailable: true });
+    if (path === "/api/auth/config") return json({ authRequired: options.authRequired ?? false, demoAvailable: true, advisorMode: options.advisorMode });
+    if (path === "/api/threads") return json(init?.method === "POST" ? { id: "thread-1", title: "Portfolio" } : { threads: [] });
+    if (path === "/api/threads/thread-1") return json({ id: "thread-1", title: "Portfolio", messages: [] });
     if (path === "/api/auth/demo") return json({ accessToken: "demo-token", expiresIn: 3600 });
     if (path === "/api/chat") return options.chat ? options.chat(init) : sseResponse([DONE]);
     return json({ error: "not stubbed" }, 404);
@@ -51,6 +54,22 @@ afterEach(() => {
 });
 
 describe("workspace navigation", () => {
+  it("opens advisor conversations with client prompts and sends the selected workflow to its thread", async () => {
+    const { calls } = stubApi({ advisorMode: true });
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "New conversation" }));
+      const review = await screen.findByRole("button", { name: "Prepare a portfolio review for Priya Nair." });
+      expect(screen.getByRole("button", { name: "Which clients hold MSFT?" })).toBeInTheDocument();
+      expect(screen.queryByText("What's my current cash balance?")).not.toBeInTheDocument();
+      fireEvent.click(review);
+      await vi.waitFor(() => expect(calls.find((call) => call.path === "/api/chat")).toBeDefined());
+      const request = calls.find((call) => call.path === "/api/chat")!;
+      expect(JSON.parse(String(request.init?.body))).toMatchObject({ message: "Prepare a portfolio review for Priya Nair.", thread_id: "thread-1" });
+    } finally {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  });
   it("keeps the conversation draft mounted when visiting metrics", async () => {
     stubApi();
     render(<App />);

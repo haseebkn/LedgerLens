@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import type { Pool } from "pg";
+import { describe, expect, it, vi } from "vitest";
 import {
   detectPromptInjection,
+  ingestDocument,
+  IngestKeyConflict,
   IngestExtractionSchema,
   quarantineInjectedExtraction,
 } from "./ingest.js";
@@ -102,4 +105,61 @@ describe("Phase 3.5 prompt-injection detection and quarantine", () => {
       }),
     ).toThrow();
   });
+});
+
+it.each([undefined, "6fd9d81e-e810-4d69-abf4-d38124a13bb9"])("rolls back the source and pending proposals on failure (key %s)", async (idempotencyKey) => {
+  const writes: string[] = [];
+  let checkpoint = 0;
+  const query = async (sql: string) => {
+    if (sql.includes("pg_catalog.pg_roles")) return { rows: [{ enforces_rls: true }] };
+    if (sql.includes("pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
+    if (sql.startsWith("BEGIN")) checkpoint = writes.length;
+    if (sql === "ROLLBACK") writes.length = checkpoint;
+    if (sql.includes("SELECT household_id, name FROM households")) {
+      return { rows: [{ household_id: "hh_example", name: "Example Family" }] };
+    }
+    if (sql.includes("INSERT INTO meeting_notes")) writes.push("note");
+    if (sql.includes("INSERT INTO proposals")) {
+      if (writes.includes("task")) throw new Error("proposal insert failed");
+      writes.push("task");
+      return { rows: [{ proposal_id: "prop_example", status: "pending" }] };
+    }
+    return { rows: [] };
+  };
+  const pool = { connect: async () => ({ query, release() {} }) } as unknown as Pool;
+  const extraction = IngestExtractionSchema.parse({
+    client_name_or_id: "hh_example", title: "Review actions", action_items: [
+      { title: "Schedule review" }, { title: "Confirm contact details" },
+    ],
+  });
+  await expect(ingestDocument(pool, { firmId: "firm_test", advisorId: "adv_test" }, {
+    kind: "transcript", content: "Schedule a review and confirm contact details.", idempotencyKey,
+  }, { extractFn: async () => ({ extraction, inputTokens: 1, outputTokens: 1 }) }))
+    .rejects.toThrow("proposal insert failed");
+  expect(writes).toEqual([]);
+});
+
+it("replays an identical response without repeating extraction or writing another note", async () => {
+  const extraction = IngestExtractionSchema.parse({ client_name_or_id: "hh_example", title: "Quarterly review" });
+  const extractFn = vi.fn(async () => ({ extraction, inputTokens: 3, outputTokens: 2 }));
+  let receipt: { request_hash: string; response: unknown } | undefined;
+  let insertedNotes = 0;
+  const query = async (sql: string, params: string[] = []) => {
+    if (sql.includes("pg_catalog.pg_roles")) return { rows: [{ enforces_rls: true }] };
+    if (sql.includes("pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
+    if (sql.includes("SELECT request_hash, response")) return { rows: receipt ? [receipt] : [] };
+    if (sql.includes("SELECT household_id, name")) return { rows: [{ household_id: "hh_example", name: "Example" }] };
+    if (sql.includes("INSERT INTO meeting_notes")) insertedNotes++;
+    if (sql.includes("INSERT INTO ingest_receipts")) receipt = { request_hash: params[3]!, response: JSON.parse(params[4]!) };
+    return { rows: [] };
+  };
+  const pool = { connect: async () => ({ query, release() {} }) } as unknown as Pool;
+  const ctx = { firmId: "firm", advisorId: "advisor" };
+  const input = { kind: "transcript" as const, idempotencyKey: "6372ea32-970c-4a2f-ab6b-1c8797b9c543", content: "Full original document." };
+  const original = await ingestDocument(pool, ctx, input, { extractFn });
+  expect(await ingestDocument(pool, ctx, input, { extractFn })).toEqual(original);
+  await expect(ingestDocument(pool, ctx, { ...input, filename: "another.txt" }, { extractFn })).rejects.toThrow(IngestKeyConflict);
+  expect(extractFn).toHaveBeenCalledTimes(1);
+  expect(insertedNotes).toBe(1);
+  expect(JSON.stringify(receipt)).not.toContain(input.content);
 });

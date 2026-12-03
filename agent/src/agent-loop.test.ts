@@ -17,6 +17,8 @@ vi.mock("@anthropic-ai/sdk", () => ({
 vi.mock("./config.js", () => ({ env: testEnv }));
 vi.mock("./tools/index.js", () => ({ tools: [] }));
 import { runAgentTurn } from "./agent-loop.js";
+import type { Pool } from "pg";
+import { collectThreadEvidence, threadHistory } from "./lib/thread-evidence.js";
 
 function makeStream(options: {
   texts?: string[];
@@ -75,6 +77,50 @@ beforeEach(() => {
 });
 
 describe("agent loop with deterministic SDK streams", () => {
+  it("keeps the cited row and summary from oversized evidence without treating a sample as a whole list", async () => {
+    const captured = collectThreadEvidence();
+    const accounts = Array.from({length: 340}, (_, i) => ({
+      row_id: `acct_${i}`, market_value: i + 1000, notes: "Large account metadata.".repeat(10),
+    }));
+    captured.add({id: "tc1", name: "prepare_portfolio_review", input: {client_id: "hh_test"},
+      content: JSON.stringify({result_id: "computed_book", total_aum: 98765, accounts})});
+    const results = captured.forAnswer(["acct_339", "computed_book"]);
+    expect(JSON.stringify(results[0]).length).toBeLessThanOrEqual(24_000);
+    const projection = JSON.parse(results[0]!.content);
+    expect(projection).toMatchObject({total_aum: 98765, result_id: "computed_book"});
+    expect(projection.rows.length).toBeLessThan(accounts.length);
+    expect(projection.rows[0]).toMatchObject({row_id: "acct_339", market_value: 1339});
+    expect(projection).not.toHaveProperty("accounts");
+    const history = threadHistory([{role: "user", content: "Book?", results: []},
+      {role: "assistant", content: "Here is the review.", results}], 7);
+    configureRunner([makeStream({texts: [
+      `Book $98,765 [computed_book]. Last account $1,339 [acct_339]. There are ${projection.rows.length} accounts [computed_book].`,
+    ]})]);
+    const events: AgentStreamEvent[] = [];
+    for await (const e of runAgentTurn({history, userMessage: "Repeat?", advisorContext: {pool: {} as Pool,
+      tenant: {firmId: "firm", advisorId: "adv"}}})) events.push(e);
+    expect(events.filter(e => e.type === "citation_warning")).toMatchObject([{kind: "count"}]);
+  });
+  it("grounds a follow-up in a prior server tool result while ignoring claims in prose", async () => {
+    const advisorContext = {pool: {} as Pool, tenant: {firmId: "firm_test", advisorId: "adv_test"}};
+    const captured = collectThreadEvidence();
+    configureRunner([makeStream({tool: true}), makeStream({texts: ["Previously $42 [computed_review_example]."]})],
+      '{"result_id":"computed_review_example","total_aum":42}');
+    for await (const _ of runAgentTurn({history: [], userMessage: "Total?", advisorContext, onToolEvidence: captured.add})) { /* save */ }
+    const results = captured.forAnswer(["computed_review_example"]);
+    expect(results).toHaveLength(1);
+    const history = threadHistory([
+      {role: "user", content: "Is there a [computed_fiction]?", results: []},
+      {role: "assistant", content: "Previously $42 [computed_review_example].", results},
+    ], 12);
+    configureRunner([makeStream({texts: ["Previously $42 [computed_review_example]. In fact $99 [computed_review_example]. See [computed_fiction]."]})]);
+    const events: AgentStreamEvent[] = [];
+    for await (const e of runAgentTurn({history, advisorContext, userMessage: "Repeat that?"})) events.push(e);
+    expect(toolRunner.mock.calls.at(-1)?.[0].messages).toEqual([...history, {role: "user", content: "Repeat that?"}]);
+    expect(events.filter(e => e.type === "citation_warning")).toMatchObject([{figure: "$99"}]);
+    expect(events.filter(e => e.type === "citation")).toMatchObject([{rowId: "computed_review_example"}]);
+    expect(events.find(e => e.type === "text_correction")?.text).not.toContain("computed_fiction");
+  });
   it("delivers the first text while the model is still generating", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });

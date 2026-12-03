@@ -18,14 +18,14 @@ const SOURCE_COLOR: Record<string, string> = {
 };
 
 /** A citation the reader can open: the chip opens the cited row in the source drawer. */
-export function CitationChip({ rowId }: { rowId: string }) {
+export function CitationChip({ rowId, label }: { rowId: string; label?: string }) {
   const source = sourceFromRowId(rowId);
   const color = SOURCE_COLOR[source] ?? SOURCE_COLOR["Unknown"];
   const openSource = useOpenSource();
   const style = { "--chip-color": color } as React.CSSProperties;
 
   if (!openSource) {
-    return <span className="citation-chip" style={style} title={rowId}>{source}</span>;
+    return <span className="citation-chip" style={style} title={rowId}>{label ?? source}</span>;
   }
   return (
     <button
@@ -36,7 +36,7 @@ export function CitationChip({ rowId }: { rowId: string }) {
       aria-label={`Open ${source} source ${rowId}`}
       onClick={() => openSource(rowId)}
     >
-      {source}
+      {label ?? source}
     </button>
   );
 }

@@ -15,6 +15,20 @@ function renderAnswer(text: string, fetchRow: FetchRow) {
 }
 
 describe("citation source drawer", () => {
+  it("opens a portfolio position with the date, quantity and valuation used in the review", async () => {
+    const fetchRow: FetchRow = async (rowId) => ({
+      kind: "source", rowId, source: "position", eventTimestamp: null, summaryText: null,
+      payload: { account_id: "acct_priya", symbol: "MSFT", quantity: 12, market_value: "3500.45", as_of_date: "2026-11-30" },
+    });
+    renderAnswer("Holding [pos_priya_msft].", fetchRow);
+    fireEvent.click(screen.getByRole("button", { name: /pos_priya_msft/ }));
+    const drawer = screen.getByRole("dialog", { name: "Portfolio position" });
+    expect(await screen.findByText("Market value")).toBeVisible();
+    expect(drawer).toHaveTextContent("Market value3500.45");
+    expect(drawer).toHaveTextContent("As of2026-11-30");
+    expect(drawer).toHaveTextContent("SymbolMSFT");
+    expect(drawer).toHaveTextContent("Quantity12");
+  });
   it("opens a cited source row with its key fields and raw record", async () => {
     const fetchRow = vi.fn<FetchRow>(async () => ({
       kind: "source", rowId: "plaid_tx1", source: "plaid", eventTimestamp: "2026-03-02 00:00:00",

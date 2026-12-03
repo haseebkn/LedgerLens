@@ -149,7 +149,7 @@ jobs:
           python-version: "3.11"
 
       - name: Generate deterministic synthetic advisor book
-        run: python scripts/seed/generate_advisor_book.py --out .demo/advisor_book/book.json
+        run: python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out .demo/advisor_book/book.json
 
       - uses: actions/setup-node@v4
         with:
@@ -169,7 +169,37 @@ jobs:
           DB_APP_ROLE: ledgerlens_app
           DB_RO_ROLE: ledgerlens_ro
           ADVISOR_BOOK_PATH: ../.demo/advisor_book/book.json
-        run: npx vitest run src/db/rls.integration.test.ts evals/advisor-golden.test.ts
+        run: npx vitest run --no-file-parallelism .integration.test.ts evals/advisor-golden.test.ts
+
+  advisor-workflows:
+    name: Advisor workflows (Chromium, Postgres, demo images)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE: docker compose -f docker-compose.advisor.yml -f docker-compose.ci.yml
+      PLAYWRIGHT_BASE_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Install Chromium
+        run: npm exec --workspace web -- playwright install --with-deps chromium
+      - name: Start the seeded advisor demo with the fake model
+        run: $COMPOSE up --build -d --wait --wait-timeout 300 web
+      - name: Exercise the advisor journeys through nginx
+        run: npm run test:e2e --workspace web -- portfolio-governance.spec.ts
+      - if: failure()
+        run: $COMPOSE logs --no-color --tail 120
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: advisor-browser-traces
+          path: web/test-results/
+      - if: always()
+        run: $COMPOSE down --volumes
 
   # Builds and runs the images that ship (the compose demo stack, with the
   # seed warehouse baked in) against a fake Anthropic API, then checks what a

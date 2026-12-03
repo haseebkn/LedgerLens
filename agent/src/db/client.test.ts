@@ -2,13 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import type { Pool, PoolClient } from "pg";
 import { withTenantContext } from "./client.js";
 
-function makeFakePool() {
+function makeFakePool(roleRows: { enforces_rls: boolean }[] = [{ enforces_rls: true }]) {
   const queries: { sql: string; params?: unknown[] }[] = [];
   const release = vi.fn();
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       queries.push({ sql, params });
-      return { rows: [] };
+      return { rows: sql.includes("pg_catalog.pg_roles") ? roleRows : [] };
     }),
     release,
   } as unknown as PoolClient;
@@ -34,7 +34,7 @@ describe("withTenantContext", () => {
     expect(queries.map((q) => q.sql)).toEqual([
       "BEGIN TRANSACTION READ ONLY",
       "SET LOCAL ROLE ledgerlens_ro",
-      "SELECT set_config('app.firm_id', $1, true), set_config('app.advisor_id', $2, true)",
+      expect.stringContaining("NOT (rolsuper OR rolbypassrls) AS enforces_rls"),
       "SELECT set_config('statement_timeout', $1, true)",
       "SELECT * FROM households",
       "COMMIT",
@@ -55,6 +55,19 @@ describe("withTenantContext", () => {
 
     expect(queries.map((q) => q.sql)).toContain("ROLLBACK");
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { label: "elevated", rows: [{ enforces_rls: false }] },
+    { label: "unverified", rows: [] },
+  ])("rejects a $label effective role before any tenant work", async ({ rows }) => {
+    const { pool, queries, release } = makeFakePool(rows);
+    const operation = vi.fn();
+    await expect(withTenantContext(pool, { firmId: "firm_1", advisorId: "adv_1" }, operation))
+      .rejects.toThrow("subject to row-level security");
+    expect(operation).not.toHaveBeenCalled();
+    expect(queries.at(-1)?.sql).toBe("ROLLBACK");
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it("rejects empty tenant IDs and malformed Postgres role names", async () => {

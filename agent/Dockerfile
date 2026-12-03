@@ -1,4 +1,10 @@
 # syntax=docker/dockerfile:1
+FROM python:3.12-slim AS advisor-book
+WORKDIR /repo
+COPY scripts/seed/generate_advisor_book.py scripts/seed/
+COPY tests/fixtures/raw/alpaca/ tests/fixtures/raw/alpaca/
+RUN python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out /book.json
+
 FROM node:22-slim AS build
 WORKDIR /repo
 
@@ -54,6 +60,10 @@ CMD ["node", "dist/index.js"]
 FROM runtime AS demo
 COPY --from=warehouse /out/financial_engine.db /data/financial_engine.db
 ENV DUCKDB_PATH=/data/financial_engine.db
+
+FROM runtime AS advisor-demo
+COPY --from=advisor-book /book.json /data/book.json
+COPY scripts/seed/bootstrap-advisor.mjs /repo/agent/bootstrap-advisor.mjs
 
 # Default target (last stage): the image with no data, which mounts or
 # bakes its warehouse at deploy time.

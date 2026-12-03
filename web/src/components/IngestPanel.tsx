@@ -1,4 +1,4 @@
-import { useId, useState, type ChangeEvent, type FormEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import type { ProposalPayload } from "financial-context-agent/streaming-types";
 import { apiFetch, errorMessage } from "../lib/api.js";
 import { CitationChip } from "./CitationChip.js";
@@ -29,6 +29,9 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
   const [filename, setFilename] = useState<string>("");
   const [clientId, setClientId] = useState<string>("");
   const [content, setContent] = useState<string>("");
+  const latestFile = useRef(0);
+  const pendingSubmission = useRef<{ body: string; key: string } | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<IngestResponse | null>(null);
@@ -40,6 +43,10 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const selection = ++latestFile.current;
+    e.target.value = "";
+    setReadingFile(true);
+    setContent("");
     setError(null);
     setFilename(file.name);
     if (file.name.toLowerCase().endsWith(".eml")) {
@@ -49,32 +56,43 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
     }
     try {
       const text = await file.text();
-      setContent(text);
+      if (selection === latestFile.current) setContent(text);
     } catch {
-      setError("Could not read the selected file.");
+      if (selection === latestFile.current) {
+        setFilename("");
+        setError("Could not read the selected file.");
+      }
+    } finally {
+      if (selection === latestFile.current) setReadingFile(false);
     }
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!content.trim() || submitting) return;
+    if (!content.trim() || submitting || readingFile) return;
     setSubmitting(true);
     setError(null);
+    setResult(null);
     try {
+      const body = JSON.stringify({
+        kind,
+        content: content.trim(),
+        ...(filename.trim() ? { filename: filename.trim() } : {}),
+        ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
+      });
+      if (pendingSubmission.current?.body !== body) {
+        pendingSubmission.current = { body, key: crypto.randomUUID() };
+      }
       const res = await apiFetch("/api/ingest", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kind,
-          content: content.trim(),
-          ...(filename.trim() ? { filename: filename.trim() } : {}),
-          ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
-        }),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": pendingSubmission.current.key },
+        body,
       });
       if (!res.ok) {
         throw new Error(await errorMessage(res, `Ingest failed (${res.status})`));
       }
       const data = (await res.json()) as IngestResponse;
+      pendingSubmission.current = null;
       setResult(data);
       setContent("");
       setFilename("");
@@ -105,6 +123,7 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
               type="button"
               className={`proposal-btn ${kind === "transcript" ? "ingest-kind-btn--active" : ""}`}
               aria-pressed={kind === "transcript"}
+              disabled={submitting || readingFile}
               onClick={() => setKind("transcript")}
             >
               Meeting transcript
@@ -113,6 +132,7 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
               type="button"
               className={`proposal-btn ${kind === "eml" ? "ingest-kind-btn--active" : ""}`}
               aria-pressed={kind === "eml"}
+              disabled={submitting || readingFile}
               onClick={() => setKind("eml")}
             >
               Email (.eml)
@@ -159,7 +179,7 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
             }
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            disabled={submitting}
+            disabled={submitting || readingFile}
           />
         </div>
 
@@ -173,7 +193,7 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
           <button
             type="submit"
             className="proposal-btn proposal-btn--approve"
-            disabled={submitting || !content.trim()}
+            disabled={submitting || readingFile || !content.trim()}
           >
             {submitting ? "Extracting…" : "Extract & Propose"}
           </button>

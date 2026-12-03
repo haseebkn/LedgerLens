@@ -18,9 +18,18 @@ const household = {
 
 // Only the Postgres transport and token verifier are substituted. Tool execution,
 // tenant resolution, the computed-result store and HTTP routing run normally.
-function advisorPool(): Pool {
+function advisorPool(snapshots = new Map<string, unknown>()): Pool {
   const client = {
     async query(sql: string, params: unknown[] = []) {
+      if (sql.includes("pg_catalog.pg_roles")) return { rows: [{ enforces_rls: true }] };
+      const key = JSON.stringify(params.slice(0, 3));
+      if (sql.includes("INSERT INTO advisor_computed_results")) {
+        snapshots.set(key, JSON.parse(String(params[3])));
+        return { rows: [] };
+      }
+      if (sql.includes("SELECT snapshot FROM advisor_computed_results")) {
+        return { rows: snapshots.has(key) ? [{ snapshot: snapshots.get(key) }] : [] };
+      }
       if (sql.includes("WITH aum_by_hh")) return { rows: [household] };
       if (sql.includes("FROM households WHERE household_id") && params[0] === household.household_id) {
         return { rows: [household] };
@@ -54,10 +63,11 @@ function openRow(app: ReturnType<typeof rowApp>, rowId: string, subject = owner.
 afterEach(clearComputedResults);
 
 describe("source drawer HTTP route", () => {
-  it("opens a computed result produced by findClients only for its owning advisor", async () => {
-    const pool = advisorPool();
-    const found = await findClients(pool, owner, {});
-    const app = rowApp(pool);
+  it("opens a findClients snapshot from another pool only for the owning advisor", async () => {
+    const snapshots = new Map<string, unknown>();
+    const found = await findClients(advisorPool(snapshots), owner, {});
+    clearComputedResults();
+    const app = rowApp(advisorPool(snapshots));
 
     const result = await openRow(app, found.result_id);
     expect(result.status).toBe(200);

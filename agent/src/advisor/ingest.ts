@@ -1,17 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import Anthropic from "@anthropic-ai/sdk";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { z } from "zod/v4";
 import { env } from "../config.js";
 import { withTenantContext, type TenantContext } from "../db/client.js";
 import { embedTexts, toPgVectorLiteral } from "../db/embeddings.js";
 import { normalizeIngestDocument, type NormalizedIngestDocument } from "./eml-parser.js";
 import {
-  createProposal,
+  insertPendingProposal,
   CreateTaskFieldsSchema,
   CrmUpdateFieldsSchema,
   DraftFollowUpSchema,
   type ProposalRecord,
+  type NewProposal,
 } from "./proposals.js";
 import { resolveHousehold } from "./queries.js";
 
@@ -35,7 +37,7 @@ import { resolveHousehold } from "./queries.js";
 export const LifeEventSchema = z
   .object({
     summary: z.string().trim().min(1).max(300),
-    target_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD").optional(),
+    target_date: z.iso.date().optional(),
   })
   .strict();
 
@@ -43,7 +45,7 @@ export const IngestExtractionSchema = z
   .object({
     client_name_or_id: z.string().trim().min(1).max(200),
     title: z.string().trim().min(1).max(240),
-    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD").optional(),
+    date: z.iso.date().optional(),
     attendees: z.array(z.string().trim().min(1).max(120)).max(20).default([]),
     life_events: z.array(LifeEventSchema).max(15).default([]),
     action_items: z.array(CreateTaskFieldsSchema).max(15).default([]),
@@ -101,6 +103,8 @@ export class IngestValidationError extends Error {
     this.name = "IngestValidationError";
   }
 }
+
+export class IngestKeyConflict extends Error {}
 
 interface InjectionRule {
   label: string;
@@ -478,23 +482,76 @@ export async function extractWithAnthropic(params: {
  * 4. Creates `status='pending'` proposals citing the new source ID — never
  *    mutating CRM records, tasks, or outbound emails directly.
  */
+interface IngestInput {
+  kind: "transcript" | "eml";
+  content: string;
+  filename?: string;
+  clientId?: string;
+  signal?: AbortSignal;
+  idempotencyKey?: string;
+}
+
+interface IngestDependencies {
+  extractFn?: ExtractDocumentFn;
+  model?: string;
+  traceId?: string;
+  now?: Date;
+}
+
 export async function ingestDocument(
-  pool: Pool,
-  ctx: TenantContext,
-  params: {
-    kind: "transcript" | "eml";
-    content: string;
-    filename?: string;
-    clientId?: string;
-    signal?: AbortSignal;
-  },
-  deps?: {
-    extractFn?: ExtractDocumentFn;
-    model?: string;
-    traceId?: string;
-    now?: Date;
-  },
+  pool: Pool, ctx: TenantContext, params: IngestInput, deps?: IngestDependencies,
 ): Promise<IngestDocumentResult> {
+  if (params.idempotencyKey === undefined) return ingestOnce(pool, ctx, params, deps);
+  const parsed = z.uuid().safeParse(params.idempotencyKey);
+  if (!parsed.success) throw new IngestValidationError("Idempotency-Key must be a UUID.");
+  const key = parsed.data.toLowerCase();
+  const tenantKey = [ctx.firmId, ctx.advisorId, key];
+  const requestHash = createHash("sha256").update(JSON.stringify([
+    params.kind, params.content, params.filename ?? null, params.clientId ?? null,
+  ])).digest("hex");
+
+  // A crash rolls back the receipt and all domain writes and releases the
+  // transaction lock. Waiting requests briefly check the key, then release
+  // their pool connection while the owner runs its bounded extraction.
+  const timeout = AbortSignal.timeout(120_000);
+  const signal = params.signal ? AbortSignal.any([params.signal, timeout]) : timeout;
+  let waitMs = 100;
+  while (true) {
+    signal.throwIfAborted();
+    const result = await withTenantContext(pool, ctx, async (client) => {
+      const lock = await client.query<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [JSON.stringify(tenantKey)],
+      );
+      if (!lock.rows[0]?.acquired) return null;
+      const receipt = await client.query<{ request_hash: string; response: IngestDocumentResult }>(
+        `SELECT request_hash, response FROM ingest_receipts
+         WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3`, tenantKey,
+      );
+      const saved = receipt.rows[0];
+      if (saved) {
+        if (saved.request_hash !== requestHash) throw new IngestKeyConflict("Idempotency-Key already used for a different upload.");
+        return saved.response;
+      }
+      const response = await ingestOnce(pool, ctx, { ...params, signal }, deps, client);
+      await client.query(
+        `INSERT INTO ingest_receipts (firm_id, advisor_id, request_key, request_hash, response)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`, [...tenantKey, requestHash, JSON.stringify(response)],
+      );
+      return response;
+    }, { statementTimeoutMs: 5_000 });
+    if (result) return result;
+    await delay(waitMs, undefined, { signal });
+    waitMs = Math.min(1000, waitMs * 2);
+  }
+}
+
+async function ingestOnce(
+  pool: Pool, ctx: TenantContext, params: IngestInput, deps?: IngestDependencies, transaction?: PoolClient,
+): Promise<IngestDocumentResult> {
+  const runInTenant = <T>(operation: (client: PoolClient) => Promise<T>, readOnly = false) =>
+    transaction ? operation(transaction) : withTenantContext(pool, ctx, operation, {
+      readOnly, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000,
+    });
   const traceId = deps?.traceId ?? `ing_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const model = deps?.model ?? env.AGENT_MODEL;
   const normalized = normalizeIngestDocument({
@@ -516,12 +573,7 @@ export async function ingestDocument(
   const { safeExtraction, quarantined } = quarantineInjectedExtraction(validated, scan);
 
   const lookupKey = params.clientId?.trim() || safeExtraction.client_name_or_id;
-  const resolved = await withTenantContext(
-    pool,
-    ctx,
-    (client) => resolveHousehold(client, lookupKey),
-    { readOnly: true, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
-  ).catch((err) => {
+  const resolved = await runInTenant((client) => resolveHousehold(client, lookupKey), true).catch((err) => {
     throw new IngestValidationError(err instanceof Error ? err.message : String(err));
   });
 
@@ -536,104 +588,53 @@ export async function ingestDocument(
   const [embedding] = await embedTexts([`${docTitle}\n${normalized.body}`]);
   const vecLiteral = toPgVectorLiteral(embedding!);
 
-  let docId: string;
-  if (params.kind === "transcript") {
-    docId = `note_ing_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    await withTenantContext(
-      pool,
-      ctx,
-      async (client) => {
-        await client.query(
-          `INSERT INTO meeting_notes (
-             note_id, firm_id, advisor_id, household_id, meeting_date, title, attendees, transcript, embedding
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::vector)`,
-          [
-            docId,
-            ctx.firmId,
-            ctx.advisorId,
-            resolved.householdId,
-            docDate,
-            docTitle,
-            safeExtraction.attendees,
-            normalized.body,
-            vecLiteral,
-          ],
-        );
-      },
-      { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
-    );
-  } else {
-    docId = `email_ing_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    await withTenantContext(
-      pool,
-      ctx,
-      async (client) => {
-        await client.query(
-          `INSERT INTO emails (
-             email_id, firm_id, advisor_id, household_id, sent_at, direction, sender, recipient, subject, body, embedding
-           ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10::vector)`,
-          [
-            docId,
-            ctx.firmId,
-            ctx.advisorId,
-            resolved.householdId,
-            normalized.sentAtIso,
-            normalized.sender ?? "unknown@client.example",
-            normalized.recipient ?? `${ctx.advisorId}@atlanticharbour.example`,
-            docTitle,
-            normalized.body,
-            vecLiteral,
-          ],
-        );
-      },
-      { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 },
-    );
-  }
-
-  // Create pending proposals for all validated, non-quarantined write intents.
-  const proposals: ProposalRecord[] = [];
+  const docId = `${params.kind === "transcript" ? "note" : "email"}_ing_${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  const intents: Pick<NewProposal, "kind" | "summary" | "after">[] = [];
   if (safeExtraction.crm_changes) {
     const fields = Object.keys(safeExtraction.crm_changes).join(", ");
-    proposals.push(
-      await createProposal(pool, ctx, {
-        clientId: resolved.householdId,
-        kind: "crm_update",
-        summary: `Extracted CRM update (${fields}) from ${docTitle}`,
-        after: safeExtraction.crm_changes,
-        sources: [docId],
-        model,
-        traceId,
-      }),
-    );
+    intents.push({
+      kind: "crm_update",
+      summary: `Extracted CRM update (${fields}) from ${docTitle}`,
+      after: safeExtraction.crm_changes,
+    });
   }
-
   for (const item of safeExtraction.action_items) {
-    proposals.push(
-      await createProposal(pool, ctx, {
-        clientId: resolved.householdId,
-        kind: "create_task",
-        summary: `Extracted action item from ${docTitle}: ${item.title}`,
-        after: item,
-        sources: [docId],
-        model,
-        traceId,
-      }),
-    );
+    intents.push({ kind: "create_task", summary: `Extracted action item from ${docTitle}: ${item.title}`, after: item });
+  }
+  if (safeExtraction.follow_up_draft) {
+    intents.push({
+      kind: "draft_follow_up",
+      summary: `Extracted follow-up email draft from ${docTitle}: ${safeExtraction.follow_up_draft.subject}`,
+      after: safeExtraction.follow_up_draft,
+    });
   }
 
-  if (safeExtraction.follow_up_draft) {
-    proposals.push(
-      await createProposal(pool, ctx, {
-        clientId: resolved.householdId,
-        kind: "draft_follow_up",
-        summary: `Extracted follow-up email draft from ${docTitle}: ${safeExtraction.follow_up_draft.subject}`,
-        after: safeExtraction.follow_up_draft,
-        sources: [docId],
-        model,
-        traceId,
-      }),
-    );
-  }
+  const proposals = await runInTenant(async (client) => {
+    if (params.kind === "transcript") {
+      await client.query(
+        `INSERT INTO meeting_notes (
+           note_id, firm_id, advisor_id, household_id, meeting_date, title, attendees, transcript, embedding
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::vector)`,
+        [docId, ctx.firmId, ctx.advisorId, resolved.householdId, docDate, docTitle,
+          safeExtraction.attendees, normalized.body, vecLiteral],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO emails (
+           email_id, firm_id, advisor_id, household_id, sent_at, direction, sender, recipient, subject, body, embedding
+         ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10::vector)`,
+        [docId, ctx.firmId, ctx.advisorId, resolved.householdId, normalized.sentAtIso,
+          normalized.sender ?? "unknown@client.example", normalized.recipient ?? `${ctx.advisorId}@atlanticharbour.example`,
+          docTitle, normalized.body, vecLiteral],
+      );
+    }
+
+    const pending: ProposalRecord[] = [];
+    for (const intent of intents) {
+      pending.push(await insertPendingProposal(client, ctx, resolved, { ...intent, sources: [docId], model, traceId }));
+    }
+    return pending;
+  });
 
   const injectionWarnings = [...scan.warnings];
   if (safeExtraction.injection_reason && !injectionWarnings.includes(safeExtraction.injection_reason)) {
