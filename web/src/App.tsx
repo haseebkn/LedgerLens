@@ -23,16 +23,28 @@ function useSignedIn(): boolean {
 }
 
 export default function App() {
-  const [config, setConfig] = useState<AuthConfig | null>(null);
+  // undefined while loading; null when the settings could not be loaded.
+  const [config, setConfig] = useState<AuthConfig | null | undefined>(undefined);
+  const [attempt, setAttempt] = useState(0);
   const signedIn = useSignedIn();
 
   useEffect(() => {
     let live = true;
     void fetchAuthConfig().then((c) => live && setConfig(c));
     return () => { live = false; };
-  }, []);
+  }, [attempt]);
 
-  if (!config) return <p className="empty-state" role="status">Loading…</p>;
+  if (config === undefined) return <p className="empty-state" role="status">Loading…</p>;
+  if (config === null) return (
+    // Which chat to show depends on the server's mode, so wait for it rather
+    // than guess: personal chat on an advisor server sends history it refuses.
+    <div className="empty-state">
+      <p role="alert">LedgerLens could not reach the server to load its settings.</p>
+      <button type="button" className="link-button" onClick={() => { setConfig(undefined); setAttempt((n) => n + 1); }}>
+        Retry
+      </button>
+    </div>
+  );
   if (config.authRequired && !signedIn) return <SignIn demoAvailable={config.demoAvailable} />;
   return (
     <ProposalDecisionsProvider>
