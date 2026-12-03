@@ -1,6 +1,7 @@
 import { useId, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import type { ProposalPayload } from "financial-context-agent/streaming-types";
 import { apiFetch, errorMessage } from "../lib/api.js";
+import { randomUuid } from "../lib/uuid.js";
 import { CitationChip } from "./CitationChip.js";
 
 export interface IngestResponse {
@@ -81,7 +82,7 @@ export function IngestPanel({ onIngested }: { onIngested: () => void }) {
         ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
       });
       if (pendingSubmission.current?.body !== body) {
-        pendingSubmission.current = { body, key: crypto.randomUUID() };
+        pendingSubmission.current = { body, key: randomUuid() };
       }
       const res = await apiFetch("/api/ingest", {
         method: "POST",
