@@ -1,0 +1,13 @@
+import {execFileSync} from 'node:child_process';
+import {resolve} from 'node:path';
+import {existsSync,renameSync,writeFileSync} from 'node:fs';
+import {profile} from './profile.mjs';
+const {output:out}=profile();
+const original=resolve(out,'LedgerLens-walkthrough.mp4');
+const ready=resolve(out,'LedgerLens-normalized.mp4');
+if(existsSync(resolve(out,'LedgerLens-original-audio.mp4')))throw new Error('The original audio version already exists; inspect it before repeating normalization.');
+execFileSync('ffmpeg',['-hide_banner','-y','-i',original,'-c:v','copy','-af','loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json','-ar','48000','-c:a','aac','-b:a','160k','-movflags','+faststart',ready],{encoding:'utf8',stdio:['ignore','pipe','pipe']});
+renameSync(original,resolve(out,'LedgerLens-original-audio.mp4'));
+renameSync(ready,original);
+writeFileSync(resolve(out,'audio-normalization.txt'),'Narration normalized to -16 LUFS target, -1.5 dB true-peak target, 48 kHz AAC. Video stream copied without re-encoding. Original audio version preserved locally.\n');
+console.log('Narration normalized; original audio version preserved locally.');

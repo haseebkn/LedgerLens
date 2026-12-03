@@ -124,6 +124,7 @@ export async function fetchSsmParameters(options: SsmFetchOptions): Promise<Map<
 const SECRET_SPECS: readonly { suffix: string; envKey: string; required: (env: NodeJS.ProcessEnv) => boolean }[] = [
   { suffix: "anthropic-api-key", envKey: "ANTHROPIC_API_KEY", required: () => true },
   { suffix: "demo-password", envKey: "DEMO_PASSWORD", required: (e) => Boolean(e.DEMO_USERNAME) },
+  { suffix: "database-url", envKey: "DATABASE_URL", required: (e) => e.ADVISOR_MODE === "true" },
 ];
 
 /**

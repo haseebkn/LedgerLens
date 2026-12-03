@@ -1,0 +1,70 @@
+LedgerLens walkthrough — private review build, 2026-10-20
+
+Scope
+The requested deliverable is a 2–3 minute video using actual Playwright UI
+recordings assembled in Remotion. Public upload and a linked GitHub README
+thumbnail require a later, explicit approval. No application code or root
+README changes are made by this video task. Existing dirty changes belong
+to earlier work and must not be included in a publication commit blindly.
+
+Evidence
+- Original financial_engine.db and vector_store are not demo inputs.
+- .demo/walkthrough contains a separate fixture-derived DuckDB warehouse,
+  14 synthetic context/vector records, raw traces, and Python runtime.
+- Demo setup and post-recording trace refresh: 10 dbt models and 22 data
+  tests, PASS=32, ERROR=0 on both builds.
+- Three recorded questions exercise all four tools and an advice refusal.
+- Four executed turns remain in metrics: an initial successful turn was
+  repeated after Playwright's response-body collection failed. Capture now
+  reads persisted traces instead. No failed attempt is deleted from counts.
+- Total configured estimated model cost: USD 0.067761, including that retry.
+- A rejected SQL query and successful agent retry remain visible.
+- The cross-source answer's 7 PM appointment time lacks its UTC label.
+  Fixture source 14:00 -05:00 is 19:00 UTC, not the user's local time.
+  The video identifies this remaining bug; it does not claim it is fixed.
+- The Metrics error rate is turn-level, not tool-level. Recovered query
+  failures are visible in traces even when turn error rate is zero.
+- Evals is the committed historical 34-case run at
+  2026-08-26T01:34:34.845Z (Aug 25 in the UI's local timezone). The raw judge
+  score and separate manual adjudication are retained. No full eval was
+  rerun for this recording; historical latency includes agent and judge.
+- Google Calendar/Plaid renewed authentication and full live ingestion
+  remain pending. An operating AWS deployment is unverified. No live
+  ingestion, production scale, or regulatory-compliance claim is made.
+
+Media
+- Offline computer narration: Windows Microsoft Zira Desktop, rate 1.
+- Real browser footage: Playwright, 1100x760; edited waiting and still holds.
+- Final composition: Remotion, 1920x1080, 30 fps, H.264/AAC MP4.
+- Output: output/video/LedgerLens-walkthrough.mp4
+- Companion thumbnail, transcript, and playback verification beside it.
+- Captures, audio, evidence JSON, and bundler output are ignored locally.
+- Final verified duration: 167.8 seconds; size: 9,384,797 bytes.
+- Playwright verified actual playback and successful seeks/decodes across
+  all nine scenes; exported scene frames were visually reviewed.
+- Narration measured -15.79 LUFS integrated and -1.50 dB true peak after
+  normalization. The original-audio MP4 is preserved beside the final.
+- Final SHA-256:
+  a001e59098cace7142933b7997f46d291406709ea0d8ceed9f5625f86023ef1e
+
+Rebuild sequence (existing local runtime and cached Chromium required)
+1. npm ci --prefix walkthrough
+2. node walkthrough/scripts/prepare-demo.mjs
+3. Set HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1, then run
+   .demo/walkthrough/runtime/Scripts/python.exe walkthrough/scripts/seed-vectors.py
+4. npm run build --workspace agent
+5. node walkthrough/scripts/start-services.mjs
+6. node walkthrough/scripts/capture.mjs
+7. node walkthrough/scripts/build-story.mjs
+8. powershell.exe -NoProfile -File walkthrough/scripts/narrate.ps1
+9. node walkthrough/scripts/build-story.mjs --timings
+10. node walkthrough/scripts/render.mjs
+11. node walkthrough/scripts/normalize-audio.mjs (once; original preserved)
+12. node walkthrough/scripts/thumbnail.mjs
+13. node walkthrough/scripts/verify.mjs
+14. node walkthrough/scripts/preview.mjs
+
+Important: capture makes paid live Claude calls and appends actual traces.
+Do not repeat it merely to rebuild the video. Re-author narration/timings
+from the existing evidence and render again instead. Changing the fixture
+set, prompts, or observed results requires reviewing the script's claims.

@@ -10,9 +10,11 @@ import { formatUsd } from "../lib/format.js";
 export function MessageBubble({
   message,
   onProposalUpdated,
+  onRetry,
 }: {
   message: ChatMessage;
   onProposalUpdated?: (updated: ProposalPayload) => void;
+  onRetry?: () => void;
 }) {
   const [showTrace, setShowTrace] = useState(false);
   const isUser = message.role === "user";
@@ -32,6 +34,8 @@ export function MessageBubble({
 
         {message.content && <MessageText text={message.content} warnings={message.citationWarnings} />}
 
+        {message.fallbackModel && <p className="message-meta">Fallback model · {message.fallbackModel}</p>}
+
         {message.proposals && message.proposals.length > 0 && (
           <div className="message-proposals">
             {message.proposals.map((proposal) => (
@@ -49,16 +53,19 @@ export function MessageBubble({
         )}
 
         {message.status === "error" && (
-          <p className="message-text message-text--error">
-            {message.errorMessage ?? "Something went wrong."}
-          </p>
+          <div>
+            <p className="message-text message-text--error">{message.errorMessage ?? "Something went wrong."}</p>
+            {onRetry && <button type="button" className="link-button" onClick={onRetry}>Retry</button>}
+          </div>
         )}
 
         {!isUser && message.status === "done" && (
           <div className="message-footer">
-            <button className="link-button" onClick={() => setShowTrace((v) => !v)}>
-              {showTrace ? "Hide trace" : "Show trace"}
-            </button>
+            {message.spans.length > 0 && (
+              <button className="link-button" onClick={() => setShowTrace((v) => !v)}>
+                {showTrace ? "Hide trace" : "Show trace"}
+              </button>
+            )}
             {message.usage && (
               <span className="message-meta">
                 {formatUsd(message.usage.estimatedCostUsd)} · {message.usage.inputTokens + message.usage.outputTokens} tokens

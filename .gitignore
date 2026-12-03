@@ -39,6 +39,10 @@ target/
 .demo/
 /tmp/airflow-recovery/
 dbt_packages/
+transform/.user.yml
+.claude/launch.json
+web/playwright-report/
+web/test-results/
 
 # IDE & system files
 .vscode/

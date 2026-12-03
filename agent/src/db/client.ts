@@ -17,6 +17,9 @@ export interface TenantContext {
   advisorId: string;
 }
 
+// Keep tenant reads scoped even when operators connect with a maintenance role.
+export const TENANT_FILTER = "firm_id = current_setting('app.firm_id', true) AND advisor_id = current_setting('app.advisor_id', true)";
+
 export interface TenantQueryOptions {
   readOnly?: boolean;
   statementTimeoutMs?: number;

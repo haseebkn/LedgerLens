@@ -1,4 +1,4 @@
-import type { AgentStreamEvent } from "financial-context-agent/streaming-types";
+import { AgentStreamEventSchema, type AgentStreamEvent } from "financial-context-agent/streaming-types";
 
 /**
  * Parses a raw SSE byte stream into AgentStreamEvent objects. Frames are
@@ -29,7 +29,8 @@ export class SseFrameParser {
       if (!json) continue;
 
       try {
-        events.push(JSON.parse(json) as AgentStreamEvent);
+        const result = AgentStreamEventSchema.safeParse(JSON.parse(json));
+        if (result.success) events.push(result.data);
       } catch {
         // Malformed frame — skip it rather than crash the whole stream.
         // A single bad frame shouldn't take down an otherwise-working turn.
@@ -51,14 +52,17 @@ export async function* streamAgentEvents(response: Response): AsyncGenerator<Age
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        yield* parser.push(decoder.decode());
+        break;
+      }
       for (const event of parser.push(decoder.decode(value, { stream: true }))) {
         yield event;
       }
     }
   } finally {
     try {
-      await reader.cancel();
+      await reader.cancel().catch(() => {});
     } finally {
       reader.releaseLock();
     }

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Pool } from "pg";
@@ -22,6 +23,9 @@ import {
   ProposalConflictError,
 } from "../advisor/proposals.js";
 import { ingestDocument } from "../advisor/ingest.js";
+import { beginThreadTurn, createThread, finishThreadTurn, getThread, ThreadBusyError } from "./threads.js";
+import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
+import { buildTraceRecord } from "../lib/trace-accumulator.js";
 
 /**
  * Real Postgres + pgvector + Row-Level Security integration suite.
@@ -56,6 +60,38 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
   afterAll(async () => {
     if (pool) await closePool(pool);
+  });
+
+  it("persists compact turn metrics and scopes trace reads to the same advisor", async () => {
+    const traceId = randomUUID();
+    const before = await getAdvisorMetrics(pool, SARAH, 1);
+    const trace = buildTraceRecord([{
+      type: "done", traceId, stopReason: "end_turn", totalDurationMs: 420, timeToFirstTokenMs: 150,
+      iterations: 1, repaired: false, usage: {
+        inputTokens: 100, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 50, estimatedCostUsd: 0.001,
+      },
+    }], "Private conversation text");
+    await recordAgentTurn(pool, SARAH, trace);
+    await recordAgentTurn(pool, SARAH, trace);
+    expect(await getAdvisorMetrics(pool, SARAH, 1)).toMatchObject({ turns: before.turns + 1 });
+    expect(await getAdvisorTrace(pool, SARAH, traceId)).toMatchObject({ trace_id: traceId, time_to_first_token_ms: 150 });
+    expect(await getAdvisorTrace(pool, SARAH, traceId)).not.toHaveProperty("question");
+    expect(await getAdvisorTrace(pool, MARCUS, traceId)).toBeNull();
+  });
+
+  it("saves complete conversation turns atomically and reuses only tenant-owned server history", async () => {
+    const thread = await createThread(pool, SARAH);
+    const traceId = randomUUID();
+    expect(await getThread(pool, MARCUS, thread.id)).toBeNull();
+    expect(await beginThreadTurn(pool, SARAH, thread.id, traceId, 9, 30_000)).toEqual([]);
+    await expect(beginThreadTurn(pool, SARAH, thread.id, randomUUID(), 9, 30_000)).rejects.toBeInstanceOf(ThreadBusyError);
+    await finishThreadTurn(pool, SARAH, thread.id, traceId, { question: "Question?", answer: "Answer." });
+    const next = randomUUID();
+    expect(await beginThreadTurn(pool, SARAH, thread.id, next, 4, 30_000)).toEqual([
+      { role: "user", content: "Question?" }, { role: "assistant", content: "Answer." },
+    ]);
+    await finishThreadTurn(pool, SARAH, thread.id, next);
+    expect((await getThread(pool, SARAH, thread.id))?.messages).toHaveLength(2);
   });
 
   it("enforces Row-Level Security: advisor A never sees advisor B's households or data", async () => {

@@ -1,161 +1,74 @@
-/**
- * The SSE event union the agent loop emits and the frontend consumes.
- * Defined once here so both sides of the boundary share a single source
- * of truth instead of duplicating the shape.
- */
+import { z } from "zod/v4";
 
-export interface TraceMeta {
-  traceId: string;
-}
+const trace = { traceId: z.string().min(1) };
+const nonnegative = z.number().nonnegative();
+const tokens = z.number().int().nonnegative();
+const spanType = z.enum(["llm_call", "tool_exec", "citation_validation"]);
+const spanUsage = z.object({
+  inputTokens: tokens,
+  outputTokens: tokens,
+  cacheCreationInputTokens: tokens,
+  cacheReadInputTokens: tokens,
+});
+const usage = spanUsage.extend({ estimatedCostUsd: nonnegative });
 
-export interface TextDeltaEvent extends TraceMeta {
-  type: "text_delta";
-  text: string;
-}
+const proposal = z.object({
+  proposalId: z.string(),
+  householdId: z.string(),
+  householdName: z.string(),
+  kind: z.enum(["crm_update", "draft_follow_up", "create_task"]),
+  status: z.enum(["pending", "approved", "rejected"]),
+  summary: z.string(),
+  before: z.record(z.string(), z.unknown()),
+  after: z.record(z.string(), z.unknown()),
+  sources: z.array(z.string()),
+  model: z.string(),
+  traceId: z.string(),
+  createdAt: z.string(),
+  decidedAt: z.string().nullable(),
+  decidedBy: z.string().nullable(),
+});
 
-export interface ThinkingDeltaEvent extends TraceMeta {
-  type: "thinking_delta";
-  text: string;
-}
+/** The wire contract shared by the agent, the browser parser and their tests. */
+export const AgentStreamEventSchema = z.discriminatedUnion("type", [
+  z.object({ ...trace, type: z.literal("text_delta"), text: z.string() }),
+  z.object({ ...trace, type: z.literal("model_fallback"), model: z.string() }),
+  z.object({ ...trace, type: z.literal("tool_call"), toolCallId: z.string(), name: z.string(), input: z.unknown() }),
+  z.object({
+    ...trace, type: z.literal("tool_result"), toolCallId: z.string(), name: z.string(),
+    isError: z.boolean(), summary: z.string(), durationMs: nonnegative,
+    startedAtUnixMs: nonnegative.optional(), parentSpanId: z.string().optional(),
+  }),
+  z.object({
+    ...trace, type: z.literal("span_start"), spanId: z.string(), spanType,
+    label: z.string().optional(), startedAtUnixMs: nonnegative.optional(),
+  }),
+  z.object({
+    ...trace, type: z.literal("span_end"), spanId: z.string(), spanType, durationMs: nonnegative,
+    isError: z.boolean(), timeToFirstTokenMs: nonnegative.optional(), model: z.string().optional(), usage: spanUsage.optional(),
+  }),
+  z.object({ ...trace, type: z.literal("citation"), rowId: z.string(), source: z.string() }),
+  z.object({ ...trace, type: z.literal("proposal_created"), proposal }),
+  z.object({
+    ...trace, type: z.literal("citation_warning"), figure: z.string(), kind: z.enum(["amount", "count"]),
+    sentence: z.string(), reason: z.enum(["uncited", "not_in_source"]), citedIds: z.array(z.string()),
+  }),
+  z.object({ ...trace, type: z.literal("text_correction"), text: z.string(), reason: z.string() }),
+  z.object({
+    ...trace, type: z.literal("error"), message: z.string(), fatal: z.boolean(),
+    code: z.enum(["client_aborted", "model_busy", "model_timeout", "model_error"]).optional(),
+  }),
+  z.object({
+    ...trace, type: z.literal("done"), stopReason: z.string(), usage, totalDurationMs: nonnegative,
+    timeToFirstTokenMs: nonnegative.nullable().optional(), iterations: tokens, repaired: z.boolean(),
+  }),
+]);
 
-export interface ToolCallEvent extends TraceMeta {
-  type: "tool_call";
-  toolCallId: string;
-  name: string;
-  input: unknown;
-}
+export type AgentStreamEvent = z.infer<typeof AgentStreamEventSchema>;
+export type SpanType = z.infer<typeof spanType>;
+export type ProposalPayload = z.infer<typeof proposal>;
+export type UsageSummary = z.infer<typeof usage>;
 
-export interface ToolResultEvent extends TraceMeta {
-  type: "tool_result";
-  toolCallId: string;
-  name: string;
-  isError: boolean;
-  /** Kept small/summarized — full payloads live in the trace record, not the stream. */
-  summary: string;
-  durationMs: number;
-}
-
-export type SpanType = "llm_call" | "tool_exec" | "citation_validation";
-
-export interface SpanStartEvent extends TraceMeta {
-  type: "span_start";
-  spanId: string;
-  spanType: SpanType;
-  /** e.g. the tool name for a tool_exec span. */
-  label?: string;
-}
-
-export interface SpanEndEvent extends TraceMeta {
-  type: "span_end";
-  spanId: string;
-  spanType: SpanType;
-  durationMs: number;
-  isError: boolean;
-  /** llm_call spans that produced text: ms from the span's start to its first text delta. */
-  timeToFirstTokenMs?: number;
-  /** Populated only on llm_call spans — this request's own usage, not cumulative. */
-  usage?: {
-    inputTokens: number;
-    outputTokens: number;
-    cacheCreationInputTokens: number;
-    cacheReadInputTokens: number;
-  };
-}
-
-export interface CitationEvent extends TraceMeta {
-  type: "citation";
-  rowId: string;
-  source: string;
-}
-
-export interface ProposalPayload {
-  proposalId: string;
-  householdId: string;
-  householdName: string;
-  kind: "crm_update" | "draft_follow_up" | "create_task";
-  status: "pending" | "approved" | "rejected";
-  summary: string;
-  before: Record<string, unknown>;
-  after: Record<string, unknown>;
-  sources: string[];
-  model: string;
-  traceId: string;
-  createdAt: string;
-  decidedAt: string | null;
-  decidedBy: string | null;
-}
-
-export interface ProposalCreatedEvent extends TraceMeta {
-  type: "proposal_created";
-  proposal: ProposalPayload;
-}
-
-/**
- * A dollar figure or record count in the final answer that its sentence's
- * citations don't support: either nothing is cited, or no cited row/result
- * contains it.
- */
-export interface CitationWarningEvent extends TraceMeta {
-  type: "citation_warning";
-  figure: string;
-  kind: "amount" | "count";
-  sentence: string;
-  reason: "uncited" | "not_in_source";
-  citedIds: string[];
-}
-
-export interface TextCorrectionEvent extends TraceMeta {
-  type: "text_correction";
-  /** Replaces the text streamed so far — issued when citation repair rewrites the answer. */
-  text: string;
-  reason: string;
-}
-
-export interface ErrorEvent extends TraceMeta {
-  type: "error";
-  message: string;
-  /** Set when the loop can't continue (vs. a tool-level error it can recover from). */
-  fatal: boolean;
-  /** Machine-readable class, e.g. "client_aborted" when the browser left mid-turn. */
-  code?: "client_aborted";
-}
-
-export interface UsageSummary {
-  inputTokens: number;
-  outputTokens: number;
-  cacheCreationInputTokens: number;
-  cacheReadInputTokens: number;
-  estimatedCostUsd: number;
-}
-
-export interface DoneEvent extends TraceMeta {
-  type: "done";
-  stopReason: string;
-  usage: UsageSummary;
-  totalDurationMs: number;
-  /** ms from the start of the turn to the first model text; null if the model wrote none. */
-  timeToFirstTokenMs?: number | null;
-  /** Number of LLM-call iterations in the tool-use loop (bounded by MAX_TOOL_ITERATIONS). */
-  iterations: number;
-  /** Whether the citation repair pass fired and changed the answer. */
-  repaired: boolean;
-}
-
-export type AgentStreamEvent =
-  | TextDeltaEvent
-  | ThinkingDeltaEvent
-  | SpanStartEvent
-  | SpanEndEvent
-  | ToolCallEvent
-  | ToolResultEvent
-  | CitationEvent
-  | ProposalCreatedEvent
-  | CitationWarningEvent
-  | TextCorrectionEvent
-  | ErrorEvent
-  | DoneEvent;
-
-/** Formats one event as an SSE wire frame (`data: {...}\n\n`). */
 export function toSseFrame(event: AgentStreamEvent): string {
   return `data: ${JSON.stringify(event)}\n\n`;
 }

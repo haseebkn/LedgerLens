@@ -14,7 +14,7 @@ import { CognitoJwtVerifier } from "aws-jwt-verify";
  *   local user. The deployed task definition sets "cognito".
  */
 
-export type AuthVariables = { userId: string };
+export type AuthVariables = { userId: string; requestId: string };
 
 export type VerifyToken = (token: string) => Promise<{ sub: string }>;
 

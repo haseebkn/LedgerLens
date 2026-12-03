@@ -11,7 +11,6 @@
 // EXPECT_STREAMING_GAP_MS=300 additionally fails if the first token arrived
 // less than that long before done, i.e. the answer was buffered.
 const BASE_URL = (process.env.BASE_URL ?? "http://localhost:8080").replace(/\/$/, "");
-const QUESTION = process.env.SMOKE_QUESTION ?? "How much did I spend from June through November, by category?";
 const READY_ATTEMPTS = Number(process.env.READY_ATTEMPTS ?? 30);
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 120_000);
 
@@ -44,8 +43,7 @@ async function waitReady() {
   fail(`/api/ready never succeeded after ${READY_ATTEMPTS} attempts`);
 }
 
-async function authHeaders() {
-  const config = await (await fetch(`${BASE_URL}/api/auth/config`)).json();
+async function authHeaders(config) {
   if (!config.authRequired) return {};
   const unauthenticated = await fetch(`${BASE_URL}/api/chat`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: "hi" }),
@@ -58,12 +56,12 @@ async function authHeaders() {
   return { Authorization: `Bearer ${(await demo.json()).accessToken}` };
 }
 
-async function ask(headers) {
+async function ask(headers, question) {
   const started = Date.now();
   const res = await fetch(`${BASE_URL}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({ message: QUESTION }),
+    body: JSON.stringify({ message: question }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) fail(`/api/chat returned ${res.status}: ${await res.text()}`);
@@ -106,8 +104,12 @@ async function ask(headers) {
 
 await expectOk("/api/health");
 await waitReady();
-const headers = await authHeaders();
-const timing = await ask(headers);
+const config = await (await fetch(`${BASE_URL}/api/auth/config`)).json();
+const headers = await authHeaders(config);
+const question = process.env.SMOKE_QUESTION ?? (config.advisorMode
+  ? "Look up Priya Nair's profile and cite the household record."
+  : "How much did I spend from June through November, by category?");
+const timing = await ask(headers, question);
 if (process.env.EXPECT_STREAMING_GAP_MS) {
   const gap = timing.doneMs - timing.firstTextMs;
   if (gap < Number(process.env.EXPECT_STREAMING_GAP_MS)) {

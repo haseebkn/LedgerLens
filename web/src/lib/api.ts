@@ -13,6 +13,7 @@ export interface Session {
 export interface AuthConfig {
   authRequired: boolean;
   demoAvailable: boolean;
+  advisorMode?: boolean;
 }
 
 const STORAGE_KEY = "ledgerlens.session";

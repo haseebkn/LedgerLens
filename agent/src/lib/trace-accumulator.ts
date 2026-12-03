@@ -47,7 +47,7 @@ export function buildTraceRecord(events: AgentStreamEvent[], question: string, m
             output_tokens: event.usage.outputTokens,
             cache_creation_input_tokens: event.usage.cacheCreationInputTokens,
             cache_read_input_tokens: event.usage.cacheReadInputTokens,
-          }, model);
+          }, event.model ?? model);
         }
         break;
       case "tool_result":
@@ -66,7 +66,7 @@ export function buildTraceRecord(events: AgentStreamEvent[], question: string, m
         break;
       case "error":
         if (event.fatal) {
-          errored = true;
+          errored = event.code !== "client_aborted";
           errorMessage = event.message;
           if (event.code === "client_aborted") clientAborted = true;
         }

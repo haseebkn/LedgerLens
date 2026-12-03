@@ -1,48 +1,13 @@
-# AWS Deployment — Always-Free Serverless (Terraform)
+# Deploy LedgerLens on AWS
 
-Deploys LedgerLens on AWS at **~$0/month permanently**, even on an older AWS account with no free-tier credits, using AWS's **Always Free** serverless services.
+Terraform defines CloudFront, private S3 storage, a response-streaming Lambda Function URL, Cognito authentication, SSM Parameter Store, and CloudWatch. These are deployment instructions for the serverless stack. Live provisioning is deferred.
 
-## Architecture
+## Deployment options
 
-```text
-Internet (HTTPS — free https://<id>.cloudfront.net URL, or optional custom domain)
-   │
-   ▼
-Amazon CloudFront (Always Free: 1 TB/mo + 10M reqs/mo + security headers policy)
-   ├── /api/*  ──▶  AWS Lambda Function URL (Node.js 22, RESPONSE_STREAM for real SSE)
-   │                   ├── X-Origin-Verify header check (blocks direct Function URL calls)
-   │                   ├── Cognito JWT verification + per-user / daily limits
-   │                   ├── Read-only DuckDB synthetic warehouse (/var/task/data/financial_engine.db)
-   │                   ├── In-process Node search (RETRIEVAL_MODE=local — no 3 GiB Python container)
-   │                   └── Cold-start secret fetch from SSM Parameter Store (Standard SecureStrings)
-   └── /*      ──▶  Private S3 bucket via CloudFront OAC (+ SPA rewrite CloudFront Function)
-```
-
-### Why serverless instead of ECS Fargate?
-
-An always-on ECS Fargate + ALB + WAF stack costs ~$110/month even with zero traffic. This stack delivers the same security and streaming properties at **~$0/month**:
-
-| Service | Always-Free allowance (works on old AWS accounts) | Estimated monthly cost |
-| :--- | :--- | :--- |
-| **CloudFront** | 1 TB transfer + 10M HTTP/S requests + 2M CloudFront Function invocations + 1,000 invalidations | **$0.00** |
-| **AWS Lambda** | 1M requests + 400,000 GB-seconds (~111 hours/mo at 1024 MiB) | **$0.00** |
-| **Amazon Cognito** | 10,000+ monthly active users | **$0.00** |
-| **SSM Parameter Store** | Standard parameters & API calls | **$0.00** |
-| **CloudWatch Logs** | 5 GB ingestion & archival | **$0.00** |
-| **Amazon S3 + DynamoDB** | Tiny static SPA (~1 MB), SHA Lambda zips (30-day expiry), TF state | **< $0.05** |
-
-Your only real cost is Anthropic API usage from demo visitors, bounded by:
-1. Per-turn working-token cap in the agent loop
-2. Per-user hourly turn limit (`20/hr`) and daily token cap (`300k/day`) + global daily token cap (`3M/day`)
-3. A **monthly spend limit** you set in the Anthropic Console (Settings → Limits) — set this first (e.g. $5/month).
-
-*(Note: in-process rate-limit counters live per warm Lambda container; Phase 3 moves counters, traces, and multi-advisor data to free-tier Neon Postgres + pgvector with row-level security.)*
-
-## What's deployed vs. what isn't
-
-* **Deployed:** Static React SPA on S3/CloudFront, Node.js 22 streaming Claude agent on Lambda with the deterministic synthetic DuckDB warehouse baked into each SHA-tagged release zip, public eval reports, Cognito auth + "Try the demo", and in-process retrieval (`RETRIEVAL_MODE=local`).
-* **Not deployed:** The live Plaid/Alpaca/Google Calendar extractors, Airflow DAG, and the 3 GiB Python ChromaDB/PyTorch retrieval container (kept for local `make demo` and data-engineering workflows).
-* **Metrics tab:** Lambda writes turn traces to `/tmp/raw_data` (ephemeral); live deployed metrics arrive in Phase 5 via OpenTelemetry + Postgres.
+- The default synthetic personal-finance deployment bundles a read-only DuckDB warehouse and uses in-process retrieval.
+- To enable Advisor Mode, run the advisor database migrations and seed a pgvector-enabled Postgres database. Set `advisor_mode = true`, store its connection URL as `/<project_name>/database-url` in SSM, and map each Cognito subject to the appropriate `advisors.auth_subject`. The synthetic demo user also needs a subject mapping. Use a database role subject to the advisor RLS policies.
+- Both modes record structured chat logs. Advisor Mode reads its live Metrics tab from `agent_turns`. The optional OTLP receiver configuration is covered in the [agent guide](../../agent/README.md).
+- CloudWatch retains logs for 30 days. The default alarms track estimated chat token spend and turn error rate. Set `alarm_topic_arn` to send notifications and tune `daily_agent_spend_alarm_usd` and `turn_error_rate_alarm_percent` as needed. The alarms do not enforce a spending cap. Model calls and AWS resources can incur charges.
 
 ## One-time AWS Setup
 

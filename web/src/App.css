@@ -94,6 +94,93 @@
   gap: 1.25rem;
 }
 
+.threads-layout {
+  display: grid;
+  grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+
+.thread-sidebar {
+  overflow: auto;
+  padding: 1rem;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+}
+
+.thread-list {
+  padding: 0;
+  margin: 0.75rem 0 0;
+  list-style: none;
+}
+
+.thread-list button {
+  width: 100%;
+  padding: 0.6rem;
+  overflow-wrap: anywhere;
+  text-align: left;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  border-radius: 0.4rem;
+}
+
+.thread-list button:hover,
+.thread-list button[aria-current="true"] {
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.metrics-range {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  margin-bottom: 1rem;
+  color: var(--text-muted);
+}
+
+.metrics-range select {
+  padding: 0.4rem 0.6rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 0.35rem;
+  color: var(--text);
+}
+
+@media (max-width: 640px) {
+  .app-header {
+    flex-wrap: wrap;
+    padding-inline: 0.75rem;
+  }
+
+  .app-tabs {
+    order: 1;
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  .threads-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .thread-sidebar {
+    max-height: 25vh;
+    padding: 0.5rem 0.75rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .chat-scroll {
+    padding: 1rem 0.75rem;
+  }
+
+  .chat-input {
+    min-width: 0;
+  }
+}
+
 .chat-empty {
   margin: auto;
   text-align: center;

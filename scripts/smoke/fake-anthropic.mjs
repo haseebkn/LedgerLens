@@ -35,6 +35,37 @@ function toolResultText(messages) {
   return null;
 }
 
+function advisorReply(body, result) {
+  const messages = body.messages ?? [];
+  const lastQuestion = messages.findLast((message) => message.role === "user" && typeof message.content === "string")?.content ?? "";
+  if (result !== null) {
+    const proposal = lastQuestion.includes("follow-up task");
+    return {
+      blocks: [{ type: "text", pieces: proposal
+        ? ["The follow-up task is ", "ready for your approval."]
+        : ["Priya Nair", " is in your advisor book ", "[hh_priya_nair]."] }],
+      stopReason: "end_turn",
+    };
+  }
+  if (lastQuestion === "Stream slowly so I can stop") {
+    return { blocks: [{ type: "text", pieces: ["Starting the answer.", ...Array(14).fill(" Still working.")] }], stopReason: "end_turn" };
+  }
+  const task = lastQuestion.includes("follow-up task");
+  return {
+    blocks: [
+      { type: "text", pieces: ["Checking ", "the advisor book."] },
+      {
+        type: "tool_use", id: `toolu_fake_${requests + 1}`, name: task ? "create_task" : "get_client_profile",
+        input: {
+          client_id: "hh_priya_nair",
+          ...(task ? { title: "E2E portfolio follow-up", summary: "Confirm the portfolio review with Priya.", sources: ["hh_priya_nair"] } : {}),
+        },
+      },
+    ],
+    stopReason: "tool_use",
+  };
+}
+
 async function stream(res, model, blocks, stopReason) {
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   frame(res, "message_start", {
@@ -72,7 +103,17 @@ createServer(async (req, res) => {
   let raw = "";
   for await (const chunk of req) raw += chunk;
   const body = JSON.parse(raw);
+  if (process.env.FAKE_OVERLOAD_PRIMARY === "1"
+    && body.model === "claude-sonnet-5"
+    && body.messages?.some((message) => message.role === "user" && message.content === "Test model overload")) {
+    res.writeHead(529, { "Content-Type": "application/json", "Retry-After": "0.1" });
+    return res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "Fake capacity failure" } }));
+  }
   const result = toolResultText(body.messages ?? []);
+  if (body.tools?.some((tool) => tool.name === "get_client_profile")) {
+    const { blocks, stopReason } = advisorReply(body, result);
+    return stream(res, body.model, blocks, stopReason);
+  }
 
   if (result === null) {
     return stream(res, body.model, [

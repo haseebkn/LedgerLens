@@ -4,6 +4,13 @@ import { parseEnv } from "./config.js";
 const required = { ANTHROPIC_API_KEY: "test-key", RETRIEVAL_SERVICE_TOKEN: "test-token" };
 
 describe("service configuration", () => {
+  it("requires pricing for both active and fallback models", () => {
+    expect(parseEnv({ ...required, AGENT_MODEL: "unknown-model" }).success).toBe(false);
+    expect(parseEnv({ ...required, AGENT_FALLBACK_MODEL: "unknown-model" }).success).toBe(false);
+    const fallbackDisabled = parseEnv({ ...required, AGENT_FALLBACK_MODEL: "" });
+    expect(fallbackDisabled.success && fallbackDisabled.data.AGENT_FALLBACK_MODEL).toBeUndefined();
+  });
+
   it("keeps local launches on loopback and permits an explicit container bind", () => {
     const local = parseEnv(required);
     expect(local.success && local.data.HOST).toBe("127.0.0.1");

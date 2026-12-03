@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdir, writeFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -34,7 +34,7 @@ export interface TraceRecord {
 
 const RAW_DATA_ROOT = process.env.RAW_DATA_ROOT ?? "../raw_data";
 
-export function writeTraceRecord(record: TraceRecord, baseDir: string = RAW_DATA_ROOT): string {
+export async function writeTraceRecord(record: TraceRecord, baseDir: string = RAW_DATA_ROOT): Promise<string> {
   const now = new Date();
   const partitionDate = now.toISOString().slice(0, 10);
 
@@ -50,10 +50,12 @@ export function writeTraceRecord(record: TraceRecord, baseDir: string = RAW_DATA
   };
 
   const targetDir = join(baseDir, "agent_traces", partitionDate);
-  mkdirSync(targetDir, { recursive: true });
+  await mkdir(targetDir, { recursive: true });
 
   const timestamp = now.toISOString().replace(/[:.]/g, "-");
   const filePath = join(targetDir, `trace_${timestamp}_${randomUUID().slice(0, 8)}.json`);
-  writeFileSync(filePath, JSON.stringify(envelope, null, 2), "utf-8");
+  const temporaryPath = `${filePath}.tmp`;
+  await writeFile(temporaryPath, JSON.stringify(envelope, null, 2), "utf-8");
+  await rename(temporaryPath, filePath);
   return filePath;
 }

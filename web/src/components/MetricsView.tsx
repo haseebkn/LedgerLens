@@ -11,6 +11,10 @@ interface AggregateMetrics {
   p50DurationMs: number;
   p95DurationMs: number;
   cacheHitRate: number;
+  abortRate: number;
+  citationWarningRate: number;
+  p50FirstTokenMs: number | null;
+  p95FirstTokenMs: number | null;
   toolCallDistribution: { name: string; count: number }[];
   turnsPerDay: { day: string; count: number }[];
 }
@@ -26,41 +30,62 @@ function StatCard({ label, value, sub }: { label: string; value: string; sub?: s
 }
 
 export function MetricsView() {
+  const [days, setDays] = useState(7);
   const [metrics, setMetrics] = useState<AggregateMetrics | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch("/api/metrics")
-      .then(async (r) => {
-        if (!r.ok) throw new Error(await errorMessage(r, `${r.status}`));
-        return r.json();
-      })
-      .then(setMetrics)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, []);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      try {
+        const response = await apiFetch(`/api/metrics?days=${days}`, { signal: controller.signal });
+        if (!response.ok) throw new Error(await errorMessage(response, "Metrics are unavailable."));
+        const result = await response.json() as AggregateMetrics;
+        if (!controller.signal.aborted) {
+          setMetrics(result);
+          setError(null);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "Metrics are unavailable.");
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(() => void refresh(), 15_000);
+      }
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [days]);
 
-  if (error) return <p className="empty-state">Failed to load metrics: {error}</p>;
-  if (!metrics) return <p className="empty-state">Loading metrics…</p>;
-
-  if (metrics.turns === 0) {
-    return (
-      <p className="empty-state">
-        No agent turns recorded yet. Chat with the agent, then run <code>dbt build</code> to pick up
-        the new trace files.
-      </p>
-    );
-  }
-
-  const maxToolCount = Math.max(1, ...metrics.toolCallDistribution.map((t) => t.count));
+  const maxToolCount = Math.max(1, ...(metrics?.toolCallDistribution ?? []).map((tool) => tool.count));
 
   return (
     <div className="metrics-view">
+      <label className="metrics-range">
+        Time range
+        <select value={days} onChange={(event) => {
+          setMetrics(null);
+          setError(null);
+          setDays(Number(event.target.value));
+        }}>
+          <option value={1}>Last 24 hours</option>
+          <option value={7}>Last 7 days</option>
+          <option value={30}>Last 30 days</option>
+        </select>
+      </label>
+      {error && <p className="empty-state" role="status">{error}</p>}
+      {!metrics && !error && <p className="empty-state" role="status">Loading metrics.</p>}
+      {metrics?.turns === 0 && <p className="empty-state" role="status">No turns recorded in this range.</p>}
+      {metrics && metrics.turns > 0 && <>
       <div className="stat-grid">
         <StatCard label="Turns" value={String(metrics.turns)} />
         <StatCard label="Mean iterations" value={metrics.meanIterations.toFixed(1)} />
         <StatCard label="Error rate" value={`${(metrics.errorRate * 100).toFixed(0)}%`} />
         <StatCard label="Repair rate" value={`${(metrics.repairRate * 100).toFixed(0)}%`} />
         <StatCard label="Cache hit rate" value={`${(metrics.cacheHitRate * 100).toFixed(0)}%`} />
+        <StatCard label="Abort rate" value={`${(metrics.abortRate * 100).toFixed(0)}%`} />
+        <StatCard label="Citation warning rate" value={`${(metrics.citationWarningRate * 100).toFixed(0)}%`} />
+        <StatCard label="p50 time to first token" value={metrics.p50FirstTokenMs == null ? "-" : formatDurationMs(metrics.p50FirstTokenMs)} />
+        <StatCard label="p95 time to first token" value={metrics.p95FirstTokenMs == null ? "-" : formatDurationMs(metrics.p95FirstTokenMs)} />
         <StatCard label="Total cost" value={formatUsd(metrics.totalCostUsd)} />
         <StatCard label="p50 latency" value={formatDurationMs(metrics.p50DurationMs)} />
         <StatCard label="p95 latency" value={formatDurationMs(metrics.p95DurationMs)} />
@@ -102,6 +127,7 @@ export function MetricsView() {
           ))}
         </div>
       </section>
+      </>}
     </div>
   );
 }

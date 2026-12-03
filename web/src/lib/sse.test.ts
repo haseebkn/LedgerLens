@@ -65,9 +65,14 @@ describe("SseFrameParser", () => {
 
   it("ignores non-data lines within a frame", () => {
     const parser = new SseFrameParser();
-    const events = parser.push(`: heartbeat comment\ndata: ${JSON.stringify({ type: "done", traceId: "t1", stopReason: "end_turn", usage: {}, totalDurationMs: 1, iterations: 1, repaired: false })}\n\n`);
+    const events = parser.push(`: heartbeat comment\ndata: ${JSON.stringify({ type: "done", traceId: "t1", stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, estimatedCostUsd: 0 }, totalDurationMs: 1, iterations: 1, repaired: false })}\n\n`);
     expect(events).toHaveLength(1);
     expect(events[0]?.type).toBe("done");
+  });
+
+  it("drops known events whose payload violates the shared contract", () => {
+    const parser = new SseFrameParser();
+    expect(parser.push(frame({ type: "text_delta", traceId: "t1", text: 123 }))).toEqual([]);
   });
 
   it("retains partial data across a push with no complete frame at all", () => {

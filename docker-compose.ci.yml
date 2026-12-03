@@ -19,6 +19,8 @@ services:
     environment:
       ANTHROPIC_API_KEY: sk-ant-fake-ci-not-a-real-key
       ANTHROPIC_BASE_URL: http://fake-anthropic:9999
+      LOG_LEVEL: debug
+      TURNS_PER_HOUR: "100"
     depends_on:
       fake-anthropic:
         condition: service_healthy

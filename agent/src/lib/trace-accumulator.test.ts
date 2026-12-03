@@ -120,7 +120,7 @@ describe("buildTraceRecord", () => {
       { type: "span_end", traceId: "t1", spanId: "llm1", spanType: "llm_call", durationMs: 200, isError: true },
       { type: "error", traceId: "t1", message: "Client disconnected", fatal: true, code: "client_aborted" },
     ];
-    expect(buildTraceRecord(events, "q")).toMatchObject({ stop_reason: "client_aborted", iterations: 1, errored: true });
+    expect(buildTraceRecord(events, "q")).toMatchObject({ stop_reason: "client_aborted", iterations: 1, errored: false });
   });
 
   it("uses authoritative done totals without double-counting span fallback usage", () => {

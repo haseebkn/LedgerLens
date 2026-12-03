@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentStreamEvent } from "./streaming-types.js";
+import { AgentStreamEventSchema, type AgentStreamEvent } from "./streaming-types.js";
 
 const { toolRunner, testEnv } = vi.hoisted(() => ({
   toolRunner: vi.fn(),
   testEnv: {
     ANTHROPIC_API_KEY: "test-placeholder",
     AGENT_MODEL: "claude-sonnet-5",
+    AGENT_FALLBACK_MODEL: "claude-haiku-5-5",
     USER_TIME_ZONE: "America/St_Johns",
     MAX_TOOL_ITERATIONS: 8,
     TASK_BUDGET_TOKENS: 20000,
@@ -64,7 +65,10 @@ function configureRunner(streams: ReturnType<typeof makeStream>[], content: unkn
 
 async function collect(signal?: AbortSignal) {
   const events: AgentStreamEvent[] = [];
-  for await (const event of runAgentTurn({ history: [], userMessage: "Total?", signal })) events.push(event);
+  for await (const event of runAgentTurn({ history: [], userMessage: "Total?", signal })) {
+    expect(AgentStreamEventSchema.safeParse(event).success).toBe(true);
+    events.push(event);
+  }
   return events;
 }
 
@@ -127,12 +131,35 @@ describe("agent loop with deterministic SDK streams", () => {
 
   it("keeps the first-token time on a span that fails mid-answer", async () => {
     const stream = makeStream({ texts: ["Partial"] });
-    stream.finalMessage.mockRejectedValue(new Error("overloaded"));
+    stream.finalMessage.mockRejectedValue(Object.assign(new Error("upstream detail"), { status: 529 }));
     configureRunner([stream]);
     const events = await collect();
     expect(events.find((e) => e.type === "span_end")).toMatchObject({
       isError: true, timeToFirstTokenMs: expect.any(Number),
     });
+    expect(events.at(-1)).toMatchObject({ type: "error", code: "model_busy", message: "The model is busy. Please try again." });
+    expect(toolRunner).toHaveBeenCalledTimes(1);
+  });
+
+  it("switches models after an overload without replaying completed tools", async () => {
+    const partial = makeStream({ tool: true });
+    const overload = makeStream();
+    overload.finalMessage.mockRejectedValue(Object.assign(new Error("provider detail"), { status: 529 }));
+    const history = [{ role: "user", content: "Total?" }, { role: "assistant", content: [{ type: "tool_use" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "tc1", content: "{}" }] }];
+    const executeTools = vi.fn().mockResolvedValue({ content: history[2]!.content });
+    toolRunner.mockReturnValueOnce({
+      params: { messages: history },
+      generateToolResponse: executeTools,
+      async *[Symbol.asyncIterator]() { yield partial; yield overload; },
+    }).mockReturnValueOnce({
+      async *[Symbol.asyncIterator]() { yield makeStream({ texts: ["Recovered."] }); },
+    });
+    const events = await collect();
+    expect(toolRunner.mock.calls[1]?.[0]).toMatchObject({ model: "claude-haiku-5-5", messages: history });
+    expect(executeTools).toHaveBeenCalledTimes(1);
+    expect(events.find((e) => e.type === "model_fallback")).toMatchObject({ model: "claude-haiku-5-5" });
+    expect(events.at(-1)).toMatchObject({ type: "done", iterations: 2, usage: { estimatedCostUsd: 0.00062 } });
   });
 
   it("reports no first-token time when the model never writes text", async () => {

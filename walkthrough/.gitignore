@@ -1,0 +1,12 @@
+node_modules/
+public/
+captures/
+bundle/
+bundle-thumbnail/
+*.log
+revised-public/
+bundle-revised/
+bundle-thumbnail-revised/
+portfolio-public/
+bundle-portfolio/
+bundle-thumbnail-portfolio/

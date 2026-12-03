@@ -45,6 +45,7 @@ services:
     build:
       <<: *demo-build
       dockerfile: agent/Dockerfile
+    stop_grace_period: 35s
     image: ledgerlens-agent:demo
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?Set ANTHROPIC_API_KEY to run the demo}

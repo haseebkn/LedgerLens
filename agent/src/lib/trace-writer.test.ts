@@ -28,9 +28,9 @@ function makeRecord(overrides: Partial<TraceRecord> = {}): TraceRecord {
 }
 
 describe("writeTraceRecord", () => {
-  it("writes a valid envelope with metadata and raw_payload matching the record", () => {
+  it("writes a valid envelope with metadata and raw_payload matching the record", async () => {
     const baseDir = mkdtempSync(join(tmpdir(), "trace-test-"));
-    const path = writeTraceRecord(makeRecord(), baseDir);
+    const path = await writeTraceRecord(makeRecord(), baseDir);
 
     const written = JSON.parse(readFileSync(path, "utf-8"));
     expect(written.metadata.source).toBe("agent");
@@ -41,22 +41,22 @@ describe("writeTraceRecord", () => {
     expect(written.raw_payload.tool_calls).toHaveLength(1);
   });
 
-  it("partitions files by date under agent_traces/", () => {
+  it("partitions files by date under agent_traces/", async () => {
     const baseDir = mkdtempSync(join(tmpdir(), "trace-test-"));
-    const path = writeTraceRecord(makeRecord(), baseDir);
+    const path = await writeTraceRecord(makeRecord(), baseDir);
     expect(path).toContain("agent_traces");
   });
 
-  it("creates unique filenames across multiple writes in the same run", () => {
+  it("creates unique filenames across multiple writes in the same run", async () => {
     const baseDir = mkdtempSync(join(tmpdir(), "trace-test-"));
-    const p1 = writeTraceRecord(makeRecord({ trace_id: "a" }), baseDir);
-    const p2 = writeTraceRecord(makeRecord({ trace_id: "b" }), baseDir);
+    const p1 = await writeTraceRecord(makeRecord({ trace_id: "a" }), baseDir);
+    const p2 = await writeTraceRecord(makeRecord({ trace_id: "b" }), baseDir);
     expect(p1).not.toBe(p2);
   });
 
-  it("records an errored turn with its error message", () => {
+  it("records an errored turn with its error message", async () => {
     const baseDir = mkdtempSync(join(tmpdir(), "trace-test-"));
-    const path = writeTraceRecord(
+    const path = await writeTraceRecord(
       makeRecord({ errored: true, error_message: "401 authentication_error", citations_valid: false }),
       baseDir
     );
@@ -65,9 +65,9 @@ describe("writeTraceRecord", () => {
     expect(written.raw_payload.error_message).toContain("authentication_error");
   });
 
-  it("creates the partition directory if it doesn't exist", () => {
+  it("creates the partition directory if it doesn't exist", async () => {
     const baseDir = mkdtempSync(join(tmpdir(), "trace-test-"));
-    writeTraceRecord(makeRecord(), baseDir);
+    await writeTraceRecord(makeRecord(), baseDir);
     const partitions = readdirSync(join(baseDir, "agent_traces"));
     expect(partitions.length).toBeGreaterThan(0);
   });

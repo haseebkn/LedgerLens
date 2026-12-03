@@ -1,0 +1,15 @@
+import {bundle} from '@remotion/bundler';
+import {selectComposition,renderStill} from '@remotion/renderer';
+import {resolve} from 'node:path';
+import {readFileSync} from 'node:fs';
+import {profile} from './profile.mjs';
+const {project,revised,portfolio,publicDir:pub,output}=profile();
+const story=JSON.parse(readFileSync(resolve(pub,'story.json'),'utf8'));
+const sec=Math.round(story.scenes.reduce((n,s)=>n+s.durationFrames,0)/30);
+const inputProps={revised,portfolio,brandingAsset:portfolio?'branding-header.png':undefined,duration:`${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')}`};
+const serveUrl=await bundle({entryPoint:resolve(project,'src/thumbnail.jsx'),publicDir:pub,outDir:resolve(project,portfolio?'bundle-thumbnail-portfolio':revised?'bundle-thumbnail-revised':'bundle-thumbnail')});
+const browserExecutable='C:/Users/hasee/AppData/Local/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-win64/chrome-headless-shell.exe';
+const port=15322;
+const composition=await selectComposition({serveUrl,id:'LedgerLensThumbnail',browserExecutable,port,inputProps});
+await renderStill({serveUrl,composition,browserExecutable,port,inputProps,output:resolve(output,'LedgerLens-thumbnail.png'),frame:0,imageFormat:'png'});
+console.log('Review thumbnail prepared locally. No README edit or publication.');

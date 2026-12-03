@@ -102,6 +102,8 @@ resource "aws_lambda_function" "agent" {
       DUCKDB_PATH           = "/var/task/data/financial_engine.db"
       RETRIEVAL_MODE        = "local"
       AGENT_MODEL           = var.agent_model
+      AGENT_TURN_TIMEOUT_MS = tostring(max(1, min(90, var.lambda_timeout_seconds - 10)) * 1000)
+      ADVISOR_MODE          = tostring(var.advisor_mode)
       AUTH_MODE             = "cognito"
       COGNITO_USER_POOL_ID  = aws_cognito_user_pool.main.id
       COGNITO_CLIENT_ID     = aws_cognito_user_pool_client.web.id

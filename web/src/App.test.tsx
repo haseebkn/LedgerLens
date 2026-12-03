@@ -24,15 +24,25 @@ const json = (body: unknown, status = 200) =>
 /** Routes fetch by path; `chat` answers POST /api/chat. */
 function stubApi(options: {
   authRequired?: boolean;
+  advisorMode?: boolean;
   chat?: (init?: RequestInit) => Response;
 } = {}) {
   const calls: { path: string; init?: RequestInit }[] = [];
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
     calls.push({ path, init });
-    if (path === "/api/auth/config") return json({ authRequired: options.authRequired ?? false, demoAvailable: true });
+    if (path === "/api/auth/config") return json({
+      authRequired: options.authRequired ?? false, demoAvailable: true, advisorMode: options.advisorMode ?? false,
+    });
     if (path === "/api/auth/demo") return json({ accessToken: "demo-token", expiresIn: 3600 });
     if (path === "/api/chat") return options.chat ? options.chat(init) : sseResponse([DONE]);
+    if (options.advisorMode) {
+      const thread = { id: "4097c3f6-40b9-4dc8-b73e-0eabff58ee37", title: "Portfolio review" };
+      if (path === "/api/threads") return json({ threads: [thread] });
+      if (path === `/api/threads/${thread.id}`) return json({
+        ...thread, messages: [{ role: "user", content: "Saved question" }, { role: "assistant", content: "Saved answer" }],
+      });
+    }
     return json({ error: "not stubbed" }, 404);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -46,11 +56,28 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
   setSession(null);
 });
 
 describe("workspace navigation", () => {
+  it("reopens a saved advisor thread and sends its ID instead of client-provided history", async () => {
+    const { calls } = stubApi({ advisorMode: true });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Portfolio review" }));
+    expect(window.location.search).toBe("?thread=4097c3f6-40b9-4dc8-b73e-0eabff58ee37");
+    expect(await screen.findByText("Saved answer")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "What changed?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await vi.waitFor(() => {
+      const request = calls.find((c) => c.path === "/api/chat");
+      expect(JSON.parse(String(request?.init?.body))).toEqual({
+        thread_id: "4097c3f6-40b9-4dc8-b73e-0eabff58ee37", message: "What changed?",
+      });
+    });
+  });
+
   it("keeps the conversation draft mounted when visiting metrics", async () => {
     stubApi();
     render(<App />);

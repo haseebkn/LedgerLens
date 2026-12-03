@@ -5,15 +5,15 @@ let database: DuckDBInstance;
 
 // Only replace the file connection: execute the actual production SQL against
 // a synthetic in-memory warehouse so the fraction is verified by DuckDB itself.
-async function query(sql: string): Promise<Record<string, unknown>[]> {
+async function query(sql: string, params?: (number | null)[]): Promise<Record<string, unknown>[]> {
   const connection = await database.connect();
   try {
-    return (await connection.runAndReadAll(sql)).getRowObjectsJson() as Record<string, unknown>[];
+    return (await connection.runAndReadAll(sql, params)).getRowObjectsJson() as Record<string, unknown>[];
   } finally {
     connection.closeSync();
   }
 }
-vi.mock("./duckdb.js", () => ({ queryRows: (sql: string) => query(sql) }));
+vi.mock("./duckdb.js", () => ({ queryRowsParams: query }));
 import { getMetrics } from "./metrics.js";
 
 beforeAll(async () => {

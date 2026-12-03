@@ -63,7 +63,7 @@ export const searchContextTool = betaZodTool({
 
       const response = await fetch(url, {
         headers: { "X-Internal-Token": env.RETRIEVAL_SERVICE_TOKEN ?? "" },
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(5_000),
       });
 
       if (!response.ok) {

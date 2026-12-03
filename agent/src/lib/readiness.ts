@@ -1,5 +1,7 @@
 import { env } from "../config.js";
 import { queryRows } from "./duckdb.js";
+import { logger } from "./logger.js";
+import type { Pool } from "pg";
 
 /**
  * Deep readiness: can this task actually answer a question? Used by the
@@ -29,8 +31,8 @@ export async function checkWarehouse(): Promise<CheckResult> {
   try {
     await withTimeout(queryRows("SELECT row_id FROM main_analytics.fct_context_rows LIMIT 1"), TIMEOUT_MS);
     return "ok";
-  } catch (e) {
-    console.error("Readiness: warehouse check failed:", e);
+  } catch {
+    logger.warn({ route: "/api/ready" }, "Warehouse readiness check failed");
     return "failed";
   }
 }
@@ -45,15 +47,27 @@ export async function checkRetrieval(fetchImpl: typeof fetch = fetch): Promise<C
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (response.ok) return "ok";
-    console.error(`Readiness: retrieval /health returned ${response.status}`);
+    logger.warn({ route: "/api/ready", upstream_status: response.status }, "Retrieval readiness check failed");
     return "failed";
-  } catch (e) {
-    console.error("Readiness: retrieval check failed:", e);
+  } catch {
+    logger.warn({ route: "/api/ready" }, "Retrieval readiness check failed");
     return "failed";
   }
 }
 
-export async function checkReadiness(): Promise<Readiness> {
+export async function checkReadiness(advisorPool?: Pool): Promise<Readiness> {
+  if (advisorPool) {
+    try {
+      const result = await withTimeout(advisorPool.query<{ warehouse: boolean; retrieval: boolean }>(`
+        SELECT to_regclass('agent_turns') IS NOT NULL AND to_regclass('threads') IS NOT NULL AS warehouse,
+          EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS retrieval`), TIMEOUT_MS);
+      const warehouse = result.rows[0]?.warehouse ? "ok" : "failed";
+      const retrieval = result.rows[0]?.retrieval ? "ok" : "failed";
+      return { ready: warehouse === "ok" && retrieval === "ok", checks: { warehouse, retrieval } };
+    } catch {
+      return { ready: false, checks: { warehouse: "failed", retrieval: "failed" } };
+    }
+  }
   const [warehouse, retrieval] = await Promise.all([checkWarehouse(), checkRetrieval()]);
   return { ready: warehouse === "ok" && retrieval === "ok", checks: { warehouse, retrieval } };
 }

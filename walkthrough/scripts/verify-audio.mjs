@@ -1,0 +1,13 @@
+import {spawnSync} from 'node:child_process';
+import {writeFileSync} from 'node:fs';
+import {resolve} from 'node:path';
+import {profile} from './profile.mjs';
+const {output:out}=profile();
+const result=spawnSync('ffmpeg',['-hide_banner','-i',resolve(out,'LedgerLens-walkthrough.mp4'),'-vn','-af','loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json','-f','null','-'],{encoding:'utf8',windowsHide:true});
+if(result.status!==0)throw new Error('Audio measurement failed.');
+const match=result.stderr.match(/\{\s*"input_i"[\s\S]*?\}/);
+if(!match)throw new Error('Audio loudness measurement missing.');
+const measurements=JSON.parse(match[0]);
+if(Math.abs(Number(measurements.input_i)+16)>1.5||Number(measurements.input_tp)>-1)throw new Error('Narration loudness or true peak requires adjustment.');
+writeFileSync(resolve(out,'audio-verification.json'),JSON.stringify({integratedLufs:Number(measurements.input_i),truePeakDb:Number(measurements.input_tp),rangeLu:Number(measurements.input_lra),passed:true},null,2));
+console.log('Narration loudness and true peak passed.');

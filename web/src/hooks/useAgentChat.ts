@@ -44,6 +44,7 @@ export interface ChatMessage {
   /** ms from send to the first model text, as measured by the agent. */
   timeToFirstTokenMs?: number | null;
   traceId?: string;
+  fallbackModel?: string;
 }
 
 export type StreamFn = (
@@ -77,19 +78,19 @@ export function buildChatHistory(messages: ChatMessage[], userText: string) {
   return history;
 }
 
-const defaultStreamFn: StreamFn = async function* (message, history, signal) {
-  const response = await apiFetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message, history }),
-    signal,
-  });
-  if (!response.ok) {
-    // 429 carries the limit and when it resets; 401 means sign in again.
-    throw new Error(await errorMessage(response, `Chat request failed: ${response.status}`));
-  }
-  yield* streamAgentEvents(response);
-};
+export function chatStream(threadId?: string): StreamFn {
+  return async function* (message, history, signal) {
+    const response = await apiFetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(threadId ? { message, thread_id: threadId } : { message, history }),
+      signal,
+    });
+    if (!response.ok) throw new Error(await errorMessage(response, `Chat request failed: ${response.status}`));
+    yield* streamAgentEvents(response);
+  };
+}
+const defaultStreamFn = chatStream();
 
 function applyEvent(message: ChatMessage, event: AgentStreamEvent): ChatMessage {
   switch (event.type) {
@@ -155,8 +156,8 @@ function applyEvent(message: ChatMessage, event: AgentStreamEvent): ChatMessage 
         ...message, status: "done", usage: event.usage, traceId: event.traceId,
         timeToFirstTokenMs: event.timeToFirstTokenMs,
       };
-    case "thinking_delta":
-      return message; // not rendered yet — reserved for a future "show thinking" toggle
+    case "model_fallback":
+      return { ...message, fallbackModel: event.model };
     default:
       return message;
   }
@@ -180,8 +181,8 @@ function nextId(): string {
   return `msg-${idCounter}`;
 }
 
-export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+export function useAgentChat(streamFn: StreamFn = defaultStreamFn, initialMessages: ChatMessage[] = [], onCompleted?: () => void) {
+  const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [isStreaming, setIsStreaming] = useState(false);
   const activeRef = useRef<AbortController | null>(null);
 
@@ -190,7 +191,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
   const stop = useCallback(() => activeRef.current?.abort(), []);
 
   const send = useCallback(
-    async (userText: string) => {
+    async (userText: string, retry = false) => {
       userText = userText.trim();
       if (activeRef.current || !userText || userText.length > MAX_MESSAGE_CHARS) return;
       const controller = new AbortController();
@@ -217,7 +218,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
         status: "streaming",
       };
 
-      setMessages((prev) => [...prev, userMessage, assistantMessage]);
+      setMessages((prev) => [...(retry ? prev.slice(0, -2) : prev), userMessage, assistantMessage]);
       setIsStreaming(true);
 
       const updateAssistant = (updater: (m: ChatMessage) => ChatMessage) => {
@@ -229,6 +230,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
         for await (const event of streamFn(userText, history, controller.signal)) {
           if (controller.signal.aborted) break;
           updateAssistant((m) => applyEvent(m, event));
+          if (event.type === "done") onCompleted?.();
           if (event.type === "done" || (event.type === "error" && event.fatal)) {
             terminal = true;
             break;
@@ -248,7 +250,7 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn) {
         setIsStreaming(false);
       }
     },
-    [messages, streamFn]
+    [messages, streamFn, onCompleted]
   );
 
   const updateProposal = useCallback((updated: ProposalPayload) => {

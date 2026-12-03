@@ -23,9 +23,9 @@ describe("runAgentTurn (network smoke test — no real API key required)", () =>
     expect(events.length).toBeGreaterThan(0);
     const errorEvent = events.find((e) => e.type === "error");
     expect(errorEvent).toBeTruthy();
-    expect(errorEvent && "message" in errorEvent ? errorEvent.message.toLowerCase() : "").toMatch(
-      /authentication|api key|invalid/
-    );
+    expect(errorEvent).toMatchObject({
+      code: "model_error", message: "The response was interrupted. Please try again.",
+    });
 
     // Regression test: an auth failure surfaces while the llm_call span is
     // open (verified empirically), which previously left it dangling —

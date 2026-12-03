@@ -171,6 +171,25 @@ jobs:
           ADVISOR_BOOK_PATH: ../.demo/advisor_book/book.json
         run: npx vitest run src/db/rls.integration.test.ts evals/advisor-golden.test.ts
 
+      - name: Install Chromium for browser tests
+        run: npm exec --workspace web -- playwright install --with-deps chromium
+
+      - name: Build the agent for Playwright
+        run: npm run build --workspace agent
+
+      - name: Run Playwright against the seeded advisor app
+        env:
+          DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/ledgerlens
+          DB_APP_ROLE: ledgerlens_app
+          DB_RO_ROLE: ledgerlens_ro
+        run: npm run test:e2e --workspace web
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ledgerlens-playwright-results
+          path: web/test-results/
+
   # Builds and runs the images that ship (the compose demo stack, with the
   # seed warehouse baked in) against a fake Anthropic API, then checks what a
   # user would hit: health, readiness, a streamed and cited answer through the
@@ -206,6 +225,11 @@ jobs:
 
       - name: Evals report is in the agent image
         run: curl -fsS http://localhost:8080/api/evals/latest | head -c 300
+
+      - name: Load test 20 concurrent streams against the fake model
+        run: |
+          node scripts/smoke/load.mjs
+          $COMPOSE logs --no-color agent | grep 'Process diagnostics'
 
       - name: Security headers are served
         run: |

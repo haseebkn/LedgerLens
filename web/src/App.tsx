@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { ChatView } from "./components/ChatView.js";
+import { ThreadedChat } from "./components/ThreadedChat.js";
 import { MetricsView } from "./components/MetricsView.js";
 import { ProposalsAuditView } from "./components/ProposalsAuditView.js";
 import { EvalsView } from "./components/EvalsView.js";
@@ -32,10 +33,10 @@ export default function App() {
 
   if (!config) return <p className="empty-state" role="status">Loading…</p>;
   if (config.authRequired && !signedIn) return <SignIn demoAvailable={config.demoAvailable} />;
-  return <Workspace canSignOut={config.authRequired} />;
+  return <Workspace canSignOut={config.authRequired} advisorMode={config.advisorMode ?? false} />;
 }
 
-function Workspace({ canSignOut }: { canSignOut: boolean }) {
+function Workspace({ canSignOut, advisorMode }: { canSignOut: boolean; advisorMode: boolean }) {
   const [tab, setTab] = useState<Tab>("chat");
 
   return (
@@ -81,17 +82,17 @@ function Workspace({ canSignOut }: { canSignOut: boolean }) {
 
       <main className="app-main">
         <div className="app-panel" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden={tab !== "chat"}>
-          <ChatView />
+          {advisorMode ? <ThreadedChat /> : <ChatView />}
         </div>
-        {tab === "metrics" && (
-          <div className="app-panel" id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics"><MetricsView /></div>
-        )}
-        {tab === "proposals" && (
-          <div className="app-panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals"><ProposalsAuditView /></div>
-        )}
-        {tab === "evals" && (
-          <div className="app-panel" id="panel-evals" role="tabpanel" aria-labelledby="tab-evals"><EvalsView /></div>
-        )}
+        <div className="app-panel" id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics" hidden={tab !== "metrics"}>
+          {tab === "metrics" && <MetricsView />}
+        </div>
+        <div className="app-panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals" hidden={tab !== "proposals"}>
+          {tab === "proposals" && <ProposalsAuditView />}
+        </div>
+        <div className="app-panel" id="panel-evals" role="tabpanel" aria-labelledby="tab-evals" hidden={tab !== "evals"}>
+          {tab === "evals" && <EvalsView />}
+        </div>
       </main>
     </div>
   );
