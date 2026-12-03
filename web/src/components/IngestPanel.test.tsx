@@ -38,6 +38,26 @@ describe("IngestPanel", () => {
     expect(new Set(keys)).toHaveProperty("size", 3);
   });
 
+  it("uploads with a valid key over plain HTTP, where crypto.randomUUID is missing", async () => {
+    const getRandomValues = crypto.getRandomValues.bind(crypto);
+    vi.stubGlobal("crypto", { getRandomValues });
+    const keys: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_path: string, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get("Idempotency-Key"));
+      return Response.json({ error: "Try again." }, { status: 503 });
+    }));
+    try {
+      render(<IngestPanel onIngested={() => {}} />);
+      fireEvent.change(screen.getByLabelText("Meeting transcript"), { target: { value: "Meeting notes" } });
+      fireEvent.click(screen.getByRole("button", { name: "Extract & Propose" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Try again.");
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the latest selected file paired with its contents when file reads finish out of order", async () => {
     let finishFirst!: (contents: string) => void;
     const slowRead = new Promise<string>((resolve) => { finishFirst = resolve; });

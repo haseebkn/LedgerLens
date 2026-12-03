@@ -108,6 +108,20 @@ export function beginThreadTurn(pool: Pool, tenant: TenantContext, id: string, t
   }, timeout);
 }
 
+/**
+ * Extend a running turn's lease. Returns false when the turn no longer holds
+ * it: it finished, or it stalled past its lease and another turn took over.
+ */
+export function renewThreadTurn(pool: Pool, tenant: TenantContext, id: string, traceId: string,
+  leaseMs: number): Promise<boolean> {
+  return withTenantContext(pool, tenant, async (client) => {
+    const renewed = await client.query(`
+      UPDATE threads SET active_until = now() + $3::int * interval '1 millisecond'
+      WHERE thread_id = $1 AND ${TENANT_FILTER} AND active_turn = $2`, [id, traceId, leaseMs]);
+    return Boolean(renewed.rowCount);
+  }, timeout);
+}
+
 /** The fenced update prevents a timed-out worker from writing after another worker takes over. */
 export async function finishThreadTurn(pool: Pool, tenant: TenantContext, id: string, traceId: string,
   completed?: { question: string; answer: string; events?: AgentStreamEvent[]; results?: SavedToolResult[] }): Promise<void> {

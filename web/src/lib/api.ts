@@ -72,15 +72,18 @@ export async function errorMessage(response: Response, fallback: string): Promis
   return fallback;
 }
 
-export async function fetchAuthConfig(): Promise<AuthConfig> {
+/**
+ * The server's sign-in and mode settings, or null when they could not be
+ * loaded. Callers must not guess them: assuming personal mode on an advisor
+ * deployment would send chat history the server refuses.
+ */
+export async function fetchAuthConfig(): Promise<AuthConfig | null> {
   try {
     const response = await fetch("/api/auth/config");
-    if (!response.ok) throw new Error(String(response.status));
+    if (!response.ok) return null;
     return (await response.json()) as AuthConfig;
   } catch {
-    // The server enforces auth regardless; if discovery fails, show the app
-    // and let its requests report what is wrong.
-    return { authRequired: false, demoAvailable: false };
+    return null;
   }
 }
 

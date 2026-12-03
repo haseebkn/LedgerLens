@@ -93,9 +93,66 @@ describe("HTTP routes (no network or private warehouse required)", () => {
       begin.mockReturnValue({allowed: false, reason: "turns_per_hour", message: "Full", retryAfterSeconds: 60});
       expect((await send()).status).toBe(429);
       expect(release).toHaveBeenCalledExactlyOnceWith(pool, expect.objectContaining({advisorId: "adv_sarah"}), threadId, claim.mock.calls[2]![3]);
+      // A minute, not ten: a turn whose process dies frees the conversation soon after.
+      expect(claim.mock.calls[2]![5]).toBe(60_000);
       expect(mocks.runAgentTurn).not.toHaveBeenCalled();
     } finally {
       release.mockRestore();
+      claim.mockRestore();
+    }
+  });
+  it("renews a saved conversation's short lease while a long turn runs, and stops when it ends", async () => {
+    mocks.runAgentTurn.mockImplementation(async function* () {
+      yield { type: "text_delta", traceId: "route-test", text: "Still working" };
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      yield done;
+    });
+    const limiter = new UsageLimiter({ turnsPerHour: 5, userTokensPerDay: 1_000, globalTokensPerDay: 1_000 });
+    const pool = {query: async () => ({rows: [{advisor_id: "adv_sarah", firm_id: "firm_demo"}]})} as unknown as Pool;
+    const app = createApp({authMode: "none", limiter, advisorPool: pool, threadLeaseMs: 40});
+    const claim = vi.spyOn(threadStore, "beginThreadTurn").mockResolvedValue([]);
+    const renew = vi.spyOn(threadStore, "renewThreadTurn").mockResolvedValue(true);
+    const release = vi.spyOn(threadStore, "finishThreadTurn").mockResolvedValue();
+    const threadId = "986e3288-25c2-4fb6-b24a-050f9ce60c31";
+    try {
+      const response = await app.request("/api/chat", {method: "POST", headers: {"content-type": "application/json"},
+        body: JSON.stringify({message: "Summarize my book.", thread_id: threadId})});
+      await response.text();
+      const traceId = claim.mock.calls[0]![3];
+      expect(claim.mock.calls[0]![5]).toBe(40);
+      // Renewed every quarter lease, so the 150 ms turn never outlives its 40 ms lease.
+      expect(renew.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(renew).toHaveBeenCalledWith(pool, expect.objectContaining({advisorId: "adv_sarah"}), threadId, traceId, 40);
+      expect(release).toHaveBeenCalledWith(pool, expect.anything(), threadId, traceId, expect.objectContaining({answer: "Still working"}));
+      const renewals = renew.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(renew.mock.calls.length).toBe(renewals);
+    } finally {
+      release.mockRestore();
+      renew.mockRestore();
+      claim.mockRestore();
+    }
+  });
+  it("stops renewing a lease the turn no longer holds", async () => {
+    mocks.runAgentTurn.mockImplementation(async function* () {
+      yield { type: "text_delta", traceId: "route-test", text: "Stalled" };
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      yield done;
+    });
+    const limiter = new UsageLimiter({ turnsPerHour: 5, userTokensPerDay: 1_000, globalTokensPerDay: 1_000 });
+    const pool = {query: async () => ({rows: [{advisor_id: "adv_sarah", firm_id: "firm_demo"}]})} as unknown as Pool;
+    const app = createApp({authMode: "none", limiter, advisorPool: pool, threadLeaseMs: 20});
+    const claim = vi.spyOn(threadStore, "beginThreadTurn").mockResolvedValue([]);
+    const renew = vi.spyOn(threadStore, "renewThreadTurn").mockResolvedValue(false);
+    const release = vi.spyOn(threadStore, "finishThreadTurn").mockResolvedValue();
+    try {
+      const response = await app.request("/api/chat", {method: "POST", headers: {"content-type": "application/json"},
+        body: JSON.stringify({message: "Summarize my book.", thread_id: "986e3288-25c2-4fb6-b24a-050f9ce60c31"})});
+      await response.text();
+      expect(renew).toHaveBeenCalledTimes(1);
+    } finally {
+      release.mockRestore();
+      renew.mockRestore();
       claim.mockRestore();
     }
   });

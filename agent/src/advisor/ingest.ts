@@ -510,48 +510,90 @@ export async function ingestDocument(
     params.kind, params.content, params.filename ?? null, params.clientId ?? null,
   ])).digest("hex");
 
-  // A crash rolls back the receipt and all domain writes and releases the
-  // transaction lock. Waiting requests briefly check the key, then release
-  // their pool connection while the owner runs its bounded extraction.
+  // The key is claimed, and later finished, in short transactions. No pooled
+  // connection is held while the model extracts and embeddings are computed,
+  // so a burst of slow uploads cannot starve other requests of connections.
+  // Same-key requests wait on the claim without holding a connection.
   const timeout = AbortSignal.timeout(120_000);
   const signal = params.signal ? AbortSignal.any([params.signal, timeout]) : timeout;
+  const lease = randomUUID();
   let waitMs = 100;
   while (true) {
     signal.throwIfAborted();
-    const result = await withTenantContext(pool, ctx, async (client) => {
-      const lock = await client.query<{ acquired: boolean }>(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [JSON.stringify(tenantKey)],
-      );
-      if (!lock.rows[0]?.acquired) return null;
-      const receipt = await client.query<{ request_hash: string; response: IngestDocumentResult }>(
-        `SELECT request_hash, response FROM ingest_receipts
-         WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3`, tenantKey,
-      );
-      const saved = receipt.rows[0];
-      if (saved) {
-        if (saved.request_hash !== requestHash) throw new IngestKeyConflict("Idempotency-Key already used for a different upload.");
-        return saved.response;
-      }
-      const response = await ingestOnce(pool, ctx, { ...params, signal }, deps, client);
-      await client.query(
-        `INSERT INTO ingest_receipts (firm_id, advisor_id, request_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::jsonb)`, [...tenantKey, requestHash, JSON.stringify(response)],
-      );
-      return response;
-    }, { statementTimeoutMs: 5_000 });
-    if (result) return result;
+    const claim = await withTenantContext(pool, ctx, (client) => claimReceipt(client, tenantKey, requestHash, lease),
+      { statementTimeoutMs: 5_000 });
+    if (claim.state === "done") return claim.response;
+    if (claim.state === "claimed") break;
     await delay(waitMs, undefined, { signal });
     waitMs = Math.min(1000, waitMs * 2);
   }
+
+  try {
+    return await ingestOnce(pool, ctx, { ...params, signal }, deps, async (client, response) => {
+      // Fenced: only the request that still holds the lease may finish the key.
+      const finished = await client.query(
+        `UPDATE ingest_receipts SET response = $5::jsonb, lease_id = NULL, lease_until = NULL
+         WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3 AND lease_id = $4`,
+        [...tenantKey, lease, JSON.stringify(response)],
+      );
+      if (!finished.rowCount) {
+        throw new IngestKeyConflict("This upload took too long and another request took it over. Retry to get its result.");
+      }
+    });
+  } catch (error) {
+    // Free the key at once so a retry need not wait for the lease to expire.
+    await withTenantContext(pool, ctx, (client) => client.query(
+      `DELETE FROM ingest_receipts
+       WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3 AND lease_id = $4 AND response IS NULL`,
+      [...tenantKey, lease],
+    ), { statementTimeoutMs: 5_000 }).catch(() => {});
+    throw error;
+  }
+}
+
+/** Longer than the 120 s extraction budget, so a live owner never loses its claim. */
+const RECEIPT_LEASE_SECONDS = 150;
+
+type ReceiptClaim = { state: "done"; response: IngestDocumentResult } | { state: "claimed" } | { state: "busy" };
+
+async function claimReceipt(
+  client: PoolClient, tenantKey: string[], requestHash: string, lease: string,
+): Promise<ReceiptClaim> {
+  await client.query(
+    `INSERT INTO ingest_receipts (firm_id, advisor_id, request_key, request_hash, lease_id, lease_until)
+     VALUES ($1, $2, $3, $4, $5, now() + ($6::int * interval '1 second'))
+     ON CONFLICT (firm_id, advisor_id, request_key) DO NOTHING`,
+    [...tenantKey, requestHash, lease, RECEIPT_LEASE_SECONDS],
+  );
+  const { rows } = await client.query<{
+    request_hash: string; response: IngestDocumentResult | null; lease_id: string | null; leased: boolean | null;
+  }>(
+    `SELECT request_hash, response, lease_id, lease_until > now() AS leased FROM ingest_receipts
+     WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3 FOR UPDATE`,
+    tenantKey,
+  );
+  const receipt = rows[0];
+  if (!receipt) throw new Error("The upload receipt could not be claimed.");
+  if (receipt.request_hash !== requestHash) throw new IngestKeyConflict("Idempotency-Key already used for a different upload.");
+  if (receipt.response) return { state: "done", response: receipt.response };
+  if (receipt.lease_id === lease) return { state: "claimed" };
+  if (receipt.leased) return { state: "busy" };
+  // The previous owner stopped (crash or timeout) without finishing: take over.
+  await client.query(
+    `UPDATE ingest_receipts SET lease_id = $4, lease_until = now() + ($5::int * interval '1 second')
+     WHERE firm_id = $1 AND advisor_id = $2 AND request_key = $3`,
+    [...tenantKey, lease, RECEIPT_LEASE_SECONDS],
+  );
+  return { state: "claimed" };
 }
 
 async function ingestOnce(
-  pool: Pool, ctx: TenantContext, params: IngestInput, deps?: IngestDependencies, transaction?: PoolClient,
+  pool: Pool, ctx: TenantContext, params: IngestInput, deps?: IngestDependencies,
+  /** Runs inside the write transaction, after the writes and before commit. */
+  finish?: (client: PoolClient, response: IngestDocumentResult) => Promise<void>,
 ): Promise<IngestDocumentResult> {
   const runInTenant = <T>(operation: (client: PoolClient) => Promise<T>, readOnly = false) =>
-    transaction ? operation(transaction) : withTenantContext(pool, ctx, operation, {
-      readOnly, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000,
-    });
+    withTenantContext(pool, ctx, operation, { readOnly, role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 });
   const traceId = deps?.traceId ?? `ing_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
   const model = deps?.model ?? env.AGENT_MODEL;
   const normalized = normalizeIngestDocument({
@@ -609,7 +651,12 @@ async function ingestOnce(
     });
   }
 
-  const proposals = await runInTenant(async (client) => {
+  const injectionWarnings = [...scan.warnings];
+  if (safeExtraction.injection_reason && !injectionWarnings.includes(safeExtraction.injection_reason)) {
+    injectionWarnings.push(safeExtraction.injection_reason);
+  }
+
+  return runInTenant(async (client) => {
     if (params.kind === "transcript") {
       await client.query(
         `INSERT INTO meeting_notes (
@@ -633,36 +680,31 @@ async function ingestOnce(
     for (const intent of intents) {
       pending.push(await insertPendingProposal(client, ctx, resolved, { ...intent, sources: [docId], model, traceId }));
     }
-    return pending;
+    const response: IngestDocumentResult = {
+      traceId,
+      model,
+      document: {
+        docId,
+        kind: params.kind,
+        householdId: resolved.householdId,
+        householdName: resolved.name,
+        title: docTitle,
+        date: docDate,
+      },
+      extraction: {
+        attendees: safeExtraction.attendees,
+        lifeEvents: safeExtraction.life_events,
+        injectionDetected: safeExtraction.injection_detected,
+        injectionWarnings,
+        quarantinedItems: quarantined,
+      },
+      proposals: pending,
+      usage: {
+        inputTokens,
+        outputTokens,
+      },
+    };
+    await finish?.(client, response);
+    return response;
   });
-
-  const injectionWarnings = [...scan.warnings];
-  if (safeExtraction.injection_reason && !injectionWarnings.includes(safeExtraction.injection_reason)) {
-    injectionWarnings.push(safeExtraction.injection_reason);
-  }
-
-  return {
-    traceId,
-    model,
-    document: {
-      docId,
-      kind: params.kind,
-      householdId: resolved.householdId,
-      householdName: resolved.name,
-      title: docTitle,
-      date: docDate,
-    },
-    extraction: {
-      attendees: safeExtraction.attendees,
-      lifeEvents: safeExtraction.life_events,
-      injectionDetected: safeExtraction.injection_detected,
-      injectionWarnings,
-      quarantinedItems: quarantined,
-    },
-    proposals,
-    usage: {
-      inputTokens,
-      outputTokens,
-    },
-  };
 }

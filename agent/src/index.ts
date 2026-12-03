@@ -22,7 +22,9 @@ import { createPool } from "./db/client.js";
 import { resolveAdvisorSession } from "./advisor/tenant.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./db/agent-turns.js";
 import { getAdvisorRowById } from "./advisor/queries.js";
-import { beginThreadTurn, createThread, finishThreadTurn, getThread, listThreads, ThreadBusyError, ThreadNotFoundError } from "./db/threads.js";
+import {
+  beginThreadTurn, createThread, finishThreadTurn, getThread, listThreads, renewThreadTurn, ThreadBusyError, ThreadNotFoundError,
+} from "./db/threads.js";
 import { collectThreadEvidence, threadDisplayEvents } from "./lib/thread-evidence.js";
 import {
   decideProposal,
@@ -44,6 +46,11 @@ export interface AppOptions {
   demoSignIn?: () => Promise<SignInResult>;
   /** SSE comment interval, so a long tool step never reaches the ALB's 60 s idle timeout. */
   heartbeatMs?: number;
+  /**
+   * How long a saved conversation's turn lease lasts between renewals. A
+   * running turn renews it; a crashed one frees the conversation within this time.
+   */
+  threadLeaseMs?: number;
   /** Shared CloudFront custom header (X-Origin-Verify) blocking direct Lambda Function URL access. */
   originVerifySecret?: string;
   /** Optional Postgres pool enabling Phase 3 multi-advisor mode with RLS, proposals & audit log. */
@@ -59,6 +66,7 @@ function equalSecret(provided: string, expected: string): boolean {
 }
 
 const DEFAULT_HEARTBEAT_MS = 15_000;
+const DEFAULT_THREAD_LEASE_MS = 60_000;
 
 /** Routes anyone may call: liveness, readiness, and how to sign in. */
 const PUBLIC_PATHS = new Set(["/api/health", "/api/ready", "/api/auth/config", "/api/auth/demo"]);
@@ -430,11 +438,12 @@ export function createApp(options: AppOptions) {
     }));
 
     const traceId = randomUUID();
+    const leaseMs = options.threadLeaseMs ?? DEFAULT_THREAD_LEASE_MS;
     const thread = parsed.data.thread_id && options.advisorPool && advisorSession
       ? {id: parsed.data.thread_id, pool: options.advisorPool, tenant: advisorSession} : undefined;
     if (thread) {
       try {
-        history = await beginThreadTurn(thread.pool, thread.tenant, thread.id, traceId, parsed.data.message.length, 600_000);
+        history = await beginThreadTurn(thread.pool, thread.tenant, thread.id, traceId, parsed.data.message.length, leaseMs);
       } catch (error) {
         if (error instanceof ThreadNotFoundError) return c.json({error: "Conversation not found"}, 404);
         if (error instanceof ThreadBusyError) return c.json({error: "This conversation already has an active turn."}, 409);
@@ -460,6 +469,18 @@ export function createApp(options: AppOptions) {
       const heartbeat = setInterval(() => {
         if (!stream.aborted) stream.write(": keepalive\n\n").catch(() => {});
       }, options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
+      // Keep the conversation's lease while this turn runs. The lease is short,
+      // so a turn whose process dies stops renewing and frees the conversation
+      // soon after; a renewal that finds the turn no longer holds it stops.
+      let renewing = false;
+      const renewal = thread && setInterval(() => {
+        if (renewing) return;
+        renewing = true;
+        renewThreadTurn(thread.pool, thread.tenant, thread.id, traceId, leaseMs)
+          .then((held) => { if (!held) clearInterval(renewal); })
+          .catch(() => console.error("Conversation lease renewal failed"))
+          .finally(() => { renewing = false; });
+      }, Math.max(1, Math.floor(leaseMs / 4)));
       try {
         for await (const event of runAgentTurn({
           history,
@@ -496,6 +517,7 @@ export function createApp(options: AppOptions) {
         if (!stream.aborted) await stream.write(toSseFrame(event));
       } finally {
         clearInterval(heartbeat);
+        clearInterval(renewal);
         if (thread && !saved) {
           await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId).catch(() => console.error("Conversation lease release failed"));
         }

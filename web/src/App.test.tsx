@@ -26,11 +26,14 @@ function stubApi(options: {
   authRequired?: boolean;
   advisorMode?: boolean;
   chat?: (init?: RequestInit) => Response;
+  /** Answers GET /api/auth/config in place of the default settings. */
+  config?: () => Response;
 } = {}) {
   const calls: { path: string; init?: RequestInit }[] = [];
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
     calls.push({ path, init });
+    if (path === "/api/auth/config" && options.config) return options.config();
     if (path === "/api/auth/config") return json({ authRequired: options.authRequired ?? false, demoAvailable: true, advisorMode: options.advisorMode });
     if (path === "/api/threads") return json(init?.method === "POST" ? { id: "thread-1", title: "Portfolio" } : { threads: [] });
     if (path === "/api/threads/thread-1") return json({ id: "thread-1", title: "Portfolio", messages: [] });
@@ -110,6 +113,36 @@ describe("workspace navigation", () => {
     expect(screen.getByRole("tabpanel", { name: "Metrics" })).toBeInTheDocument();
     fireEvent.keyDown(metrics, { key: "End" });
     expect(screen.getByRole("tab", { name: "Evals" })).toHaveFocus();
+  });
+});
+
+describe("loading settings", () => {
+  it("offers a retry instead of guessing the mode when the settings fail to load", async () => {
+    let failures = 2;
+    const { calls } = stubApi({
+      advisorMode: true,
+      config: () => failures-- > 0
+        ? json({ error: "Bad gateway" }, 502)
+        : json({ authRequired: false, demoAvailable: false, advisorMode: true }),
+    });
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("could not reach the server");
+    // No chat is shown, so nothing can send history to an advisor server.
+    expect(screen.queryByRole("textbox", { name: "Message" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("could not reach the server");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // The server's advisor mode is honored once it answers: saved conversations, not plain chat.
+    expect(await screen.findByRole("button", { name: "New conversation" })).toBeInTheDocument();
+    expect(calls.filter((call) => call.path === "/api/auth/config")).toHaveLength(3);
+  });
+
+  it("offers a retry when the server cannot be reached at all", async () => {
+    const offline = vi.fn(async () => { throw new TypeError("Failed to fetch"); });
+    vi.stubGlobal("fetch", offline);
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("could not reach the server");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 });
 
