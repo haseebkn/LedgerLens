@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Node/TypeScript agent service — tool-using Claude agent over the financial context warehouse.",
+  "description": "Node/TypeScript agent service - tool-using Claude agent over the financial context warehouse.",
   "exports": {
     "./streaming-types": {
       "types": "./src/streaming-types.ts"
@@ -30,6 +30,7 @@
     "hono": "^4.13.23",
     "node-sql-parser": "^5.3.6",
     "pg": "^8.23.1",
+    "pino": "10.4.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

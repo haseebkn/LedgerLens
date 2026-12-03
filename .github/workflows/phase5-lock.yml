@@ -1,0 +1,42 @@
+name: Generate Phase 5 npm lock
+on:
+  push:
+    branches: [build/phase5-npm-lock]
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-fund
+      - run: npm audit --audit-level=high
+      - name: Return npm-generated lock for the offline checkout
+        run: |
+          echo "LOCK_SHA=$(sha256sum package-lock.json | cut -d' ' -f1)"
+          gzip -c package-lock.json | base64 -w 3000 | sed 's/^/LOCK64 /'
+      - name: Package the installed logger for local verification
+        run: |
+          node --input-type=module <<'NODE' > /tmp/pino-packages
+          import { createRequire } from 'node:module';
+          import { readFileSync } from 'node:fs';
+          import { dirname, relative } from 'node:path';
+          const seen = new Set();
+          function collect(file) {
+            if (seen.has(file)) return;
+            seen.add(file);
+            const pkg = JSON.parse(readFileSync(file));
+            const resolve = createRequire(file).resolve;
+            for (const dep of Object.keys(pkg.dependencies ?? {})) {
+              collect(resolve(dep + '/package.json'));
+            }
+          }
+          collect(createRequire(import.meta.url).resolve('pino/package.json'));
+          for (const f of seen) console.log(relative(process.cwd(), dirname(f)));
+          NODE
+          tar czf /tmp/logger.tgz -T /tmp/pino-packages
+          sha256sum /tmp/logger.tgz
+          base64 -w 3000 /tmp/logger.tgz | sed 's/^/LOGGER64 /'
