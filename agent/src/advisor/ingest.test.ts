@@ -1,5 +1,18 @@
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
+
+// Lets a test observe the pool at the moment embeddings are computed.
+const embedHook = vi.hoisted(() => ({ onEmbed: undefined as (() => void) | undefined }));
+vi.mock("../db/embeddings.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../db/embeddings.js")>();
+  return {
+    ...original,
+    embedTexts: async (texts: string[]) => {
+      embedHook.onEmbed?.();
+      return original.embedTexts(texts);
+    },
+  };
+});
 import {
   detectPromptInjection,
   ingestDocument,
@@ -107,59 +120,144 @@ describe("Phase 3.5 prompt-injection detection and quarantine", () => {
   });
 });
 
-it.each([undefined, "6fd9d81e-e810-4d69-abf4-d38124a13bb9"])("rolls back the source and pending proposals on failure (key %s)", async (idempotencyKey) => {
-  const writes: string[] = [];
+interface FakeReceipt { request_hash: string; response: unknown; lease_id: string | null; lease_until: number | null }
+
+/**
+ * A pool double that models the statements ingestion runs: transactions
+ * (writes roll back), the receipt table's claim/finish/takeover/release, and
+ * how many pooled connections are checked out at any moment.
+ */
+function fakeAdvisorDb(options: { failSecondProposal?: boolean } = {}) {
+  const state = { open: 0, notes: 0, writes: [] as string[], receipts: new Map<string, FakeReceipt>() };
   let checkpoint = 0;
-  const query = async (sql: string) => {
+  const query = async (sql: string, params: unknown[] = []) => {
     if (sql.includes("pg_catalog.pg_roles")) return { rows: [{ enforces_rls: true }] };
-    if (sql.includes("pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
-    if (sql.startsWith("BEGIN")) checkpoint = writes.length;
-    if (sql === "ROLLBACK") writes.length = checkpoint;
+    if (sql.startsWith("BEGIN")) checkpoint = state.writes.length;
+    if (sql === "ROLLBACK") state.writes.length = checkpoint;
+    const key = String(params[2]);
+    if (sql.includes("INSERT INTO ingest_receipts")) {
+      if (!state.receipts.has(key)) {
+        state.receipts.set(key, {
+          request_hash: String(params[3]), response: null, lease_id: String(params[4]),
+          lease_until: Date.now() + Number(params[5]) * 1000,
+        });
+      }
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("FROM ingest_receipts") && sql.includes("FOR UPDATE")) {
+      const r = state.receipts.get(key);
+      return { rows: r ? [{ ...r, leased: r.lease_until === null ? null : r.lease_until > Date.now() }] : [] };
+    }
+    if (sql.includes("UPDATE ingest_receipts SET response")) {
+      const r = state.receipts.get(key);
+      if (!r || r.lease_id !== params[3]) return { rows: [], rowCount: 0 };
+      Object.assign(r, { response: JSON.parse(String(params[4])), lease_id: null, lease_until: null });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("UPDATE ingest_receipts SET lease_id")) {
+      Object.assign(state.receipts.get(key)!, { lease_id: String(params[3]), lease_until: Date.now() + Number(params[4]) * 1000 });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes("DELETE FROM ingest_receipts")) {
+      const r = state.receipts.get(key);
+      if (r && r.lease_id === params[3] && r.response === null) state.receipts.delete(key);
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes("SELECT household_id, name FROM households")) {
       return { rows: [{ household_id: "hh_example", name: "Example Family" }] };
     }
-    if (sql.includes("INSERT INTO meeting_notes")) writes.push("note");
+    if (sql.includes("INSERT INTO meeting_notes")) {
+      state.notes++;
+      state.writes.push("note");
+    }
     if (sql.includes("INSERT INTO proposals")) {
-      if (writes.includes("task")) throw new Error("proposal insert failed");
-      writes.push("task");
-      return { rows: [{ proposal_id: "prop_example", status: "pending" }] };
+      if (options.failSecondProposal && state.writes.includes("task")) throw new Error("proposal insert failed");
+      state.writes.push("task");
+      return { rows: [{ proposal_id: `prop_${state.writes.length}`, status: "pending" }] };
     }
     return { rows: [] };
   };
-  const pool = { connect: async () => ({ query, release() {} }) } as unknown as Pool;
+  const pool = {
+    connect: async () => {
+      state.open++;
+      return { query, release() { state.open--; } };
+    },
+  } as unknown as Pool;
+  return { pool, state };
+}
+
+const ctx = { firmId: "firm_test", advisorId: "adv_test" };
+
+it.each([undefined, "6fd9d81e-e810-4d69-abf4-d38124a13bb9"])("rolls back the source and pending proposals on failure (key %s)", async (idempotencyKey) => {
+  const db = fakeAdvisorDb({ failSecondProposal: true });
   const extraction = IngestExtractionSchema.parse({
     client_name_or_id: "hh_example", title: "Review actions", action_items: [
       { title: "Schedule review" }, { title: "Confirm contact details" },
     ],
   });
-  await expect(ingestDocument(pool, { firmId: "firm_test", advisorId: "adv_test" }, {
+  await expect(ingestDocument(db.pool, ctx, {
     kind: "transcript", content: "Schedule a review and confirm contact details.", idempotencyKey,
   }, { extractFn: async () => ({ extraction, inputTokens: 1, outputTokens: 1 }) }))
     .rejects.toThrow("proposal insert failed");
-  expect(writes).toEqual([]);
+  expect(db.state.writes).toEqual([]);
+  // The failed upload's claim is released, so a retry runs immediately.
+  expect(db.state.receipts.size).toBe(0);
+  expect(db.state.open).toBe(0);
 });
 
 it("replays an identical response without repeating extraction or writing another note", async () => {
+  const db = fakeAdvisorDb();
   const extraction = IngestExtractionSchema.parse({ client_name_or_id: "hh_example", title: "Quarterly review" });
   const extractFn = vi.fn(async () => ({ extraction, inputTokens: 3, outputTokens: 2 }));
-  let receipt: { request_hash: string; response: unknown } | undefined;
-  let insertedNotes = 0;
-  const query = async (sql: string, params: string[] = []) => {
-    if (sql.includes("pg_catalog.pg_roles")) return { rows: [{ enforces_rls: true }] };
-    if (sql.includes("pg_try_advisory_xact_lock")) return { rows: [{ acquired: true }] };
-    if (sql.includes("SELECT request_hash, response")) return { rows: receipt ? [receipt] : [] };
-    if (sql.includes("SELECT household_id, name")) return { rows: [{ household_id: "hh_example", name: "Example" }] };
-    if (sql.includes("INSERT INTO meeting_notes")) insertedNotes++;
-    if (sql.includes("INSERT INTO ingest_receipts")) receipt = { request_hash: params[3]!, response: JSON.parse(params[4]!) };
-    return { rows: [] };
-  };
-  const pool = { connect: async () => ({ query, release() {} }) } as unknown as Pool;
-  const ctx = { firmId: "firm", advisorId: "advisor" };
   const input = { kind: "transcript" as const, idempotencyKey: "6372ea32-970c-4a2f-ab6b-1c8797b9c543", content: "Full original document." };
-  const original = await ingestDocument(pool, ctx, input, { extractFn });
-  expect(await ingestDocument(pool, ctx, input, { extractFn })).toEqual(original);
-  await expect(ingestDocument(pool, ctx, { ...input, filename: "another.txt" }, { extractFn })).rejects.toThrow(IngestKeyConflict);
+  const original = await ingestDocument(db.pool, ctx, input, { extractFn });
+  expect(await ingestDocument(db.pool, ctx, input, { extractFn })).toEqual(original);
+  await expect(ingestDocument(db.pool, ctx, { ...input, filename: "another.txt" }, { extractFn })).rejects.toThrow(IngestKeyConflict);
   expect(extractFn).toHaveBeenCalledTimes(1);
-  expect(insertedNotes).toBe(1);
-  expect(JSON.stringify(receipt)).not.toContain(input.content);
+  expect(db.state.notes).toBe(1);
+  expect(JSON.stringify([...db.state.receipts.values()])).not.toContain(input.content);
+});
+
+it.each([undefined, "0d8a3d8e-5f0c-4b8e-9a3f-2c1b7e6d5a41"])(
+  "holds no pooled connection while the model extracts or embeddings are computed (key %s)",
+  async (idempotencyKey) => {
+    const db = fakeAdvisorDb();
+    const seen: number[] = [];
+    embedHook.onEmbed = () => seen.push(db.state.open);
+    const extraction = IngestExtractionSchema.parse({ client_name_or_id: "hh_example", title: "Quarterly review" });
+    try {
+      await ingestDocument(db.pool, ctx, { kind: "transcript", content: "A slow upload.", idempotencyKey }, {
+        extractFn: async () => {
+          seen.push(db.state.open);
+          return { extraction, inputTokens: 1, outputTokens: 1 };
+        },
+      });
+    } finally {
+      embedHook.onEmbed = undefined;
+    }
+    expect(seen).toEqual([0, 0]);
+    expect(db.state.open).toBe(0);
+  },
+);
+
+it("waits on a live claim, then takes over once the earlier owner's lease expires", async () => {
+  const db = fakeAdvisorDb();
+  const key = "9e3c6c1a-4f2b-4d8e-b6a7-1f0e2d3c4b5a";
+  const content = "Upload whose first attempt crashed.";
+  // First attempt: claims the key, then its process dies mid-extraction.
+  const extraction = IngestExtractionSchema.parse({ client_name_or_id: "hh_example", title: "Recovered upload" });
+  await ingestDocument(db.pool, ctx, { kind: "transcript", content, idempotencyKey: key }, {
+    extractFn: async () => ({ extraction, inputTokens: 1, outputTokens: 1 }),
+  });
+  const finished = db.state.receipts.get(key)!;
+  // Rewind to "claimed by a crashed owner whose lease ends in 300 ms".
+  Object.assign(finished, { response: null, lease_id: "11111111-1111-4111-8111-111111111111", lease_until: Date.now() + 300 });
+  db.state.notes = 0;
+  const extractFn = vi.fn(async () => ({ extraction, inputTokens: 1, outputTokens: 1 }));
+  const started = Date.now();
+  const result = await ingestDocument(db.pool, ctx, { kind: "transcript", content, idempotencyKey: key }, { extractFn });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+  expect(extractFn).toHaveBeenCalledTimes(1);
+  expect(db.state.notes).toBe(1);
+  expect(db.state.receipts.get(key)).toMatchObject({ response: result, lease_id: null });
 });
