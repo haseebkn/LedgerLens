@@ -32,9 +32,25 @@ test("search MSFT households, review Priya's portfolio, and reopen its evidence"
   await drawer.getByRole("button", { name: "Close source" }).click();
 
   await page.getByRole("textbox", { name: "Message" }).fill("What was that same portfolio total?");
-  const followup = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/chat");
+  // Chromium keeps no body for a response the page reads as a stream, so
+  // response.text() on /api/chat fails ("No data found for resource").
+  // Fetch this one turn through the route instead: the test keeps the
+  // finished SSE body and the page receives the same body.
+  let settle!: { resolve: (body: string) => void; reject: (error: unknown) => void };
+  const followup = new Promise<string>((resolve, reject) => { settle = { resolve, reject }; });
+  // Registered (awaited) before the click, so this turn cannot slip past it.
+  await page.route("**/api/chat", async (route) => {
+    try {
+      const response = await route.fetch();
+      const body = await response.text();
+      await route.fulfill({ response, body });
+      settle.resolve(body);
+    } catch (error) {
+      settle.reject(error);
+    }
+  }, { times: 1 });
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const frames = await (await followup).text();
+  const frames = await followup;
   const eventTypes = frames.split("\n").filter((line) => line.startsWith("data: "))
     .map((line) => JSON.parse(line.slice(6)).type);
   expect(eventTypes).toContain("done");
