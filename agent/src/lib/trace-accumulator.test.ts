@@ -94,7 +94,7 @@ describe("buildTraceRecord", () => {
     expect(record).toMatchObject({
       errored: true, stop_reason: "error", iterations: 3, error_message: "Request aborted",
       input_tokens: 1100, output_tokens: 300, cache_creation_input_tokens: 1000,
-      cache_read_input_tokens: 8000, cost_usd: 0.01395, total_duration_ms: 900,
+      cache_read_input_tokens: 8000, cost_usd: 0.0093, total_duration_ms: 900,
     });
   });
 

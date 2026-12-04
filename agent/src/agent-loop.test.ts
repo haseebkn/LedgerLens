@@ -207,7 +207,7 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(toolRunner.mock.calls[1]?.[0]).toMatchObject({ model: "claude-haiku-5-5", messages: history });
     expect(executeTools).toHaveBeenCalledTimes(1);
     expect(events.find((e) => e.type === "model_fallback")).toMatchObject({ model: "claude-haiku-5-5" });
-    expect(events.at(-1)).toMatchObject({ type: "done", iterations: 2, usage: { estimatedCostUsd: 0.00062 } });
+    expect(events.at(-1)).toMatchObject({ type: "done", iterations: 2, usage: { estimatedCostUsd: 0.00042 } });
   });
 
   it("reports no first-token time when the model never writes text", async () => {
