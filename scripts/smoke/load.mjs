@@ -1,5 +1,6 @@
 // Run against the local fake-model stack started with docker-compose.ci.yml.
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
 
 const base = new URL(process.env.BASE_URL ?? "http://127.0.0.1:8080");
 const concurrency = Number(process.env.LOAD_CONCURRENCY ?? 20);
@@ -38,22 +39,34 @@ async function turn() {
   return { firstTokenMs, totalMs: performance.now() - started };
 }
 
-function percentile(values, quantile) {
-  const sorted = values.toSorted((a, b) => a - b);
-  return sorted.length ? sorted[Math.ceil(quantile * sorted.length) - 1] : null;
+export function summarize(samples) {
+  const successes = samples.filter((sample) => !Object.hasOwn(sample, "error"));
+  const failures = samples.filter((sample) => Object.hasOwn(sample, "error"));
+  function latency(key) {
+    const sorted = successes.map((sample) => sample[key]).sort((a, b) => a - b);
+    if (!sorted.length) return { median: null, p95: null };
+    const middle = Math.floor(sorted.length / 2);
+    return {
+      median: sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2,
+      p95: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    };
+  }
+  return {
+    attempts: samples.length,
+    completed: successes.length,
+    failures: failures.length,
+    errorRate: failures.length / samples.length,
+    firstTokenMs: latency("firstTokenMs"),
+    totalMs: latency("totalMs"),
+  };
 }
 
-const responses = await Promise.allSettled(Array.from({ length: concurrency }, turn));
-const successes = responses.flatMap((response) => response.status === "fulfilled" ? [response.value] : []);
-const failures = responses.flatMap((response) => response.status === "rejected" ? [response.reason.message] : []);
-console.log(JSON.stringify({
-  concurrency,
-  completed: successes.length,
-  failures,
-  errorRate: failures.length / responses.length,
-  p50FirstTokenMs: percentile(successes.map((result) => result.firstTokenMs), 0.50),
-  p95FirstTokenMs: percentile(successes.map((result) => result.firstTokenMs), 0.95),
-  p50DurationMs: percentile(successes.map((result) => result.totalMs), 0.50),
-  p95DurationMs: percentile(successes.map((result) => result.totalMs), 0.95),
-}, null, 2));
-if (failures.length) process.exitCode = 1;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const responses = await Promise.allSettled(Array.from({ length: concurrency }, turn));
+  const samples = responses.map((response) => response.status === "fulfilled"
+    ? response.value
+    : { error: String(response.reason?.message ?? response.reason) });
+  const summary = summarize(samples);
+  console.log(JSON.stringify({ ...summary, samples }));
+  if (summary.failures) process.exitCode = 1;
+}

@@ -1,0 +1,52 @@
+name: Advisor stream benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Before application commit (full SHA)
+        required: true
+        default: 7f55294dc87426abee4168826db1fbf118396b8a
+      after:
+        description: After application commit (full SHA)
+        required: true
+        default: 74de5e56ace716121c6535958ae7eac6e45d9124
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BEFORE_SHA: ${{ inputs.before }}
+      AFTER_SHA: ${{ inputs.after }}
+    steps:
+      - name: Require immutable revisions
+        run: |
+          [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ && "$AFTER_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.before }}
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.after }}
+          path: after
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build both revisions, warm once, then alternate five measured pairs
+        run: bash harness/scripts/smoke/compare-streams.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stream-benchmark
+          path: results/
+          if-no-files-found: warn
