@@ -36,7 +36,7 @@ function toolResultText(messages) {
   return null;
 }
 
-async function stream(res, model, blocks, stopReason) {
+async function stream(res, model, blocks, stopReason, pauseMs = PAUSE_MS) {
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   frame(res, "message_start", {
     message: {
@@ -50,7 +50,7 @@ async function stream(res, model, blocks, stopReason) {
       frame(res, "content_block_start", { index, content_block: { type: "text", text: "" } });
       for (const piece of block.pieces) {
         frame(res, "content_block_delta", { index, delta: { type: "text_delta", text: piece } });
-        await sleep(PAUSE_MS);
+        await sleep(pauseMs);
       }
     } else {
       frame(res, "content_block_start", { index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } });
@@ -84,7 +84,7 @@ createServer(async (req, res) => {
     }
     if (body.tools?.some((tool) => tool.name === "find_clients")) {
       const reply = advisorChatReply(body.messages, result, `toolu_fake_${requests + 1}`);
-      return stream(res, body.model, reply.blocks, reply.stopReason);
+      return stream(res, body.model, reply.blocks, reply.stopReason, reply.pauseMs);
     }
   } catch (error) {
     res.writeHead(400, { "Content-Type": "application/json" });

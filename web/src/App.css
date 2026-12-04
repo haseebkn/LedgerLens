@@ -1249,6 +1249,11 @@
 }
 
 @media (max-width: 640px) {
+  .app-header { flex-wrap: wrap; gap: 0.5rem; padding: 0.65rem 0.75rem; }
+  .app-tabs { max-width: 100%; }
+  .app-tab { padding: 0.4rem 0.65rem; }
+  .chat-input { min-width: 0; }
+
   .threads-layout {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);

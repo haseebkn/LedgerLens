@@ -190,7 +190,7 @@ jobs:
       - name: Start the seeded advisor demo with the fake model
         run: $COMPOSE up --build -d --wait --wait-timeout 300 web
       - name: Exercise the advisor journeys through nginx
-        run: npm run test:e2e --workspace web -- portfolio-governance.spec.ts
+        run: npm run test:e2e --workspace web
       - if: failure()
         run: $COMPOSE logs --no-color --tail 120
       - uses: actions/upload-artifact@v4
