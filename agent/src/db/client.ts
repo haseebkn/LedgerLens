@@ -1,4 +1,5 @@
-import { Pool, type PoolClient, type PoolConfig } from "pg";
+import { toolSignal } from "../lib/tool-signal.js";
+import { Client, Pool, type PoolClient, type PoolConfig } from "pg";
 
 /**
  * Multi-tenant Postgres client with transaction-scoped Row-Level Security.
@@ -57,6 +58,19 @@ export async function closePool(pool?: Pool): Promise<void> {
   if (target) await target.end();
 }
 
+// Use a separate control connection. A cancelled query may occupy the last
+// application pool slot. Keep its transaction leased until cancellation settles.
+async function cancelStatement(pool: Pool, pid: number): Promise<void> {
+  const control = new Client({ ...pool.options, password: pool.options.password,
+    connectionTimeoutMillis: 2000, query_timeout: 2000 });
+  try {
+    await control.connect();
+    await control.query("SELECT pg_cancel_backend($1)", [pid]);
+  } finally {
+    await control.end();
+  }
+}
+
 /**
  * Runs `fn` inside a Postgres transaction scoped to `ctx.firmId` and
  * `ctx.advisorId` for Row-Level Security. Automatically rolls back on error.
@@ -76,17 +90,23 @@ export async function withTenantContext<T>(
     throw new Error(`Invalid Postgres role name: ${role}`);
   }
 
+  const signal = toolSignal.getStore();
+  signal?.throwIfAborted();
   const client = await pool.connect();
+  let onAbort: (() => void) | undefined;
+  let cancellation: Promise<void> | undefined;
+  let discarded = false;
   try {
+    signal?.throwIfAborted();
     await client.query(options.readOnly ? "BEGIN TRANSACTION READ ONLY" : "BEGIN");
     if (role) {
       await client.query(`SET LOCAL ROLE ${role}`);
     }
     // FORCE ROW LEVEL SECURITY still exempts superusers and BYPASSRLS roles.
     // Check the effective role after SET LOCAL ROLE, on this connection.
-    const context = await client.query<{ enforces_rls: boolean }>(
+    const context = await client.query<{ enforces_rls: boolean; pid: number }>(
       `SELECT set_config('app.firm_id', $1, true), set_config('app.advisor_id', $2, true),
-              NOT (rolsuper OR rolbypassrls) AS enforces_rls
+              NOT (rolsuper OR rolbypassrls) AS enforces_rls, pg_backend_pid() AS pid
        FROM pg_catalog.pg_roles WHERE rolname = current_user`,
       [ctx.firmId, ctx.advisorId],
     );
@@ -96,13 +116,39 @@ export async function withTenantContext<T>(
     if (options.statementTimeoutMs && Number.isInteger(options.statementTimeoutMs) && options.statementTimeoutMs > 0) {
       await client.query("SELECT set_config('statement_timeout', $1, true)", [`${options.statementTimeoutMs}ms`]);
     }
-    const result = await fn(client);
+    signal?.throwIfAborted();
+    if (signal) {
+      const pid = context.rows[0].pid;
+      onAbort = () => {
+        cancellation = cancelStatement(pool, pid).catch(() => {
+          discarded = true;
+          client.release(true);
+        });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    // Multi-statement tools can be between queries when the cancel arrives.
+    const scoped = signal ? new Proxy(client, {
+      get(target, key) {
+        if (key === "query") {
+          signal.throwIfAborted();
+          return target.query.bind(target);
+        }
+        return Reflect.get(target, key, target);
+      },
+    }) : client;
+    const result = await fn(scoped);
+    signal?.throwIfAborted();
+    // Once the commit starts it must run to a known outcome.
+    if (onAbort) signal!.removeEventListener("abort", onAbort);
     await client.query("COMMIT");
     return result;
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (onAbort) signal!.removeEventListener("abort", onAbort);
+    await cancellation;
+    if (!discarded) await client.query("ROLLBACK").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    if (!discarded) client.release();
   }
 }

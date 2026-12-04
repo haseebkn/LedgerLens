@@ -21,6 +21,7 @@ import type { AgentStreamEvent, SpanType } from "./streaming-types.js";
 import { isModelTimeout, modelClient, modelErrorStatus } from "./lib/model-client.js";
 import { logger } from "./lib/logger.js";
 import type { SavedToolResult } from "./lib/thread-evidence.js";
+import { toolSignal } from "./lib/tool-signal.js";
 import { warehouseSchema } from "./lib/warehouse-schema.js";
 
 const MAX_TOKENS = 4096;
@@ -128,7 +129,7 @@ export async function* runAgentTurn(params: {
         async run({ args, id, startedAtUnixMs }: { args: unknown; id?: string; startedAtUnixMs: number }) {
           try {
             signal.throwIfAborted();
-            return await original.run(args);
+            return await toolSignal.run(signal, () => original.run(args));
           } finally {
             if (id) toolTimings.set(id, { startedAtUnixMs, durationMs: Date.now() - startedAtUnixMs });
           }
@@ -163,12 +164,10 @@ export async function* runAgentTurn(params: {
     while (true) {
       try {
         for await (const stream of runner) {
-          signal.throwIfAborted();
           iterationCount++;
           const llmSpanId = randomUUID();
           const llmSpanStart = Date.now();
           spanState.current = { spanId: llmSpanId, spanType: "llm_call", startedAt: llmSpanStart };
-          yield { type: "span_start", traceId, spanId: llmSpanId, spanType: "llm_call", startedAtUnixMs: llmSpanStart };
 
           const abortStream = () => stream.abort();
           signal.addEventListener("abort", abortStream, { once: true });
@@ -176,6 +175,8 @@ export async function* runAgentTurn(params: {
           let spanFirstTokenMs: number | undefined;
           try {
             if (signal.aborted) abortStream();
+            signal.throwIfAborted();
+            yield { type: "span_start", traceId, spanId: llmSpanId, spanType: "llm_call", startedAtUnixMs: llmSpanStart };
             signal.throwIfAborted();
             // Consume the SDK's async stream directly. Waiting for finalMessage()
             // before draining callback events used to buffer the entire answer.
@@ -262,6 +263,7 @@ export async function* runAgentTurn(params: {
             signal.throwIfAborted();
             const batchStart = Date.now();
             const toolResponse = await runner.generateToolResponse();
+            signal.throwIfAborted();
             pendingToolIds.clear();
             const durationMs = Date.now() - batchStart;
 

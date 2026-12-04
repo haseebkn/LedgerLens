@@ -1,4 +1,5 @@
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { toolSignal } from "./tool-signal.js";
 import { env } from "../config.js";
 
 let instancePromise: Promise<DuckDBInstance> | null = null;
@@ -80,6 +81,8 @@ export async function closeWarehouse(): Promise<void> {
 }
 
 export async function withConnection<T>(fn: (conn: DuckDBConnection) => Promise<T>): Promise<T> {
+  const signal = toolSignal.getStore();
+  signal?.throwIfAborted();
   if (idleTimer) {
     clearTimeout(idleTimer);
     idleTimer = null;
@@ -88,9 +91,13 @@ export async function withConnection<T>(fn: (conn: DuckDBConnection) => Promise<
   try {
     const instance = await getInstance();
     const conn = await instance.connect();
+    const interrupt = () => conn.interrupt();
     try {
+      signal?.throwIfAborted();
+      signal?.addEventListener("abort", interrupt, { once: true });
       return await fn(conn);
     } finally {
+      signal?.removeEventListener("abort", interrupt);
       conn.closeSync();
     }
   } finally {
