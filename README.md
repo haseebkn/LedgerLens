@@ -51,7 +51,9 @@ Model calls have explicit timeout and retry budgets, a priced fallback, and a tu
 
 ## Evaluation and release limits
 
-The archived 34-case **personal-finance** evaluation reported 100% tool-choice accuracy, 100% mean recall and a mean judge score of 4.86/5. One low-scoring case has a documented manual adjudication. The advisor suite has 32 separate cases and no committed live baseline. [Results and evaluation limits](docs/results.md#historical-personal-finance-evaluation) · [Advisor evaluation roadmap](docs/roadmap.md)
+The live **advisor** evaluation passed **16 of 32 cases (50%)** in a single run with no confidence interval. The gate failed on mean grounding (0.78125 against a 0.95 minimum) and two of five prompt-injection cases. All four tenant-isolation cases cleared their zero-tolerance gate. Agent and judge calls together cost **US$0.921953** at the corrected rates. [Per-category results and spend](docs/results.md#live-advisor-evaluation) · [Public case report](agent/evals/reports/2026-12-04T16-50-42-420Z.md)
+
+The archived 34-case **personal-finance** evaluation reported 100% tool-choice accuracy, 100% mean recall and a mean judge score of 4.86/5. One low-scoring case has a documented manual adjudication. [Personal-finance report and adjudication](docs/results.md#historical-personal-finance-evaluation) · [Advisor evaluation roadmap](docs/roadmap.md)
 
 There is no public hosted demo. The usage limiter keeps per-instance in-memory counters that reset on restart. Shared enforcement and wiring hosted Postgres into the Lambda deployment are launch blockers for a public advisor service. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
 
