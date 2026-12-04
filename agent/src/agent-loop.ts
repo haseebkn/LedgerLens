@@ -461,7 +461,7 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  for (const warning of checkNumericGrounding(finalText, evidence)) {
+  for (const warning of checkNumericGrounding(finalText, evidence, params.userMessage)) {
     yield { type: "citation_warning", traceId, ...warning };
   }
 

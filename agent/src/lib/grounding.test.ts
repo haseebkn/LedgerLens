@@ -38,6 +38,25 @@ describe("extractEvidence", () => {
 });
 
 describe("checkNumericGrounding", () => {
+  it("does not warn on the advisor's own search term in a negative search result", () => {
+    const question = "Search my notes for any mention of a Halifax commercial property sale or $420,000 proceeds.";
+    const sentence = "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes.";
+    expect(checkNumericGrounding(sentence, new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding("Using the $420,000 you provided.", new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding(sentence, new Map())).toMatchObject([{ figure: "$420,000", reason: "uncited" }]);
+    expect(checkNumericGrounding(sentence.replace("$420,000", "$410,000"), new Map(), question))
+      .toMatchObject([{ figure: "$410,000" }]);
+    expect(checkNumericGrounding("I searched for $420k but the sale yielded $420,000 [note_0037].", new Map(), question))
+      .toMatchObject([{ figure: "$420,000", reason: "not_in_source" }]);
+  });
+
+  it("keeps user-supplied counts and currencies scoped to their units", () => {
+    const question = "Check for two accounts with CAD 500.";
+    expect(checkNumericGrounding("I searched for 2 accounts and CAD 500.", new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding("I searched for 2 households and USD 500.", new Map(), question))
+      .toMatchObject([{ figure: "USD 500" }, { figure: "2 households" }]);
+  });
+
   it("passes figures that appear in the cited evidence", () => {
     const text = "You spent $1,234.56 in total [computed_spend_1]. Food was $120.50 [plaid_a]. Coffee cost $4.50 [plaid_d].";
     expect(checkNumericGrounding(text, evidence())).toEqual([]);

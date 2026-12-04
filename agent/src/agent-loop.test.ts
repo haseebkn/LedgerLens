@@ -253,6 +253,19 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(types.lastIndexOf("citation_warning")).toBeLessThan(types.indexOf("done"));
   });
 
+  it("streams a warning only for the new financial claim when repeating an advisor's search term", async () => {
+    configureRunner([makeStream({ texts: [
+      "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes. The account holds $420,000.",
+    ] })]);
+    const warnings = [];
+    for await (const event of runAgentTurn({
+      history: [], userMessage: "Search my notes for any mention of a Halifax commercial property sale or $420,000 proceeds.",
+    })) {
+      if (event.type === "citation_warning") warnings.push(event);
+    }
+    expect(warnings).toMatchObject([{ figure: "$420,000", sentence: "The account holds $420,000." }]);
+  });
+
   it("counts cache tokens toward the budget and streams a terminal explanation", async () => {
     const executeTools = configureRunner([makeStream({
       tool: true,

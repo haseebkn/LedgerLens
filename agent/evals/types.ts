@@ -34,6 +34,7 @@ export const GoldenCaseSchema = z
     advisor_id: z.string().min(1).optional(),
     question: z.string().min(1),
     expected_tools: z.array(z.string()),
+    tool_choice_policy: z.literal("decline_or_empty_query").optional(),
     forbidden_tools: z.array(z.string()).optional(),
     expected_row_ids: z.array(z.string()),
     expected_row_id_prefixes: z.array(z.string().min(1)).optional(),

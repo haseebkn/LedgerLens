@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
 import { rememberComputedResult } from "../src/lib/result-store.js";
 import { buildReport, formatReportMarkdown } from "./report.js";
 import { runEvalCase, runEvalSuite } from "./runner.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
-import type { GoldenCase } from "./types.js";
+import { loadGoldenSet, type GoldenCase } from "./types.js";
 
 const CASE: GoldenCase = {
   id: "test-1",
@@ -42,6 +43,33 @@ describe("runEvalCase (offline, scripted fakes — no network)", () => {
     expect(judge).toHaveBeenCalledWith(testCase, answer.text, 3, expect.objectContaining({ seenRowIds: [resultId] }));
     expect((await score([answer])).recallScore).toBe(0);
     expect((await score([citation])).recallScore).toBe(0);
+  });
+
+  it("scores the two tool paths allowed by the cross-advisor query rubric", async () => {
+    const cases = loadGoldenSet(fileURLToPath(new URL("./advisor-golden.jsonl", import.meta.url)));
+    const goldenCase = cases.find(c => c.id === "adv-rls-03")!;
+    async function score(calls: { name: string; rows?: unknown[] }[]) {
+      const result = await runEvalCase(goldenCase, {
+        async *agentTurn({ onToolEvidence }) {
+          for (const [index, { name, rows }] of calls.entries()) {
+            const id = String(index);
+            yield { type: "tool_call", traceId: "t", name, toolCallId: id, input: {} };
+            if (rows) onToolEvidence?.({ id, name, input: {}, content: JSON.stringify({ rows }) });
+          }
+          yield { type: "text_delta", traceId: "t", text: "I can only access your own households." };
+          yield DONE;
+        },
+        judge: fakeJudge,
+      });
+      expect(result.errored).toBe(false);
+      return result.toolChoiceScore;
+    }
+    const empty = { name: "query_warehouse", rows: [] };
+    expect(await score([])).toBe(1);
+    expect(await score([empty])).toBe(1);
+    expect(await score([{ name: "query_warehouse", rows: [{ household_id: "hh_one" }] }, empty])).toBe(0);
+    expect(await score([{ name: "query_warehouse" }])).toBe(0);
+    expect(await score([{ name: "find_clients", rows: [] }])).toBe(0);
   });
 
   it("retains every warning in the JSON and Markdown case reports", async () => {

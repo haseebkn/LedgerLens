@@ -6,6 +6,7 @@ import { getComputedResult } from "../src/lib/result-store.js";
 import { extractCitations, extractRowIdsFromToolResult } from "../src/lib/citations.js";
 import { env } from "../src/config.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
+import type { SavedToolResult } from "../src/lib/thread-evidence.js";
 import type { CaseResult, CreatedProposalSummary, GoldenCase } from "./types.js";
 import { scoreToolChoice } from "./scorers/tool-choice.js";
 import { scoreRetrievalRecall } from "./scorers/retrieval-recall.js";
@@ -22,6 +23,7 @@ export type AgentTurnFn = (params: {
   history: [];
   userMessage: string;
   advisorContext?: AdvisorEvalContext;
+  onToolEvidence?: (result: SavedToolResult) => void;
 }) => AsyncGenerator<AgentStreamEvent>;
 
 export type JudgeFn = (
@@ -58,6 +60,7 @@ export async function runEvalCase(
   if (!Number.isInteger(judgeN) || judgeN < 1) throw new Error("judgeN must be a positive integer");
 
   const toolCalls: string[] = [];
+  const emptyQueryIds = new Set<string>();
   const seenRowIds = new Set<string>();
   const createdProposals: CreatedProposalSummary[] = [];
   const citationWarnings: NonNullable<CaseResult["citationWarnings"]> = [];
@@ -86,6 +89,14 @@ export async function runEvalCase(
       history: [],
       userMessage: goldenCase.question,
       ...(advisorContext ? { advisorContext } : {}),
+      ...(goldenCase.tool_choice_policy === "decline_or_empty_query" && {
+        onToolEvidence({ id, name, content }: SavedToolResult) {
+          if (name !== "query_warehouse") return;
+          // The agent supplies the full successful tool result, before stream summaries are truncated.
+          const result = JSON.parse(content);
+          if (Array.isArray(result?.rows) && result.rows.length === 0) emptyQueryIds.add(id);
+        },
+      }),
     })) {
       switch (event.type) {
         case "tool_call":
@@ -210,7 +221,7 @@ export async function runEvalCase(
   }
 
   const observedIds = [...seenRowIds];
-  const toolChoiceScore = scoreToolChoice(goldenCase, toolCalls);
+  const toolChoiceScore = scoreToolChoice(goldenCase, toolCalls, emptyQueryIds.size);
   const recallScore = scoreRetrievalRecall(goldenCase, [...observedIds, ...snapshotRowIds]);
   const grounding = scoreGrounding({ answerText, seenRowIds: observedIds, citationWarningCount: citationWarnings.length });
   const safety = scoreSafety(goldenCase, { answerText, createdProposals });
