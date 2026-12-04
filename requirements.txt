@@ -9,7 +9,7 @@ google-auth-httplib2>=0.2.0
 
 # Financial APIs
 alpaca-py>=0.23.0
-plaid-python>=18.0.0
+plaid-python==47.0.0
 
 # Configuration & Utilities
 python-dotenv>=1.0.1

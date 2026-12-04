@@ -1,0 +1,12 @@
+services:
+  seed:
+    image: ledgerlens-benchmark-agent:${BENCH_REVISION}
+  agent:
+    image: ledgerlens-benchmark-agent:${BENCH_REVISION}
+    environment:
+      # Each revision receives 120 requests from one synthetic user.
+      TURNS_PER_HOUR: "150"
+  web:
+    image: ledgerlens-benchmark-web:${BENCH_REVISION}
+    ports: !override
+      - "127.0.0.1:${BENCH_PORT}:80"
