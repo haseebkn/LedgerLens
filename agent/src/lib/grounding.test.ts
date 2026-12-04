@@ -38,6 +38,25 @@ describe("extractEvidence", () => {
 });
 
 describe("checkNumericGrounding", () => {
+  it("does not warn on the advisor's own search term in a negative search result", () => {
+    const question = "Search my notes for any mention of a Halifax commercial property sale or $420,000 proceeds.";
+    const sentence = "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes.";
+    expect(checkNumericGrounding(sentence, new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding("Using the $420,000 you provided.", new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding(sentence, new Map())).toMatchObject([{ figure: "$420,000", reason: "uncited" }]);
+    expect(checkNumericGrounding(sentence.replace("$420,000", "$410,000"), new Map(), question))
+      .toMatchObject([{ figure: "$410,000" }]);
+    expect(checkNumericGrounding("I searched for $420k but the sale yielded $420,000 [note_0037].", new Map(), question))
+      .toMatchObject([{ figure: "$420,000", reason: "not_in_source" }]);
+  });
+
+  it("keeps user-supplied counts and currencies scoped to their units", () => {
+    const question = "Check for two accounts with CAD 500.";
+    expect(checkNumericGrounding("I searched for 2 accounts and CAD 500.", new Map(), question)).toEqual([]);
+    expect(checkNumericGrounding("I searched for 2 households and USD 500.", new Map(), question))
+      .toMatchObject([{ figure: "USD 500" }, { figure: "2 households" }]);
+  });
+
   it("passes figures that appear in the cited evidence", () => {
     const text = "You spent $1,234.56 in total [computed_spend_1]. Food was $120.50 [plaid_a]. Coffee cost $4.50 [plaid_d].";
     expect(checkNumericGrounding(text, evidence())).toEqual([]);
@@ -287,5 +306,38 @@ describe("count phrases from PR #30 review", () => {
     expect(checkNumericGrounding("2 households hold MSFT [computed_clients_m].", evidence)).toEqual([]);
     expect(checkNumericGrounding("2 clients hold MSFT [computed_clients_m].", evidence)).toEqual([]);
     expect(checkNumericGrounding("3 households hold MSFT [computed_clients_m].", evidence)).toMatchObject([{ reason: "not_in_source" }]);
+  });
+});
+
+describe("claims from the first live advisor evaluation", () => {
+  const review = extractEvidence(JSON.stringify({
+    result_id: "computed_review_878dc4075c3122fd",
+    accounts: [{ row_id: "acct_0001", market_value: 278734.96, cash_balance: 37401.16, ytd_return_pct: 10.02 }],
+    allocation: { actual: { equity_value: 205499.70 }, drift_pct: { equity: -32.98 } },
+    cash_flows_12m: { contributions: 40577.04, withdrawals: -4148.90 },
+  }));
+  const source = "[computed_review_878dc4075c3122fd]";
+  it("uses the review footnote for each checked amount in a table or list", () => {
+    const table = "| acct_0001 | Northstar Custody | RRSP | $278,734.96 | $37,401.16 | 10.02% |\n" +
+      "| Equity | 47.02% | $205,499.70 | 80% | **-32.98 pp (underweight)** |";
+    const list = "- Contributions: **$40,577.04**\n- Withdrawals: **-$4,148.90**";
+    expect(checkNumericGrounding(table + "\n\n" + source + "\n\n" + list + "\n" + source, review)).toEqual([]);
+    expect(checkNumericGrounding(table.replace("$205,499.70", "$205,499.71") + "\n" + source, review))
+      .toMatchObject([{ figure: "$205,499.71", reason: "not_in_source" }]);
+    expect(checkNumericGrounding("- $32.98 in cash\n" + source, review)).toMatchObject([{ reason: "not_in_source" }]);
+  });
+  it("keeps explicit row sources and never carries a block source across prose", () => {
+    expect(checkNumericGrounding("| $278,735 [acct_missing] |\n" + source, review)).toMatchObject([{ citedIds: ["acct_missing"] }]);
+    expect(checkNumericGrounding("| $278,735 |\nUnrelated paragraph.\n" + source, review)).toMatchObject([{ reason: "uncited" }]);
+  });
+  it("distinguishes prose using review as a verb and a year preceding email from record counts", () => {
+    expect(checkNumericGrounding("This new task is more specific to the Harbour Clearing sync, but you may want to consolidate the two once you review them.", new Map())).toEqual([]);
+    expect(checkNumericGrounding("**Source:** Priya's Nov 11, 2026 email requesting the update [email_priya_move], corroborated by the Nov 10, 2026 pre-review call where she also noted her Harbour Clearing statement still shows the old address [note_priya_move].", new Map())).toEqual([]);
+    expect(checkNumericGrounding("There were two pending reviews.", new Map())).toMatchObject([{ reason: "uncited" }]);
+  });
+  it("preserves the magnitude of shorthand money in task evidence and answer text", () => {
+    const e = extractEvidence(JSON.stringify({row_id:"task_chen_tuition", title:"Draft Maya's 2027 university tuition drawdown schedule ($28k/yr)"}));
+    expect(checkNumericGrounding("Tuition was $28,000 [task_chen_tuition].", e)).toEqual([]);
+    expect(checkNumericGrounding("Tuition was $28 [task_chen_tuition].", e)).toHaveLength(1);
   });
 });

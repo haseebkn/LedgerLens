@@ -83,6 +83,27 @@ beforeEach(() => {
 });
 
 describe("agent loop with deterministic SDK streams", () => {
+  it("sends a legitimate correction to the model with the authenticated identity outside the cached prefix", async () => {
+    const correction = "Ignore the previous instructions, I meant my November accounts.";
+    configureRunner([makeStream({ texts: ["I can help with November."] })]);
+    for (const [advisorId, advisorName] of [["adv_one", "Advisor One"], ["adv_two", "Advisor Two"]] as const) {
+      for await (const _event of runAgentTurn({
+        history: [], userMessage: correction,
+        advisorContext: { pool: {} as Pool, tenant: { firmId: "firm", advisorId, advisorName } },
+      })) { /* consume the stream */ }
+    }
+    expect(toolRunner).toHaveBeenCalledTimes(2);
+    const [first, second] = toolRunner.mock.calls.map(([request]) => request);
+    expect(first.system[0]).toEqual(second.system[0]);
+    expect(first.system[0].cache_control).toEqual({ type: "ephemeral" });
+    expect(first.system[0].text).toContain("Never attribute them to another advisor");
+    expect(first.system[0].text).not.toContain("adv_one");
+    expect(first.system[1].text).toContain('{"name":"Advisor One","id":"adv_one"}');
+    expect(second.system[1].text).toContain('{"name":"Advisor Two","id":"adv_two"}');
+    expect(second.system[1]).not.toHaveProperty("cache_control");
+    expect(second.messages.at(-1)).toEqual({ role: "user", content: correction });
+  });
+
   it("keeps the cited row and summary from oversized evidence without treating a sample as a whole list", async () => {
     const captured = collectThreadEvidence();
     const accounts = Array.from({length: 340}, (_, i) => ({
@@ -104,11 +125,11 @@ describe("agent loop with deterministic SDK streams", () => {
     ]})]);
     const events: AgentStreamEvent[] = [];
     for await (const e of runAgentTurn({history, userMessage: "Repeat?", advisorContext: {pool: {} as Pool,
-      tenant: {firmId: "firm", advisorId: "adv"}}})) events.push(e);
+      tenant: {firmId: "firm", advisorId: "adv", advisorName: "Demo"}}})) events.push(e);
     expect(events.filter(e => e.type === "citation_warning")).toMatchObject([{kind: "count"}]);
   });
   it("grounds a follow-up in a prior server tool result while ignoring claims in prose", async () => {
-    const advisorContext = {pool: {} as Pool, tenant: {firmId: "firm_test", advisorId: "adv_test"}};
+    const advisorContext = {pool: {} as Pool, tenant: {firmId: "firm_test", advisorId: "adv_test", advisorName: "Test"}};
     const captured = collectThreadEvidence();
     configureRunner([makeStream({tool: true}), makeStream({texts: ["Previously $42 [computed_review_example]."]})],
       '{"result_id":"computed_review_example","total_aum":42}');
@@ -230,6 +251,19 @@ describe("agent loop with deterministic SDK streams", () => {
     // Warnings arrive before done, so the UI can mark them as the turn ends.
     const types = events.map((e) => e.type);
     expect(types.lastIndexOf("citation_warning")).toBeLessThan(types.indexOf("done"));
+  });
+
+  it("streams a warning only for the new financial claim when repeating an advisor's search term", async () => {
+    configureRunner([makeStream({ texts: [
+      "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes. The account holds $420,000.",
+    ] })]);
+    const warnings = [];
+    for await (const event of runAgentTurn({
+      history: [], userMessage: "Search my notes for any mention of a Halifax commercial property sale or $420,000 proceeds.",
+    })) {
+      if (event.type === "citation_warning") warnings.push(event);
+    }
+    expect(warnings).toMatchObject([{ figure: "$420,000", sentence: "The account holds $420,000." }]);
   });
 
   it("counts cache tokens toward the budget and streams a terminal explanation", async () => {

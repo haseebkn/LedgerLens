@@ -20,14 +20,16 @@
  * list of the same record type, or that many distinct cited records of that
  * type. Zero counts are skipped.
  *
+ * A search or attribution can repeat a figure from the current user's message.
+ * Claims about amounts and counts found in records still require evidence.
  * Not checked: percentages, dates, and counts of other nouns.
  */
 
 const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
 const CITATION_PATTERN = /\[([a-zA-Z0-9_-]+)\](?!\()/g;
-// $1,234.56 · -$12 · $ 40.00 · $1.2k is not matched (no shorthand in answers).
-const CURRENCY_PATTERN = /-?(?:\$|\b(?:USD|CAD)\s+)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![\w.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s+(?:USD|CAD)\b/gi;
+// Explicit currency amounts may use a compact thousands or millions suffix.
+const CURRENCY_PATTERN = /-?(?:\$|\b(?:USD|CAD)\s+)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[km]\b)?|(?<![\w.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[km]\b)?\s+(?:USD|CAD)\b/gi;
 const MONEY_FIELD = /^(?:grand_total|total|sum|avg|min|max)$|(?:^|_)(?:usd|cad|amount|balance|price|cost|value|cash|equity|aum|spend|spent|spending|income|revenue|fee|fees|gain|loss|dividends|contributions|withdrawals|flows|notional)(?:_|$)|^buying_power$/i;
 const NON_MONEY_FIELD = /(?:^|_)(?:pct|percent|percentage|rate|ratio|weight|quantity|qty|shares|count|rows|id|number)(?:_|$)/i;
 const NUMBER_WORDS: Record<string, number> = {
@@ -79,6 +81,7 @@ function countedNoun(phrase: string): { noun: string; words: number } | null {
   for (let i = 0; i < words.length; i++) {
     if (NOUN_SET.has(singular(words[i]!))) head = i;
     else if (head >= 0) break;
+    else if (/^(?:after|before|once|when|while|if|you|they|we|who)$/i.test(words[i]!)) return null;
   }
   return head < 0 ? null : { noun: canonical(singular(words[head]!)), words: head + 1 };
 }
@@ -101,7 +104,10 @@ export interface GroundingWarning {
 }
 
 function toNumber(raw: string): number | null {
-  const n = Number(raw.replace(/USD|CAD|[$,\s]/gi, ""));
+  const text = raw.replace(/USD|CAD|[$,\s]/gi, "");
+  const suffix = text.slice(-1).toLowerCase();
+  const scale = suffix === "k" ? 1_000 : suffix === "m" ? 1_000_000 : 1;
+  const n = Number(scale === 1 ? text : text.slice(0, -1)) * scale;
   return Number.isFinite(n) ? n : null;
 }
 
@@ -235,13 +241,73 @@ function countValue(token: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-export function checkNumericGrounding(answerText: string, evidence: Evidence): GroundingWarning[] {
+// A standalone source line immediately following a Markdown table or bullet
+// list is its footnote. Explicit sources on a row always take precedence.
+function* claimsWithSources(text: string) {
+  const lines = text.split(/\r?\n/);
+  const blockType = (line: string) => /^\s*\|/.test(line) ? "table" : /^\s*[-*+]\s+/.test(line) ? "list" : null;
+  const idsIn = (line: string) => [...new Set([...line.matchAll(CITATION_PATTERN)].map(m => m[1]!))];
+  for (let start = 0; start < lines.length;) {
+    const kind = blockType(lines[start]!);
+    let end = start + 1;
+    let sources: string[] = [];
+    if (kind) {
+      while (end < lines.length && blockType(lines[end]!) === kind) end++;
+      let next = end;
+      while (next < lines.length && !lines[next]!.trim()) next++;
+      const footer = lines[next]?.trim() ?? "";
+      if (/^(?:\[[\w-]+\]\s*)+[.]?$/.test(footer)) sources = idsIn(footer);
+      const heading = lines[start - 1] ?? "";
+      if (!sources.length && /^\s*#{1,6}\s/.test(heading)) sources = idsIn(heading);
+    }
+    for (const line of lines.slice(start, end)) {
+      for (const sentence of splitClaims(line)) {
+        const inline = idsIn(sentence);
+        yield { sentence, citedIds: inline.length ? inline : sources };
+      }
+    }
+    start = end;
+  }
+}
+
+const WRITTEN_DATE = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*|\s+)\d{4}\b/gi;
+
+function* recordCounts(text: string) {
+  // Mask money and dates without shifting the positions used to check attribution.
+  const masked = text.replace(CURRENCY_PATTERN, s => " ".repeat(s.length)).replace(WRITTEN_DATE, s => " ".repeat(s.length));
+  for (const match of masked.matchAll(COUNT_PATTERN)) {
+    const value = countValue(match[1]!);
+    const counted = countedNoun(match[2]!);
+    if (value === null || value <= 0 || !counted) continue;
+    const figure = [match[1], ...match[2]!.split(/\s+/).slice(0, counted.words)].join(" ");
+    yield { figure, value, noun: counted.noun, index: match.index };
+  }
+}
+
+function currencyKey(figure: string): string {
+  return (figure.match(/USD|CAD|\$/i)?.[0].toUpperCase() ?? "") + toNumber(figure);
+}
+
+function refersToUserInput(sentence: string, index: number, length: number): boolean {
+  // A search term or an attributed input is not a claim that the records contain it.
+  // Limit the reference to this clause so a new assertion needs its own evidence.
+  const after = sentence.slice(index + length);
+  if (/^\s*,?\s*(?:as\s+)?(?:you\s+(?:mentioned|specified|provided|entered|reported)|from your (?:question|message))\b/i.test(after)) return true;
+  const clause = sentence.slice(0, index).split(/[;!?—]|\b(?:but|however|whereas|yet)\b|(?:,|\b(?:and|so))\s+(?=(?:I|we|it|the|your|they)\b)/i).at(-1)!;
+  const reference = /\b(?:search(?:ed|ing)?|look(?:ed|ing)?\s+for|check(?:ed|ing)?)\b[^;!?]*?\bfor\b|\b(?:no\s+(?:mention|match(?:es)?|record|evidence)|none\b[^;!?]*?\b(?:mention|reference|contain)|you\s+(?:mentioned|asked|said|provided|specified|entered|gave|reported)|your\s+(?:stated|specified|supplied|quoted)|according\s+to\s+you)\b/ig;
+  const last = [...clause.matchAll(reference)].at(-1);
+  if (!last) return false;
+  return !/\b(?:found|confirmed|verified|shows?|showed|contains?|totals|totaled)\b/i.test(clause.slice(last.index + last[0].length));
+}
+
+export function checkNumericGrounding(answerText: string, evidence: Evidence, userMessage = ""): GroundingWarning[] {
   const warnings: GroundingWarning[] = [];
-  for (const sentence of splitClaims(answerText)) {
-    const amounts = [...sentence.matchAll(CURRENCY_PATTERN)].map((m) => m[0]);
-    const counts = [...sentence.replace(CURRENCY_PATTERN, " ").matchAll(COUNT_PATTERN)];
+  const userAmounts = new Set([...userMessage.matchAll(CURRENCY_PATTERN)].map(m => currencyKey(m[0])));
+  const userCounts = new Set([...recordCounts(userMessage)].map(c => c.value + " " + c.noun));
+  for (const { sentence, citedIds } of claimsWithSources(answerText)) {
+    const amounts = [...sentence.matchAll(CURRENCY_PATTERN)];
+    const counts = [...recordCounts(sentence)];
     if (amounts.length === 0 && counts.length === 0) continue;
-    const citedIds = [...new Set([...sentence.matchAll(CITATION_PATTERN)].map((m) => m[1]!))];
     const pool = new Set<number>();
     for (const id of citedIds) {
       evidence.get(id)?.forEach((n) => pool.add(n));
@@ -250,18 +316,15 @@ export function checkNumericGrounding(answerText: string, evidence: Evidence): G
       if (citedIds.length === 0) warnings.push({ figure, kind, sentence, reason: "uncited", citedIds });
       else if (!supported) warnings.push({ figure, kind, sentence, reason: "not_in_source", citedIds });
     };
-    for (const figure of amounts) {
+    for (const match of amounts) {
+      const figure = match[0];
       const value = toNumber(figure);
       if (value === null) continue;
+      if (userAmounts.has(currencyKey(figure)) && refersToUserInput(sentence, match.index, figure.length)) continue;
       flag(figure, "amount", matches(value, pool, !figure.includes(".")));
     }
-    for (const match of counts) {
-      const value = countValue(match[1]!);
-      if (value === null || value <= 0) continue;
-      const counted = countedNoun(match[2]!);
-      if (!counted) continue;
-      const noun = counted.noun;
-      const figure = `${match[1]} ${match[2]!.split(/\s+/).slice(0, counted.words).join(" ")}`;
+    for (const { figure, value, noun, index } of counts) {
+      if (userCounts.has(value + " " + noun) && refersToUserInput(sentence, index, figure.length)) continue;
       const stated = citedIds.some((id) => {
         const source = evidence.get(id);
         return source && countsBySource.get(source)?.has(value + " " + noun);

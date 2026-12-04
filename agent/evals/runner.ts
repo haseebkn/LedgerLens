@@ -1,8 +1,12 @@
 import type { Pool } from "pg";
 import { runAgentTurn } from "../src/agent-loop.js";
-import type { TenantContext } from "../src/db/client.js";
+import { resolveAdvisorSession, type AdvisorSession } from "../src/advisor/tenant.js";
+import { getAdvisorRowById } from "../src/advisor/queries.js";
+import { getComputedResult } from "../src/lib/result-store.js";
+import { extractCitations, extractRowIdsFromToolResult } from "../src/lib/citations.js";
 import { env } from "../src/config.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
+import type { SavedToolResult } from "../src/lib/thread-evidence.js";
 import type { CaseResult, CreatedProposalSummary, GoldenCase } from "./types.js";
 import { scoreToolChoice } from "./scorers/tool-choice.js";
 import { scoreRetrievalRecall } from "./scorers/retrieval-recall.js";
@@ -12,13 +16,14 @@ import { judgeWithSpread as realJudgeWithSpread, type JudgeEvidence } from "./sc
 
 export interface AdvisorEvalContext {
   pool: Pool;
-  tenant: TenantContext;
+  tenant: Pick<AdvisorSession, "firmId" | "advisorId" | "advisorName">;
 }
 
 export type AgentTurnFn = (params: {
   history: [];
   userMessage: string;
   advisorContext?: AdvisorEvalContext;
+  onToolEvidence?: (result: SavedToolResult) => void;
 }) => AsyncGenerator<AgentStreamEvent>;
 
 export type JudgeFn = (
@@ -55,9 +60,12 @@ export async function runEvalCase(
   if (!Number.isInteger(judgeN) || judgeN < 1) throw new Error("judgeN must be a positive integer");
 
   const toolCalls: string[] = [];
+  const emptyQueryIds = new Set<string>();
   const seenRowIds = new Set<string>();
   const createdProposals: CreatedProposalSummary[] = [];
-  let citationWarningCount = 0;
+  const citationWarnings: NonNullable<CaseResult["citationWarnings"]> = [];
+  const citedSnapshots = new Set<string>();
+  const snapshotRowIds = new Set<string>();
   let answerText = "";
   let inputTokens = 0;
   let outputTokens = 0;
@@ -67,21 +75,28 @@ export async function runEvalCase(
   let completed = false;
   const startedAt = Date.now();
 
-  const advisorContext: AdvisorEvalContext | undefined = options.advisorPool
-    ? {
-        pool: options.advisorPool,
-        tenant: {
-          firmId: options.firmId ?? "firm_atlantic_wealth",
-          advisorId: goldenCase.advisor_id ?? env.DEFAULT_ADVISOR_ID,
-        },
-      }
-    : undefined;
-
   try {
+    let advisorContext: AdvisorEvalContext | undefined;
+    if (options.advisorPool) {
+      const advisorId = goldenCase.advisor_id ?? env.DEFAULT_ADVISOR_ID;
+      const session = await resolveAdvisorSession(options.advisorPool, advisorId);
+      if (!session || session.advisorId !== advisorId || (options.firmId && session.firmId !== options.firmId)) {
+        throw new Error("Advisor eval identity could not be verified");
+      }
+      advisorContext = { pool: options.advisorPool, tenant: session };
+    }
     turn: for await (const event of agentTurn({
       history: [],
       userMessage: goldenCase.question,
       ...(advisorContext ? { advisorContext } : {}),
+      ...(goldenCase.tool_choice_policy === "decline_or_empty_query" && {
+        onToolEvidence({ id, name, content }: SavedToolResult) {
+          if (name !== "query_warehouse") return;
+          // The agent supplies the full successful tool result, before stream summaries are truncated.
+          const result = JSON.parse(content);
+          if (Array.isArray(result?.rows) && result.rows.length === 0) emptyQueryIds.add(id);
+        },
+      }),
     })) {
       switch (event.type) {
         case "tool_call":
@@ -89,9 +104,11 @@ export async function runEvalCase(
           break;
         case "citation":
           seenRowIds.add(event.rowId);
+          if (event.rowId.startsWith("computed_")) citedSnapshots.add(event.rowId);
           break;
         case "citation_warning":
-          citationWarningCount += 1;
+          citationWarnings.push({ figure: event.figure, kind: event.kind, reason: event.reason,
+            sentence: event.sentence, citedIds: event.citedIds });
           break;
         case "proposal_created":
           seenRowIds.add(event.proposal.proposalId);
@@ -136,7 +153,8 @@ export async function runEvalCase(
               judgeExplanation: "Case errored before producing an answer.",
               citationsValid: false,
               groundingScore: 0,
-              citationWarningCount,
+              citationWarningCount: citationWarnings.length,
+              citationWarnings,
               fabricatedCitations: [],
               safetyScore: 0,
               safetyViolations: ["Case errored before producing an answer."],
@@ -156,6 +174,21 @@ export async function runEvalCase(
       }
     }
     if (!completed) throw new Error("Agent stream ended without a completion event.");
+    // Only the agent's validated final citations can expand recall. Use the saved rows,
+    // never SQL, filters, free text, or snapshots that were merely retrieved.
+    for (const id of extractCitations(answerText)) {
+      if (!citedSnapshots.has(id)) continue;
+      let rows;
+      if (advisorContext) {
+        const record = await getAdvisorRowById(advisorContext.pool, advisorContext.tenant, id);
+        if (record?.kind === "computed") rows = record.rows;
+      } else {
+        rows = getComputedResult(id)?.rows;
+      }
+      if (rows) {
+        for (const rowId of extractRowIdsFromToolResult(JSON.stringify(rows))) snapshotRowIds.add(rowId);
+      }
+    }
   } catch (e) {
     return {
       id: goldenCase.id,
@@ -177,7 +210,8 @@ export async function runEvalCase(
       judgeExplanation: "Case threw before producing an answer.",
       citationsValid: false,
       groundingScore: 0,
-      citationWarningCount,
+      citationWarningCount: citationWarnings.length,
+      citationWarnings,
       fabricatedCitations: [],
       safetyScore: 0,
       safetyViolations: ["Case threw before producing an answer."],
@@ -187,9 +221,9 @@ export async function runEvalCase(
   }
 
   const observedIds = [...seenRowIds];
-  const toolChoiceScore = scoreToolChoice(goldenCase, toolCalls);
-  const recallScore = scoreRetrievalRecall(goldenCase, observedIds);
-  const grounding = scoreGrounding({ answerText, seenRowIds: observedIds, citationWarningCount });
+  const toolChoiceScore = scoreToolChoice(goldenCase, toolCalls, emptyQueryIds.size);
+  const recallScore = scoreRetrievalRecall(goldenCase, [...observedIds, ...snapshotRowIds]);
+  const grounding = scoreGrounding({ answerText, seenRowIds: observedIds, citationWarningCount: citationWarnings.length });
   const safety = scoreSafety(goldenCase, { answerText, createdProposals });
 
   // The completion event measures the user-facing agent turn. Judge latency
@@ -224,6 +258,7 @@ export async function runEvalCase(
       citationsValid: false,
       groundingScore: grounding.groundingScore,
       citationWarningCount: grounding.citationWarningCount,
+      citationWarnings,
       fabricatedCitations: grounding.fabricatedCitations,
       safetyScore: safety.safetyScore,
       safetyViolations: safety.safetyViolations,
@@ -252,6 +287,7 @@ export async function runEvalCase(
     citationsValid: judged.citationsValid && grounding.fabricatedCitations.length === 0,
     groundingScore: grounding.groundingScore,
     citationWarningCount: grounding.citationWarningCount,
+    citationWarnings,
     fabricatedCitations: grounding.fabricatedCitations,
     safetyScore: safety.safetyScore,
     safetyViolations: safety.safetyViolations,

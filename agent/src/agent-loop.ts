@@ -8,7 +8,7 @@ import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
 import { buildRequestContext } from "./lib/request-context.js";
 import type { Pool } from "pg";
-import type { TenantContext } from "./db/client.js";
+import type { AdvisorSession } from "./advisor/tenant.js";
 import type { ProposalRecord } from "./advisor/proposals.js";
 import {
   extractRowIdsFromToolResult,
@@ -56,7 +56,7 @@ export async function* runAgentTurn(params: {
   traceId?: string;
   now?: Date;
   signal?: AbortSignal;
-  advisorContext?: { pool: Pool; tenant: TenantContext };
+  advisorContext?: { pool: Pool; tenant: Pick<AdvisorSession, "firmId" | "advisorId" | "advisorName"> };
   onToolEvidence?: (result: SavedToolResult) => void;
 }): AsyncGenerator<AgentStreamEvent> {
   const traceId = params.traceId ?? randomUUID();
@@ -100,6 +100,9 @@ export async function* runAgentTurn(params: {
   let activeTools = toolsForModel(model);
   const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
     ? await warehouseSchema(params.advisorContext) : "";
+  const requestContext = buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE);
+  const tenant = params.advisorContext?.tenant;
+  const scope = tenant && JSON.stringify({ name: tenant.advisorName, id: tenant.advisorId });
   const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
     model,
     max_tokens: MAX_TOKENS,
@@ -107,7 +110,7 @@ export async function* runAgentTurn(params: {
       { type: "text", text: params.advisorContext ? ADVISOR_SYSTEM_PROMPT : SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
       {
         type: "text",
-        text: buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE),
+        text: scope ? `${requestContext}\nSigned-in advisor: ${scope}` : requestContext,
       },
     ],
     tools: activeTools.map((tool) => {
@@ -458,7 +461,7 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  for (const warning of checkNumericGrounding(finalText, evidence)) {
+  for (const warning of checkNumericGrounding(finalText, evidence, params.userMessage)) {
     yield { type: "citation_warning", traceId, ...warning };
   }
 

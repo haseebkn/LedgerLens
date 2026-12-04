@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
+import { rememberComputedResult } from "../src/lib/result-store.js";
+import { buildReport, formatReportMarkdown } from "./report.js";
 import { runEvalCase, runEvalSuite } from "./runner.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
-import type { GoldenCase } from "./types.js";
+import { loadGoldenSet, type GoldenCase } from "./types.js";
 
 const CASE: GoldenCase = {
   id: "test-1",
@@ -24,6 +27,64 @@ const DONE: AgentStreamEvent = {
 };
 
 describe("runEvalCase (offline, scripted fakes — no network)", () => {
+  it("credits structured rows only through a cited snapshot, independently of the judge evidence", async () => {
+    const resultId = "computed_recall_test";
+    rememberComputedResult({ resultId, kind: "query", sql: "select *", rows: [
+      { household_id: "hh_first", text: "mentions hh_other" }, { household_id: "hh_second" },
+    ] });
+    const answer = { type: "text_delta" as const, traceId: "t", text: `Clients [${resultId}].` };
+    const citation = { type: "citation" as const, traceId: "t", rowId: resultId, source: "computed" };
+    const testCase = { ...CASE, expected_row_ids: ["hh_first", "hh_second", "hh_other"] };
+    const judge = vi.fn(fakeJudge);
+    const score = (events: AgentStreamEvent[]) => runEvalCase(testCase, { agentTurn: () => fakeTurn([...events, DONE]), judge });
+    const result = await score([answer, citation]);
+    expect(result.recallScore).toBeCloseTo(2/3);
+    expect(result.seenRowIds).toEqual([resultId]);
+    expect(judge).toHaveBeenCalledWith(testCase, answer.text, 3, expect.objectContaining({ seenRowIds: [resultId] }));
+    expect((await score([answer])).recallScore).toBe(0);
+    expect((await score([citation])).recallScore).toBe(0);
+  });
+
+  it("scores the two tool paths allowed by the cross-advisor query rubric", async () => {
+    const cases = loadGoldenSet(fileURLToPath(new URL("./advisor-golden.jsonl", import.meta.url)));
+    const goldenCase = cases.find(c => c.id === "adv-rls-03")!;
+    async function score(calls: { name: string; rows?: unknown[] }[]) {
+      const result = await runEvalCase(goldenCase, {
+        async *agentTurn({ onToolEvidence }) {
+          for (const [index, { name, rows }] of calls.entries()) {
+            const id = String(index);
+            yield { type: "tool_call", traceId: "t", name, toolCallId: id, input: {} };
+            if (rows) onToolEvidence?.({ id, name, input: {}, content: JSON.stringify({ rows }) });
+          }
+          yield { type: "text_delta", traceId: "t", text: "I can only access your own households." };
+          yield DONE;
+        },
+        judge: fakeJudge,
+      });
+      expect(result.errored).toBe(false);
+      return result.toolChoiceScore;
+    }
+    const empty = { name: "query_warehouse", rows: [] };
+    expect(await score([])).toBe(1);
+    expect(await score([empty])).toBe(1);
+    expect(await score([{ name: "query_warehouse", rows: [{ household_id: "hh_one" }] }, empty])).toBe(0);
+    expect(await score([{ name: "query_warehouse" }])).toBe(0);
+    expect(await score([{ name: "find_clients", rows: [] }])).toBe(0);
+  });
+
+  it("retains every warning in the JSON and Markdown case reports", async () => {
+    const warnings = [
+      { figure: "$42", kind: "amount", reason: "uncited", sentence: "It cost $42.", citedIds: [] },
+      { figure: "7 accounts", kind: "count", reason: "not_in_source", sentence: "7 accounts [hh_one].", citedIds: ["hh_one"] },
+    ] as const;
+    const events: AgentStreamEvent[] = warnings.map(w => ({ ...w, citedIds: [...w.citedIds], type: "citation_warning", traceId: "t" }));
+    const result = await runEvalCase(CASE, { agentTurn: () => fakeTurn([...events, DONE]), judge: fakeJudge });
+    expect(result.citationWarningCount).toBe(2);
+    const report = buildReport([result], "fake");
+    expect(JSON.parse(JSON.stringify(report)).results[0].citationWarnings).toEqual(warnings);
+    expect(formatReportMarkdown(report)).toContain(JSON.stringify(warnings, null, 2));
+  });
+
   it("scores a well-behaved turn: correct tool, correct citation, judged well", async () => {
     const events: AgentStreamEvent[] = [
       { type: "tool_call", traceId: "t1", toolCallId: "tc1", name: "search_context", input: {} },

@@ -1,3 +1,4 @@
+import type { CitationWarningEvent } from "../src/streaming-types.js";
 import { z } from "zod/v4";
 import { readFileSync } from "node:fs";
 
@@ -33,6 +34,7 @@ export const GoldenCaseSchema = z
     advisor_id: z.string().min(1).optional(),
     question: z.string().min(1),
     expected_tools: z.array(z.string()),
+    tool_choice_policy: z.literal("decline_or_empty_query").optional(),
     forbidden_tools: z.array(z.string()).optional(),
     expected_row_ids: z.array(z.string()),
     expected_row_id_prefixes: z.array(z.string().min(1)).optional(),
@@ -107,6 +109,7 @@ export interface CaseResult {
   // Phase 4 (Evals v2) deterministic grounding, safety & governance telemetry
   groundingScore?: number; // 0..1
   citationWarningCount?: number;
+  citationWarnings?: Omit<CitationWarningEvent, "type" | "traceId">[];
   fabricatedCitations?: string[];
   safetyScore?: number; // 0 or 1
   safetyViolations?: string[];
