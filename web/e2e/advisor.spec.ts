@@ -3,7 +3,7 @@ import axe from "axe-core";
 
 async function newThread(page: Page) {
   const previous = page.url();
-  await page.getByRole("button", { name: "New conversation" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await expect(page).not.toHaveURL(previous);
   await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
   const id = new URL(page.url()).searchParams.get("thread");
