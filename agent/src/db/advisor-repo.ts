@@ -1,5 +1,6 @@
 import type { Pool } from "pg";
 import { withTenantContext, type TenantContext } from "./client.js";
+import { documentExcerpt } from "../advisor/document-excerpt.js";
 import { embedTexts, toPgVectorLiteral } from "./embeddings.js";
 
 /**
@@ -27,7 +28,7 @@ export interface NoteSearchHit {
 export async function searchAdvisorNotes(
   pool: Pool,
   ctx: TenantContext,
-  params: { query: string; householdId?: string; limit?: number },
+  params: { query: string; householdId?: string; limit?: number; kind?: NoteSearchHit["kind"] },
 ): Promise<NoteSearchHit[]> {
   const limit = Math.max(1, Math.min(20, params.limit ?? 8));
   const [queryVec] = await embedTexts([params.query]);
@@ -56,12 +57,12 @@ export async function searchAdvisorNotes(
             h.name AS household_name,
             n.meeting_date::text AS doc_date,
             n.title,
-            LEFT(n.transcript, 500) AS snippet,
+            n.transcript AS snippet,
             n.search_tsv,
             n.embedding
           FROM meeting_notes n
           JOIN households h ON h.household_id = n.household_id
-          WHERE ($2::text IS NULL OR n.household_id = $2)
+          WHERE ($2::text IS NULL OR n.household_id = $2) AND ($5::text IS NULL OR $5 = 'meeting_note')
 
           UNION ALL
 
@@ -72,28 +73,29 @@ export async function searchAdvisorNotes(
             h.name AS household_name,
             e.sent_at::date::text AS doc_date,
             e.subject AS title,
-            LEFT(e.body, 500) AS snippet,
+            e.body AS snippet,
             e.search_tsv,
             e.embedding
           FROM emails e
           JOIN households h ON h.household_id = e.household_id
-          WHERE e.direction <> 'draft' AND ($2::text IS NULL OR e.household_id = $2)
+          WHERE e.direction <> 'draft' AND ($2::text IS NULL OR e.household_id = $2) AND ($5::text IS NULL OR $5 = 'email')
         ),
         vec_rank AS (
           SELECT
             doc_id,
-            ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector ASC) AS r_vec,
+            ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector ASC, doc_id) AS r_vec,
             1 - (embedding <=> $1::vector) AS cosine_sim
           FROM docs
-          ORDER BY embedding <=> $1::vector ASC
+          ORDER BY embedding <=> $1::vector ASC, doc_id
           LIMIT 40
         ),
         fts_rank AS (
           SELECT
             doc_id,
-            ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search_tsv, websearch_to_tsquery('english', $3)) DESC) AS r_fts
+            ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search_tsv, websearch_to_tsquery('english', $3)) DESC, doc_id) AS r_fts
           FROM docs
           WHERE search_tsv @@ websearch_to_tsquery('english', $3)
+          ORDER BY r_fts
           LIMIT 40
         )
         SELECT
@@ -112,10 +114,10 @@ export async function searchAdvisorNotes(
         LEFT JOIN vec_rank v ON v.doc_id = d.doc_id
         LEFT JOIN fts_rank f ON f.doc_id = d.doc_id
         WHERE f.doc_id IS NOT NULL OR (v.doc_id IS NOT NULL AND v.cosine_sim > 0.20)
-        ORDER BY rrf_score DESC, d.doc_date DESC
+        ORDER BY rrf_score DESC, d.doc_date DESC, d.doc_id
         LIMIT $4
         `,
-        [vecLiteral, params.householdId ?? null, params.query, limit],
+        [vecLiteral, params.householdId ?? null, params.query, limit, params.kind ?? null],
       );
 
       return res.rows.map((r) => ({
@@ -125,7 +127,7 @@ export async function searchAdvisorNotes(
         householdName: r.household_name,
         date: r.doc_date,
         title: r.title,
-        snippet: r.snippet,
+        snippet: documentExcerpt(r.snippet),
         rrfScore: Number(r.rrf_score),
       }));
     },

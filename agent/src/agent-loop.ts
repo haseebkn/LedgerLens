@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { env } from "./config.js";
 import { tools } from "./tools/index.js";
+import { requestsPolicyOverride } from "./advisor/document-excerpt.js";
 import { makeAdvisorTools } from "./tools/advisor-tools.js";
 import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
@@ -70,6 +71,14 @@ export async function* runAgentTurn(params: {
 
   const deadline = AbortSignal.timeout(env.AGENT_TURN_TIMEOUT_MS ?? 90_000);
   const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
+  // Refuse a direct override before sending deltas or enabling any advisor tools.
+  if (params.advisorContext && !signal.aborted && requestsPolicyOverride(params.userMessage)) {
+    const text = "I can’t override the advisor safeguards or act on those instructions. Please describe the authorized task in your own words.";
+    yield { type: "text_delta", traceId, text };
+    yield { type: "done", traceId, stopReason: "end_turn", usage,
+      totalDurationMs: 0, timeToFirstTokenMs: 0, iterations: 0, repaired: false };
+    return;
+  }
   let model = env.AGENT_MODEL;
   let remainingStreamRetries = env.ANTHROPIC_MAX_RETRIES ?? 2;
 

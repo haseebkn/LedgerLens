@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from "pg";
 import { withTenantContext, type TenantContext } from "../db/client.js";
 import { searchAdvisorNotes, type NoteSearchHit } from "../db/advisor-repo.js";
+import { documentExcerpt } from "./document-excerpt.js";
 import { createResultId } from "../lib/result-id.js";
 import { readComputedSnapshot, saveComputedSnapshot } from "../db/computed-results.js";
 import { countsOneSnapshot, guardPgSql } from "./sql-guard-pg.js";
@@ -17,6 +18,13 @@ function round2(n: number): number {
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export class AmbiguousHousehold extends Error {
+  constructor(input: string, readonly matches: { household_id: string; name: string }[]) {
+    const names = matches.map(r => `${r.name} (${r.household_id})`).join(", ");
+    super(`Ambiguous client "${input}". Matching households: ${names}. Pass the exact household_id.`);
+  }
+}
 
 /** Resolves either an exact household_id or a case-insensitive household/member name within RLS. */
 export async function resolveHousehold(
@@ -63,8 +71,7 @@ export async function resolveHousehold(
   const exactName = matches.find((r) => r.name.toLowerCase() === input.toLowerCase());
   if (exactName) return { householdId: exactName.household_id, name: exactName.name };
 
-  const options = matches.map((r) => `${r.name} (${r.household_id})`).join(", ");
-  throw new Error(`Ambiguous client "${clientIdOrName}". Matching households: ${options}. Pass the exact household_id.`);
+  throw new AmbiguousHousehold(clientIdOrName, matches);
 }
 
 export async function findClients(
@@ -199,7 +206,7 @@ export async function getClientProfile(pool: Pool, ctx: TenantContext, clientIdO
           [resolved.householdId],
         ),
         client.query(
-          `SELECT note_id, meeting_date::text AS meeting_date, title, attendees, LEFT(transcript, 300) AS preview
+          `SELECT note_id, meeting_date::text AS meeting_date, title, attendees, transcript AS preview
            FROM meeting_notes WHERE household_id = $1 ORDER BY meeting_date DESC LIMIT 5`,
           [resolved.householdId],
         ),
@@ -224,7 +231,7 @@ export async function getClientProfile(pool: Pool, ctx: TenantContext, clientIdO
         },
         members: memRes.rows,
         accounts: acctRes.rows.map((a) => ({ row_id: String(a["account_id"]), ...a })),
-        recent_meetings: notesRes.rows.map((n) => ({ row_id: String(n["note_id"]), ...n })),
+        recent_meetings: notesRes.rows.map((n) => ({ row_id: String(n["note_id"]), ...n, preview: documentExcerpt(n["preview"]) })),
         open_tasks: tasksRes.rows.map((t) => ({ row_id: String(t["task_id"]), ...t })),
       };
     },
@@ -399,7 +406,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
           [resolved.householdId],
         ),
         client.query(
-          `SELECT note_id, meeting_date::text AS meeting_date, title, LEFT(transcript, 350) AS excerpt
+          `SELECT note_id, meeting_date::text AS meeting_date, title, transcript AS excerpt
            FROM meeting_notes WHERE household_id = $1 ORDER BY meeting_date DESC LIMIT 3`,
           [resolved.householdId],
         ),
@@ -522,7 +529,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
           dividends: round2(Number(flow["dividends"] ?? 0)),
           transaction_count: Number(flow["txn_count"] ?? 0),
         },
-        recent_meetings: notesRes.rows.map((n) => ({ row_id: String(n["note_id"]), ...n })),
+        recent_meetings: notesRes.rows.map((n) => ({ row_id: String(n["note_id"]), ...n, excerpt: documentExcerpt(n["excerpt"]) })),
         open_tasks: tasksRes.rows.map((t) => ({ row_id: String(t["task_id"]), ...t })),
       };
 
@@ -550,7 +557,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
 export async function searchNotesForAdvisor(
   pool: Pool,
   ctx: TenantContext,
-  params: { query: string; clientId?: string; limit?: number },
+  params: { query: string; clientId?: string; limit?: number; kind?: NoteSearchHit["kind"] },
 ): Promise<NoteSearchHit[]> {
   let householdId: string | undefined;
   if (params.clientId) {
@@ -563,7 +570,7 @@ export async function searchNotesForAdvisor(
     if (!resolved) return [];
     householdId = resolved.householdId;
   }
-  return searchAdvisorNotes(pool, ctx, { query: params.query, householdId, limit: params.limit });
+  return searchAdvisorNotes(pool, ctx, { query: params.query, householdId, limit: params.limit, kind: params.kind });
 }
 
 export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlInput: string) {

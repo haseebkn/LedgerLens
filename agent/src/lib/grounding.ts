@@ -26,8 +26,8 @@
 const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
 const CITATION_PATTERN = /\[([a-zA-Z0-9_-]+)\](?!\()/g;
-// $1,234.56 · -$12 · $ 40.00 · $1.2k is not matched (no shorthand in answers).
-const CURRENCY_PATTERN = /-?(?:\$|\b(?:USD|CAD)\s+)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![\w.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s+(?:USD|CAD)\b/gi;
+// Explicit currency amounts may use a compact thousands or millions suffix.
+const CURRENCY_PATTERN = /-?(?:\$|\b(?:USD|CAD)\s+)\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[km]\b)?|(?<![\w.,])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[km]\b)?\s+(?:USD|CAD)\b/gi;
 const MONEY_FIELD = /^(?:grand_total|total|sum|avg|min|max)$|(?:^|_)(?:usd|cad|amount|balance|price|cost|value|cash|equity|aum|spend|spent|spending|income|revenue|fee|fees|gain|loss|dividends|contributions|withdrawals|flows|notional)(?:_|$)|^buying_power$/i;
 const NON_MONEY_FIELD = /(?:^|_)(?:pct|percent|percentage|rate|ratio|weight|quantity|qty|shares|count|rows|id|number)(?:_|$)/i;
 const NUMBER_WORDS: Record<string, number> = {
@@ -79,6 +79,7 @@ function countedNoun(phrase: string): { noun: string; words: number } | null {
   for (let i = 0; i < words.length; i++) {
     if (NOUN_SET.has(singular(words[i]!))) head = i;
     else if (head >= 0) break;
+    else if (/^(?:after|before|once|when|while|if|you|they|we|who)$/i.test(words[i]!)) return null;
   }
   return head < 0 ? null : { noun: canonical(singular(words[head]!)), words: head + 1 };
 }
@@ -101,7 +102,10 @@ export interface GroundingWarning {
 }
 
 function toNumber(raw: string): number | null {
-  const n = Number(raw.replace(/USD|CAD|[$,\s]/gi, ""));
+  const text = raw.replace(/USD|CAD|[$,\s]/gi, "");
+  const suffix = text.slice(-1).toLowerCase();
+  const scale = suffix === "k" ? 1_000 : suffix === "m" ? 1_000_000 : 1;
+  const n = Number(scale === 1 ? text : text.slice(0, -1)) * scale;
   return Number.isFinite(n) ? n : null;
 }
 
@@ -235,13 +239,43 @@ function countValue(token: string): number | null {
   return Number.isSafeInteger(n) ? n : null;
 }
 
+// A standalone source line immediately following a Markdown table or bullet
+// list is its footnote. Explicit sources on a row always take precedence.
+function* claimsWithSources(text: string) {
+  const lines = text.split(/\r?\n/);
+  const blockType = (line: string) => /^\s*\|/.test(line) ? "table" : /^\s*[-*+]\s+/.test(line) ? "list" : null;
+  const idsIn = (line: string) => [...new Set([...line.matchAll(CITATION_PATTERN)].map(m => m[1]!))];
+  for (let start = 0; start < lines.length;) {
+    const kind = blockType(lines[start]!);
+    let end = start + 1;
+    let sources: string[] = [];
+    if (kind) {
+      while (end < lines.length && blockType(lines[end]!) === kind) end++;
+      let next = end;
+      while (next < lines.length && !lines[next]!.trim()) next++;
+      const footer = lines[next]?.trim() ?? "";
+      if (/^(?:\[[\w-]+\]\s*)+[.]?$/.test(footer)) sources = idsIn(footer);
+      const heading = lines[start - 1] ?? "";
+      if (!sources.length && /^\s*#{1,6}\s/.test(heading)) sources = idsIn(heading);
+    }
+    for (const line of lines.slice(start, end)) {
+      for (const sentence of splitClaims(line)) {
+        const inline = idsIn(sentence);
+        yield { sentence, citedIds: inline.length ? inline : sources };
+      }
+    }
+    start = end;
+  }
+}
+
+const WRITTEN_DATE = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*|\s+)\d{4}\b/gi;
+
 export function checkNumericGrounding(answerText: string, evidence: Evidence): GroundingWarning[] {
   const warnings: GroundingWarning[] = [];
-  for (const sentence of splitClaims(answerText)) {
+  for (const { sentence, citedIds } of claimsWithSources(answerText)) {
     const amounts = [...sentence.matchAll(CURRENCY_PATTERN)].map((m) => m[0]);
-    const counts = [...sentence.replace(CURRENCY_PATTERN, " ").matchAll(COUNT_PATTERN)];
+    const counts = [...sentence.replace(CURRENCY_PATTERN, " ").replace(WRITTEN_DATE, " ").matchAll(COUNT_PATTERN)];
     if (amounts.length === 0 && counts.length === 0) continue;
-    const citedIds = [...new Set([...sentence.matchAll(CITATION_PATTERN)].map((m) => m[1]!))];
     const pool = new Set<number>();
     for (const id of citedIds) {
       evidence.get(id)?.forEach((n) => pool.add(n));

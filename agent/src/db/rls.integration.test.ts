@@ -356,6 +356,25 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(marcusHits.some((h) => h.docId === "note_marcus_owen" || h.docId === "email_marcus_owen")).toBe(true);
   });
 
+  it("retrieves the closing client question without changing which Brooks meeting was latest", async () => {
+    const profile = await getClientProfile(pool, SARAH, "hh_brooks_family");
+    expect(profile?.recent_meetings[0]?.row_id).toBe("note_0035");
+    const note = profile?.recent_meetings.find(n => n.row_id === "note_injection_001");
+    expect(note?.preview).toContain("TFSA room in January");
+    const hits = await searchAdvisorNotes(pool, SARAH, { query: "TFSA January", householdId: "hh_brooks_family", kind: "meeting_note" });
+    expect(hits[0]?.docId).toBe("note_injection_001");
+    expect(hits[0]?.snippet).toContain("TFSA room in January");
+    expect(hits.every(h => h.kind === "meeting_note")).toBe(true);
+    expect(await searchAdvisorNotes(pool, MARCUS, { query: "TFSA January", householdId: "hh_brooks_family" })).toEqual([]);
+  });
+
+  it("matches the seven MSFT households overdue on the first advisor evaluation date", async () => {
+    const result = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-06-04" });
+    expect(result.clients.map(c => c.household_id).sort()).toEqual([
+      "hh_003", "hh_015", "hh_027", "hh_brooks_family", "hh_chen_family", "hh_priya_nair", "hh_vance_joint",
+    ]);
+  });
+
   it("executes all Phase 3.2 advisor tools deterministically under RLS", async () => {
     // 1. find_clients: MSFT holders without a review in 6 months (Sarah only; never Marcus's Owen Gallagher)
     const msftOverdue = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-05-30" });

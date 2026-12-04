@@ -3,6 +3,7 @@ import { z } from "zod/v4";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
 import type { TenantContext } from "../db/client.js";
 import {
+  AmbiguousHousehold,
   findClients,
   getClientActivity,
   getClientProfile,
@@ -78,9 +79,17 @@ const getClientProfileTool = advisorTool({
     })
     .strict(),
   async run(args) {
-    const profile = await getClientProfile(this.pool, this.tenant, args.client_id);
-    if (!profile) return `No client household matching "${args.client_id}" was found in your book.`;
-    return JSON.stringify(profile, null, 2);
+    try {
+      const profile = await getClientProfile(this.pool, this.tenant, args.client_id);
+      if (!profile) return `No client household matching "${args.client_id}" was found in your book.`;
+      return JSON.stringify(profile, null, 2);
+    } catch (error) {
+      if (!(error instanceof AmbiguousHousehold)) throw error;
+      return JSON.stringify({
+        status: "ambiguous", household_count: error.matches.length,
+        households: error.matches.map(row => ({ ...row, row_id: row.household_id })),
+      });
+    }
   },
 });
 
@@ -115,6 +124,7 @@ const searchNotesTool = advisorTool({
   inputSchema: z
     .object({
       query: z.string().trim().min(1).max(400).describe("Natural-language search query."),
+      kind: z.enum(["meeting_note", "email"]).optional().describe("Restrict results to this source type when specified."),
       client_id: z.string().trim().min(1).max(120).optional().describe("Optional household ID or client name to narrow search."),
       limit: z.number().int().min(1).max(15).default(6).describe("Maximum hits to return."),
     })
@@ -122,6 +132,7 @@ const searchNotesTool = advisorTool({
   async run(args) {
     const hits = await searchNotesForAdvisor(this.pool, this.tenant, {
       query: args.query,
+      kind: args.kind,
       clientId: args.client_id,
       limit: args.limit,
     });
