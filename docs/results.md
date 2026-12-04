@@ -2,6 +2,8 @@
 
 GitHub-hosted runner, scripted fake model: measures LedgerLens's own overhead, not Anthropic model latency.
 
+For the scripted advisor lookup, Phase 5 showed **no measurable change: differences were within runner variance (baseline round medians 203–325 ms)**. The range refers to time to first token. The pooled figures and each measured round are below.
+
 ## Counterbalanced rerun after compiling advisor tool schemas once
 
 The runner used Ubuntu 24.04.5 LTS, 4 logical CPUs and 16,366,484 KiB RAM. [GitHub Actions run 47331808540](https://github.com/haseebkn/LedgerLens/actions/runs/47331808540) · [Raw samples and execution order](https://github.com/haseebkn/LedgerLens/actions/runs/47331808540/artifacts/15839644550)
