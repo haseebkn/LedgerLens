@@ -26,6 +26,8 @@ export interface ToolCallEvent extends TraceMeta {
 }
 
 export interface ToolResultEvent extends TraceMeta {
+  startedAtUnixMs?: number;
+  parentSpanId?: string;
   type: "tool_result";
   toolCallId: string;
   name: string;
@@ -38,6 +40,7 @@ export interface ToolResultEvent extends TraceMeta {
 export type SpanType = "llm_call" | "tool_exec" | "citation_validation";
 
 export interface SpanStartEvent extends TraceMeta {
+  startedAtUnixMs?: number;
   type: "span_start";
   spanId: string;
   spanType: SpanType;
@@ -46,6 +49,7 @@ export interface SpanStartEvent extends TraceMeta {
 }
 
 export interface SpanEndEvent extends TraceMeta {
+  model?: string;
   type: "span_end";
   spanId: string;
   spanType: SpanType;
@@ -117,7 +121,7 @@ export interface ErrorEvent extends TraceMeta {
   /** Set when the loop can't continue (vs. a tool-level error it can recover from). */
   fatal: boolean;
   /** Machine-readable class, e.g. "client_aborted" when the browser left mid-turn. */
-  code?: "client_aborted";
+  code?: "client_aborted" | "model_busy" | "model_timeout" | "model_error";
 }
 
 export interface UsageSummary {
@@ -142,6 +146,7 @@ export interface DoneEvent extends TraceMeta {
 }
 
 export type AgentStreamEvent =
+  | (TraceMeta & { type: "model_fallback"; model: string })
   | TextDeltaEvent
   | ThinkingDeltaEvent
   | SpanStartEvent

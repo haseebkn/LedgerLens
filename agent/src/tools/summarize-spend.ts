@@ -4,12 +4,10 @@ import { queryRowsParams } from "../lib/duckdb.js";
 import { createResultId } from "../lib/result-id.js";
 import { rememberComputedResult } from "../lib/result-store.js";
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
 const SummarizeSpendSchema = z
   .object({
-    start: z.string().regex(DATE_RE, "must be YYYY-MM-DD").describe("Start of the date range, inclusive (YYYY-MM-DD)."),
-    end: z.string().regex(DATE_RE, "must be YYYY-MM-DD").describe("End of the date range, exclusive (YYYY-MM-DD)."),
+    start: z.iso.date().optional().describe("Inclusive start (YYYY-MM-DD). Omit to use the first covered day."),
+    end: z.iso.date().optional().describe("Exclusive end (YYYY-MM-DD). Omit to include the last covered day."),
     group_by: z
       .enum(["category", "day", "week", "month"])
       .default("category")
@@ -41,6 +39,7 @@ export const summarizeSpendTool = betaZodTool({
     "For anything this doesn't cover (specific merchants, non-Plaid sources), use query_warehouse instead.",
   inputSchema: SummarizeSpendSchema,
   run: async (args) => {
+    const params = [args.start ?? null, args.end ?? null];
     const amountExpr = "CAST(CAST(raw_payload AS JSON)->>'$.amount' AS DOUBLE)";
     let typeFilter = "";
     let amountSelect = `SUM(${amountExpr})`;
@@ -66,29 +65,39 @@ export const summarizeSpendTool = betaZodTool({
     // worked around this by issuing a follow-up query_warehouse purely to
     // fetch MIN(row_id) — cheaper to just return them here.
     const sql = `
+      WITH coverage AS (
+        SELECT
+          COALESCE(CAST($1 AS DATE), MIN(event_timestamp)::DATE) AS range_start,
+          COALESCE(CAST($2 AS DATE), MAX(event_timestamp)::DATE + 1) AS range_end
+        FROM main_analytics.fct_context_rows
+        WHERE source = 'plaid' AND (CAST($1 AS DATE) IS NULL OR CAST($2 AS DATE) IS NULL)
+      )
       SELECT
         ${groupExpr} AS group_key,
         ${amountSelect} AS total_amount,
         COUNT(*) AS transaction_count,
+        CAST(MIN(range_start) AS VARCHAR) AS range_start,
+        CAST(MAX(range_end) AS VARCHAR) AS range_end,
         list_slice(list(row_id ORDER BY event_timestamp DESC), 1, 3) AS sample_row_ids
       FROM main_analytics.fct_context_rows
+      CROSS JOIN coverage
       WHERE source = 'plaid'
-        AND event_timestamp >= $1 AND event_timestamp < $2
+        AND event_timestamp >= range_start AND event_timestamp < range_end
         ${typeFilter}
       GROUP BY group_key
       ORDER BY total_amount DESC
     `;
 
-    const rows = await queryRowsParams(sql, [args.start, args.end]);
+    const rows = await queryRowsParams(sql, params);
 
     if (rows.length === 0) {
-      return `No Plaid transactions found between ${args.start} and ${args.end} for transaction_type=${args.transaction_type}.`;
+      return `No Plaid transactions found for transaction_type=${args.transaction_type} in the requested range.`;
     }
 
     const grandTotal = rows.reduce((sum, r) => sum + Number(r["total_amount"]), 0);
 
     const payload = {
-      range: { start: args.start, end: args.end },
+      range: { start: String(rows[0]!.range_start), end: String(rows[0]!.range_end) },
       transaction_type: args.transaction_type,
       grouped_by: args.group_by,
       grand_total: Math.round(grandTotal * 100) / 100,
@@ -105,7 +114,7 @@ export const summarizeSpendTool = betaZodTool({
       resultId,
       kind: "spend",
       sql: sql.trim(),
-      params: [args.start, args.end],
+      params,
       rows: payload.breakdown,
       summary: { range: payload.range, transaction_type: payload.transaction_type, grouped_by: payload.grouped_by, grand_total: payload.grand_total },
     });

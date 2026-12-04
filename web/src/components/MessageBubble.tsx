@@ -30,6 +30,8 @@ export function MessageBubble({
           </p>
         )}
 
+        {message.fallbackModel && <p className="message-meta" role="status">Using backup model {message.fallbackModel}.</p>}
+
         {message.content && <MessageText text={message.content} warnings={message.citationWarnings} />}
 
         {message.proposals && message.proposals.length > 0 && (

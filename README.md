@@ -37,6 +37,10 @@ docker compose -p ledgerlens-advisor-e2e -f docker-compose.advisor.yml -f docker
 
 Playwright opens the running demo at `http://127.0.0.1:8080`. The suite checks portfolio citations and follow-ups after a reload, then uploads a note and an email and verifies both decisions in the audit log. The final command removes the browser test book.
 
+## Phase 5 latency
+
+On the 20-stream scripted advisor lookup, Phase 5 showed **no measurable change: differences were within runner variance (baseline round medians 203–325 ms)**. The range refers to time to first token. [Benchmark results and all five rounds](docs/results.md)
+
 ## Personal-finance walkthrough and benchmark
 
 The [recorded walkthrough](https://github.com/user-attachments/assets/cc8d7947-8761-4341-998c-68d1bab9fa99) demonstrates the earlier personal-finance workflow. Its August 2026 benchmark covered 34 personal-finance cases. Advisor evaluations use a separate synthetic book. [Historical benchmark report](agent/evals/reports/2026-08-26T01-34-34-845Z.md) · [Audit findings](docs/AUDIT.md)

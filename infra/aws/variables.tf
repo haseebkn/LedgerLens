@@ -34,6 +34,24 @@ variable "agent_model" {
   default     = "claude-sonnet-5"
 }
 
+variable "daily_agent_spend_alarm_usd" {
+  description = "Estimated daily Anthropic chat usage threshold, in USD."
+  type        = number
+  default     = 5
+}
+
+variable "turn_error_rate_alarm_percent" {
+  description = "Percentage of completed or attempted chat turns that may fail."
+  type        = number
+  default     = 10
+}
+
+variable "alarm_topic_arn" {
+  description = "Optional SNS topic ARN for CloudWatch alarm notifications."
+  type        = string
+  default     = ""
+}
+
 variable "lambda_memory_mb" {
   description = "Memory (MiB) for the Node.js 22 agent Lambda. 1024 MiB gives fast CPU/cold starts while staying inside AWS Lambda's Always Free 400,000 GB-seconds/month."
   type        = number

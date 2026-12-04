@@ -1,6 +1,6 @@
-import Anthropic from "@anthropic-ai/sdk";
 import type { BetaMessageParam, BetaTextBlock, BetaToolUseBlock } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { env } from "./config.js";
 import { tools } from "./tools/index.js";
 import { makeAdvisorTools } from "./tools/advisor-tools.js";
@@ -18,12 +18,10 @@ import {
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
 import { checkNumericGrounding, extractEvidence, type Evidence } from "./lib/grounding.js";
 import type { AgentStreamEvent, SpanType } from "./streaming-types.js";
+import { isModelTimeout, modelClient, modelErrorStatus } from "./lib/model-client.js";
+import { logger } from "./lib/logger.js";
 import type { SavedToolResult } from "./lib/thread-evidence.js";
-
-const client = new Anthropic({
-  apiKey: env.ANTHROPIC_API_KEY,
-  ...(env.ANTHROPIC_BASE_URL ? { baseURL: env.ANTHROPIC_BASE_URL } : {}),
-});
+import { warehouseSchema } from "./lib/warehouse-schema.js";
 
 const MAX_TOKENS = 4096;
 
@@ -43,15 +41,8 @@ function isToolUseBlock(block: unknown): block is BetaToolUseBlock {
  *   than a hand-written loop: its per-turn hooks (generateToolResponse,
  *   pushMessages) cover the approval/interception/repair needs this project
  *   has without owning the entire request/response cycle.
- * - Tool-result timing is measured as the wall-clock duration of the whole
- *   generateToolResponse() call for a turn, not per individual tool_use
- *   block. In the common case (one tool call per turn, which the system
- *   prompt's "retry once" guidance encourages) this is exact; with several
- *   parallel tool calls in one turn it's the combined batch duration,
- *   reported on each of that turn's tool_result events — documented here
- *   rather than built out further, since per-call timing would need
- *   correlating against tool_use_id inside each tool's run() closure, which
- *   betaZodTool does not expose.
+ * - The SDK runs a batch of tool calls concurrently. Measure each tool from
+ *   input parsing through completion and associate it with its tool use ID.
  * - Citation validation runs once, after the loop's natural stop. On a
  *   violation the offending brackets are stripped mechanically — no second
  *   model call. An earlier version asked the model to rewrite the answer
@@ -72,7 +63,14 @@ export async function* runAgentTurn(params: {
   const evidence: Evidence = new Map();
   let usage = emptyUsage();
   const toolNameById = new Map<string, string>();
+  const pendingToolIds = new Map<string, string[]>();
+  const toolTimings = new Map<string, { startedAtUnixMs: number; durationMs: number }>();
   const pendingProposals: ProposalRecord[] = [];
+
+  const deadline = AbortSignal.timeout(env.AGENT_TURN_TIMEOUT_MS ?? 90_000);
+  const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
+  let model = env.AGENT_MODEL;
+  let remainingStreamRetries = env.ANTHROPIC_MAX_RETRIES ?? 2;
 
   // Only server-owned threads supply tool_result blocks. User and assistant prose
   // (including historical answers) cannot grant a citation or support a figure.
@@ -87,18 +85,22 @@ export async function* runAgentTurn(params: {
     }
   }
 
-  const activeTools = params.advisorContext
+  const toolsForModel = (toolModel: string) => params.advisorContext
     ? makeAdvisorTools({
         pool: params.advisorContext.pool,
         tenant: params.advisorContext.tenant,
         traceId,
-        model: env.AGENT_MODEL,
+        model: toolModel,
         onProposalCreated: (p) => pendingProposals.push(p),
       })
     : tools;
 
-  const runner = client.beta.messages.toolRunner({
-    model: env.AGENT_MODEL,
+  const startedAt = Date.now();
+  let activeTools = toolsForModel(model);
+  const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
+    ? await warehouseSchema(params.advisorContext) : "";
+  const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
+    model,
     max_tokens: MAX_TOKENS,
     system: [
       { type: "text", text: params.advisorContext ? ADVISOR_SYSTEM_PROMPT : SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
@@ -107,17 +109,42 @@ export async function* runAgentTurn(params: {
         text: buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE),
       },
     ],
-    tools: [...activeTools],
-    messages: [...params.history, { role: "user", content: params.userMessage }],
-    max_iterations: env.MAX_TOOL_ITERATIONS,
+    tools: activeTools.map((tool) => {
+      const original = tool as { description?: string; parse: (input: unknown) => unknown; run: (input: unknown) => Promise<string> };
+      return {
+        ...tool,
+        description: schema && tool.name === "query_warehouse"
+          ? `${original.description ?? ''} Warehouse columns: ${schema}.` : original.description,
+        parse(input: unknown) {
+          const id = pendingToolIds.get(tool.name)?.shift();
+          const startedAtUnixMs = Date.now();
+          try {
+            return { args: original.parse(input), id, startedAtUnixMs };
+          } catch (error) {
+            if (id) toolTimings.set(id, { startedAtUnixMs, durationMs: Date.now() - startedAtUnixMs });
+            throw error;
+          }
+        },
+        async run({ args, id, startedAtUnixMs }: { args: unknown; id?: string; startedAtUnixMs: number }) {
+          try {
+            signal.throwIfAborted();
+            return await original.run(args);
+          } finally {
+            if (id) toolTimings.set(id, { startedAtUnixMs, durationMs: Date.now() - startedAtUnixMs });
+          }
+        },
+      };
+    }),
+    messages,
+    max_iterations: maxIterations,
     stream: true,
   });
+  let runner = makeRunner([...params.history, { role: "user", content: params.userMessage }], env.MAX_TOOL_ITERATIONS);
 
   let finalText = "";
   const textSegments: string[] = [];
   let finalStopReason = "end_turn";
   let iterationCount = 0;
-  const startedAt = Date.now();
   // Time from the start of the turn to the first model text the user sees.
   // Notices the loop appends itself (budget/iteration limits) don't count.
   let firstTokenMs: number | null = null;
@@ -129,203 +156,251 @@ export async function* runAgentTurn(params: {
   // span_start with no matching span_end — a dangling span in the trace.
   // Verified this actually happens: a real 401 arrives while llm_call's
   // span is open, not before it starts.
-  let openSpan: { spanId: string; spanType: SpanType; startedAt: number; timeToFirstTokenMs?: number } | null = null;
+  const spanState: { current?: { spanId: string; spanType: SpanType; startedAt: number; timeToFirstTokenMs?: number } } = {};
 
   try {
-    params.signal?.throwIfAborted();
-    for await (const stream of runner) {
-      params.signal?.throwIfAborted();
-      iterationCount++;
-      const llmSpanId = randomUUID();
-      const llmSpanStart = Date.now();
-      openSpan = { spanId: llmSpanId, spanType: "llm_call", startedAt: llmSpanStart };
-      yield { type: "span_start", traceId, spanId: llmSpanId, spanType: "llm_call" };
-
-      const abortStream = () => stream.abort();
-      params.signal?.addEventListener("abort", abortStream, { once: true });
-      let finalMessage;
-      let spanFirstTokenMs: number | undefined;
+    signal.throwIfAborted();
+    while (true) {
       try {
-        if (params.signal?.aborted) abortStream();
-        params.signal?.throwIfAborted();
-        // Consume the SDK's async stream directly. Waiting for finalMessage()
-        // before draining callback events used to buffer the entire answer.
-        let emittedText = false;
-        let pendingBlockSeparator = false;
-        for await (const event of stream) {
-          params.signal?.throwIfAborted();
-          let delta = "";
-          if (event.type === "content_block_start" && event.content_block.type === "text") {
-            pendingBlockSeparator = emittedText;
-            delta = event.content_block.text;
-          } else if (event.type === "content_block_delta") {
-            if (event.delta.type === "text_delta") delta = event.delta.text;
-            if (event.delta.type === "thinking_delta") {
-              yield { type: "thinking_delta", traceId, text: event.delta.thinking };
+        for await (const stream of runner) {
+          signal.throwIfAborted();
+          iterationCount++;
+          const llmSpanId = randomUUID();
+          const llmSpanStart = Date.now();
+          spanState.current = { spanId: llmSpanId, spanType: "llm_call", startedAt: llmSpanStart };
+          yield { type: "span_start", traceId, spanId: llmSpanId, spanType: "llm_call", startedAtUnixMs: llmSpanStart };
+
+          const abortStream = () => stream.abort();
+          signal.addEventListener("abort", abortStream, { once: true });
+          let finalMessage;
+          let spanFirstTokenMs: number | undefined;
+          try {
+            if (signal.aborted) abortStream();
+            signal.throwIfAborted();
+            // Consume the SDK's async stream directly. Waiting for finalMessage()
+            // before draining callback events used to buffer the entire answer.
+            let emittedText = false;
+            let pendingBlockSeparator = false;
+            for await (const event of stream) {
+              signal.throwIfAborted();
+              let delta = "";
+              if (event.type === "content_block_start" && event.content_block.type === "text") {
+                pendingBlockSeparator = emittedText;
+                delta = event.content_block.text;
+              } else if (event.type === "content_block_delta") {
+                if (event.delta.type === "text_delta") delta = event.delta.text;
+              }
+              if (delta) {
+                if (spanFirstTokenMs === undefined) {
+                  spanFirstTokenMs = Date.now() - llmSpanStart;
+                  // Kept on the open span too, so a turn that fails mid-answer
+                  // still records when its first token arrived.
+                  if (spanState.current) spanState.current.timeToFirstTokenMs = spanFirstTokenMs;
+                }
+                if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+                if (!emittedText && textSegments.length > 0) {
+                  yield { type: "text_delta", traceId, text: "\n\n" };
+                } else if (pendingBlockSeparator) {
+                  yield { type: "text_delta", traceId, text: "\n" };
+                }
+                pendingBlockSeparator = false;
+                emittedText = true;
+                yield { type: "text_delta", traceId, text: delta };
+              }
             }
+            finalMessage = await stream.finalMessage();
+          } finally {
+            signal.removeEventListener("abort", abortStream);
           }
-          if (delta) {
-            if (spanFirstTokenMs === undefined) {
-              spanFirstTokenMs = Date.now() - llmSpanStart;
-              // Kept on the open span too, so a turn that fails mid-answer
-              // still records when its first token arrived.
-              if (openSpan) openSpan.timeToFirstTokenMs = spanFirstTokenMs;
+
+          const turnUsage = finalMessage.usage as RawUsage;
+          usage = addUsage(usage, turnUsage, model);
+          finalStopReason = finalMessage.stop_reason ?? "end_turn";
+
+          yield {
+            type: "span_end",
+            traceId,
+            spanId: llmSpanId,
+            spanType: "llm_call",
+            durationMs: Date.now() - llmSpanStart,
+            model,
+            isError: false,
+            ...(spanFirstTokenMs !== undefined ? { timeToFirstTokenMs: spanFirstTokenMs } : {}),
+            usage: {
+              inputTokens: turnUsage.input_tokens ?? 0,
+              outputTokens: turnUsage.output_tokens ?? 0,
+              cacheCreationInputTokens: turnUsage.cache_creation_input_tokens ?? 0,
+              cacheReadInputTokens: turnUsage.cache_read_input_tokens ?? 0,
+            },
+          };
+          spanState.current = undefined;
+
+          const toolUseBlocks = finalMessage.content.filter(isToolUseBlock);
+
+          // Count cache reads and writes as working tokens too: input_tokens
+          // excludes both in Anthropic usage. Warm-cache turns need the same cap.
+          const workingTokens = usage.inputTokens + usage.outputTokens +
+            usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
+          const budgetReached = workingTokens >= env.TASK_BUDGET_TOKENS;
+          const iterationsReached = iterationCount >= env.MAX_TOOL_ITERATIONS;
+
+          if (toolUseBlocks.length > 0 && !budgetReached && !iterationsReached) {
+            signal.throwIfAborted();
+            for (const block of toolUseBlocks) {
+              toolNameById.set(block.id, block.name);
+              const ids = pendingToolIds.get(block.name) ?? [];
+              ids.push(block.id);
+              pendingToolIds.set(block.name, ids);
+              yield { type: "tool_call", traceId, toolCallId: block.id, name: block.name, input: block.input };
             }
-            if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-            if (!emittedText && textSegments.length > 0) {
-              yield { type: "text_delta", traceId, text: "\n\n" };
-            } else if (pendingBlockSeparator) {
-              yield { type: "text_delta", traceId, text: "\n" };
+            const toolSpanId = randomUUID();
+            const toolLabel = toolUseBlocks.map((b) => b.name).join("+");
+            const toolSpanStart = Date.now();
+            spanState.current = { spanId: toolSpanId, spanType: "tool_exec", startedAt: toolSpanStart };
+            yield { type: "span_start", traceId, spanId: toolSpanId, spanType: "tool_exec", label: toolLabel, startedAtUnixMs: toolSpanStart };
+
+            signal.throwIfAborted();
+            const batchStart = Date.now();
+            const toolResponse = await runner.generateToolResponse();
+            pendingToolIds.clear();
+            const durationMs = Date.now() - batchStart;
+
+            let batchHadError = false;
+
+            if (toolResponse) {
+              const resultBlocks = Array.isArray(toolResponse.content) ? toolResponse.content : [];
+              for (const rb of resultBlocks) {
+                const block = rb as { type?: string; tool_use_id?: string; content?: unknown; is_error?: boolean };
+                if (block.type !== "tool_result") continue;
+                const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content) ?? "";
+                if (!block.is_error) {
+                  for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
+                  extractEvidence(text, evidence);
+                  const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
+                  if (call) params.onToolEvidence?.({ id: call.id, name: call.name, input: call.input, content: text });
+                }
+                if (block.is_error) batchHadError = true;
+
+                yield {
+                  type: "tool_result",
+                  traceId,
+                  toolCallId: block.tool_use_id ?? "unknown",
+                  name: toolNameById.get(block.tool_use_id ?? "") ?? "unknown",
+                  isError: Boolean(block.is_error),
+                  summary: block.is_error ? "The tool could not complete this request."
+                    : text.length > 300 ? `${text.slice(0, 300)}…` : text,
+                  parentSpanId: toolSpanId,
+                  ...(toolTimings.get(block.tool_use_id ?? "") ?? { durationMs }),
+                };
+              }
             }
-            pendingBlockSeparator = false;
-            emittedText = true;
-            yield { type: "text_delta", traceId, text: delta };
-          }
-        }
-        finalMessage = await stream.finalMessage();
-      } finally {
-        params.signal?.removeEventListener("abort", abortStream);
-      }
 
-      const turnUsage = finalMessage.usage as RawUsage;
-      usage = addUsage(usage, turnUsage, env.AGENT_MODEL);
-      finalStopReason = finalMessage.stop_reason ?? "end_turn";
-
-      yield {
-        type: "span_end",
-        traceId,
-        spanId: llmSpanId,
-        spanType: "llm_call",
-        durationMs: Date.now() - llmSpanStart,
-        isError: false,
-        ...(spanFirstTokenMs !== undefined ? { timeToFirstTokenMs: spanFirstTokenMs } : {}),
-        usage: {
-          inputTokens: turnUsage.input_tokens ?? 0,
-          outputTokens: turnUsage.output_tokens ?? 0,
-          cacheCreationInputTokens: turnUsage.cache_creation_input_tokens ?? 0,
-          cacheReadInputTokens: turnUsage.cache_read_input_tokens ?? 0,
-        },
-      };
-      openSpan = null;
-
-      const toolUseBlocks = finalMessage.content.filter(isToolUseBlock);
-
-      // Count cache reads and writes as working tokens too: input_tokens
-      // excludes both in Anthropic usage. Warm-cache turns need the same cap.
-      const workingTokens = usage.inputTokens + usage.outputTokens +
-        usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
-      const budgetReached = workingTokens >= env.TASK_BUDGET_TOKENS;
-      const iterationsReached = iterationCount >= env.MAX_TOOL_ITERATIONS;
-
-      if (toolUseBlocks.length > 0 && !budgetReached && !iterationsReached) {
-        params.signal?.throwIfAborted();
-        for (const block of toolUseBlocks) {
-          toolNameById.set(block.id, block.name);
-          yield { type: "tool_call", traceId, toolCallId: block.id, name: block.name, input: block.input };
-        }
-        const toolSpanId = randomUUID();
-        const toolLabel = toolUseBlocks.map((b) => b.name).join("+");
-        openSpan = { spanId: toolSpanId, spanType: "tool_exec", startedAt: Date.now() };
-        yield { type: "span_start", traceId, spanId: toolSpanId, spanType: "tool_exec", label: toolLabel };
-
-        params.signal?.throwIfAborted();
-        const batchStart = Date.now();
-        const toolResponse = await runner.generateToolResponse();
-        const durationMs = Date.now() - batchStart;
-
-        let batchHadError = false;
-
-        if (toolResponse) {
-          const resultBlocks = Array.isArray(toolResponse.content) ? toolResponse.content : [];
-          for (const rb of resultBlocks) {
-            const block = rb as { type?: string; tool_use_id?: string; content?: unknown; is_error?: boolean };
-            if (block.type !== "tool_result") continue;
-            const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content);
-            if (!block.is_error) {
-              for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
-              extractEvidence(text, evidence);
-              const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
-              if (call) params.onToolEvidence?.({id: call.id, name: call.name, input: call.input, content: text});
+            while (pendingProposals.length > 0) {
+              const proposal = pendingProposals.shift()!;
+              yield { type: "proposal_created", traceId, proposal };
             }
-            if (block.is_error) batchHadError = true;
 
             yield {
-              type: "tool_result",
+              type: "span_end",
               traceId,
-              toolCallId: block.tool_use_id ?? "unknown",
-              name: toolNameById.get(block.tool_use_id ?? "") ?? "unknown",
-              isError: Boolean(block.is_error),
-              summary: text.length > 300 ? `${text.slice(0, 300)}…` : text,
+              spanId: toolSpanId,
+              spanType: "tool_exec",
               durationMs,
+              isError: batchHadError,
             };
+            spanState.current = undefined;
           }
-        }
 
-        while (pendingProposals.length > 0) {
-          const proposal = pendingProposals.shift()!;
-          yield { type: "proposal_created", traceId, proposal };
+          // Accumulate rather than overwrite. finalText used to hold only the
+          // last iteration's text, so it disagreed with the text the client had
+          // actually accumulated — citation validation saw only the final
+          // segment, and a text_correction replaced the user's whole message
+          // with just that segment, silently dropping earlier prose.
+          const textBlocks = finalMessage.content.filter(isTextBlock);
+          if (textBlocks.length > 0) {
+            textSegments.push(textBlocks.map((b) => b.text).join("\n"));
+            finalText = textSegments.join("\n\n");
+          }
+
+          // Soft token budget: a manual accumulated-usage check, not the SDK's
+          // beta task_budget request parameter — this SDK version (0.68.0) does
+          // not expose it in its TypeScript types, and forcing it through with
+          // an unverified @ts-expect-error against a beta header felt riskier
+          // than a simple client-side accounting check with the same effect
+          // (bounded resource usage per turn). Only breaks when the loop would
+          // otherwise continue (a tool call is pending) — a turn that finished
+          // naturally never gets cut off by this.
+          if (toolUseBlocks.length > 0 && (budgetReached || iterationsReached)) {
+            finalStopReason = budgetReached ? "task_budget_reached" : "max_iterations_reached";
+            const notice = budgetReached
+              ? "I've reached the working budget for this turn before finishing. Please narrow the question and try again."
+              : "I've reached the tool iteration limit before finishing. Please narrow the question and try again.";
+            const suffix = `${finalText.trim() ? "\n\n" : ""}${notice}`;
+            finalText += suffix;
+            yield { type: "text_delta", traceId, text: suffix };
+            break;
+          }
+          signal.throwIfAborted();
         }
+        break;
+      } catch (error) {
+        const status = modelErrorStatus(error);
+        const overloaded = status === 429 || status === 529;
+        // Replay only an unfinished model request. Previously executed tools and
+        // their results are already represented in the runner's message history.
+        if (signal.aborted || !overloaded || spanState.current?.spanType !== "llm_call" || spanState.current.timeToFirstTokenMs !== undefined) throw error;
+
+        const inBand = !(error as { status?: number }).status;
+        const retryStream = inBand && remainingStreamRetries > 0;
+        const fallback = env.AGENT_FALLBACK_MODEL;
+        if (!retryStream && (!fallback || fallback === model)) throw error;
 
         yield {
-          type: "span_end",
-          traceId,
-          spanId: toolSpanId,
-          spanType: "tool_exec",
-          durationMs,
-          isError: batchHadError,
+          type: "span_end", traceId, spanId: spanState.current.spanId, spanType: "llm_call",
+          durationMs: Date.now() - spanState.current.startedAt, isError: true, model,
         };
-        openSpan = null;
+        spanState.current = undefined;
+        iterationCount--;
+        if (retryStream) {
+          const retryIndex = (env.ANTHROPIC_MAX_RETRIES ?? 2) - remainingStreamRetries--;
+          await delay(500 * 2 ** retryIndex, undefined, { signal });
+        } else {
+          model = fallback!;
+          activeTools = toolsForModel(model);
+          logger.warn({ trace_id: traceId, model, upstream_status: status }, "Using fallback model");
+          yield { type: "model_fallback", traceId, model };
+        }
+        runner = makeRunner(runner.params.messages, env.MAX_TOOL_ITERATIONS - iterationCount);
       }
-
-      // Accumulate rather than overwrite. finalText used to hold only the
-      // last iteration's text, so it disagreed with the text the client had
-      // actually accumulated — citation validation saw only the final
-      // segment, and a text_correction replaced the user's whole message
-      // with just that segment, silently dropping earlier prose.
-      const textBlocks = finalMessage.content.filter(isTextBlock);
-      if (textBlocks.length > 0) {
-        textSegments.push(textBlocks.map((b) => b.text).join("\n"));
-        finalText = textSegments.join("\n\n");
-      }
-
-      // Soft token budget: a manual accumulated-usage check, not the SDK's
-      // beta task_budget request parameter — this SDK version (0.68.0) does
-      // not expose it in its TypeScript types, and forcing it through with
-      // an unverified @ts-expect-error against a beta header felt riskier
-      // than a simple client-side accounting check with the same effect
-      // (bounded resource usage per turn). Only breaks when the loop would
-      // otherwise continue (a tool call is pending) — a turn that finished
-      // naturally never gets cut off by this.
-      if (toolUseBlocks.length > 0 && (budgetReached || iterationsReached)) {
-        finalStopReason = budgetReached ? "task_budget_reached" : "max_iterations_reached";
-        const notice = budgetReached
-          ? "I've reached the working budget for this turn before finishing. Please narrow the question and try again."
-          : "I've reached the tool iteration limit before finishing. Please narrow the question and try again.";
-        const suffix = `${finalText.trim() ? "\n\n" : ""}${notice}`;
-        finalText += suffix;
-        yield { type: "text_delta", traceId, text: suffix };
-        break;
-      }
-      params.signal?.throwIfAborted();
     }
   } catch (e) {
-    if (openSpan) {
+    if (spanState.current) {
       yield {
         type: "span_end",
         traceId,
-        spanId: openSpan.spanId,
-        spanType: openSpan.spanType,
-        durationMs: Date.now() - openSpan.startedAt,
+        spanId: spanState.current.spanId,
+        spanType: spanState.current.spanType,
+        ...(spanState.current.spanType === "llm_call" ? { model } : {}),
+        durationMs: Date.now() - spanState.current.startedAt,
         isError: true,
-        ...(openSpan.timeToFirstTokenMs !== undefined ? { timeToFirstTokenMs: openSpan.timeToFirstTokenMs } : {}),
+        ...(spanState.current.timeToFirstTokenMs !== undefined ? { timeToFirstTokenMs: spanState.current.timeToFirstTokenMs } : {}),
       };
     }
-    yield {
-      type: "error",
-      traceId,
-      message: e instanceof Error ? e.message : String(e),
-      fatal: true,
+    const status = modelErrorStatus(e);
+    const code = params.signal?.aborted ? "client_aborted"
+      : deadline.aborted || isModelTimeout(e) ? "model_timeout"
+      : status === 429 || status === 529 ? "model_busy"
+      : "model_error";
+    const messages = {
+      client_aborted: "Client disconnected.",
+      model_timeout: "The response timed out. Please try again.",
+      model_busy: "The model is busy. Please try again.",
+      model_error: "The response was interrupted. Please try again.",
     };
+    if (code !== "client_aborted") {
+      logger.warn({ trace_id: traceId, code, upstream_status: status, model }, "Agent turn failed");
+    }
+    yield { type: "error", traceId, message: messages[code], code, fatal: true };
     return;
   }
 
@@ -341,7 +416,7 @@ export async function* runAgentTurn(params: {
   if (!validation.valid) {
     const citationSpanId = randomUUID();
     const citationSpanStart = Date.now();
-    yield { type: "span_start", traceId, spanId: citationSpanId, spanType: "citation_validation" };
+    yield { type: "span_start", traceId, spanId: citationSpanId, spanType: "citation_validation", startedAtUnixMs: citationSpanStart };
 
     // Deterministic, subtractive repair — no second model call. See
     // stripUnsupportedCitations() for why the previous LLM rewrite was

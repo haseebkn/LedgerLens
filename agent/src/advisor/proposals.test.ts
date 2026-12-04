@@ -3,6 +3,7 @@ import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
 import type { Pool } from "pg";
 import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema } from "./proposals.js";
+import * as queries from "./queries.js";
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
 
 describe("Advisor proposals schemas & toolset", () => {
@@ -26,6 +27,24 @@ describe("Advisor proposals schemas & toolset", () => {
     expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", priority: "high", due_date: "2026-12-10" }).success).toBe(true);
     expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", due_date: "next week" }).success).toBe(false);
     expect(CreateTaskFieldsSchema.safeParse({ title: "Confirm wire", due_date: "2026-02-31" }).success).toBe(false);
+  });
+
+  it("shares the compiled schema while binding each tool invocation to its own advisor", async () => {
+    const pool = {} as Pool;
+    const first = { firmId: "firm", advisorId: "first" };
+    const second = { firmId: "firm", advisorId: "second" };
+    const lookup = vi.spyOn(queries, "getClientProfile").mockResolvedValue(null);
+    try {
+      const [, a] = makeAdvisorTools({ pool, tenant: first, traceId: "a", model: "primary" });
+      const [, b] = makeAdvisorTools({ pool, tenant: second, traceId: "b", model: "fallback" });
+      expect(a.parse).toBe(b.parse);
+      expect(a.run).not.toBe(b.run);
+      const args = { client_id: "household" };
+      await Promise.all([b.run(args), a.run(args)]);
+      expect(lookup.mock.calls).toEqual([[pool, second, "household"], [pool, first, "household"]]);
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("exposes all 8 structured advisor tools plus read-only query_warehouse", () => {

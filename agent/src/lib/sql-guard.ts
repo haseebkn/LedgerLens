@@ -14,7 +14,7 @@ const parser = new Parser();
 const PARSE_OPTS = { database: "Postgresql" } as const;
 
 /** Every table the agent is allowed to query, schema-qualified. */
-const ALLOWED_TABLES = new Set(
+export const ALLOWED_TABLES = new Set(
   [
     "main_staging.stg_alpaca_orders",
     "main_staging.stg_calendar_events",

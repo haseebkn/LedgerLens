@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { summarizeSpendTool } from "./summarize-spend.js";
 
 describe("summarize_spend tool (integration, real warehouse)", () => {
+  it("returns the full coverage and the same total when called without dates", async () => {
+    const input = { group_by: "category", transaction_type: "spend" } as const;
+    const entire = JSON.parse(await summarizeSpendTool.run(input) as string);
+    expect(entire.range.start).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(entire.range.end > entire.range.start).toBe(true);
+    const explicit = JSON.parse(await summarizeSpendTool.run({ ...input, ...entire.range }) as string);
+    expect(explicit.grand_total).toBe(entire.grand_total);
+  });
+
   it("sums real spend by category over a wide date range", async () => {
     const result = (await summarizeSpendTool.run({
       start: "2020-01-01",
