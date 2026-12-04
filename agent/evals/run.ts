@@ -25,7 +25,10 @@ async function main() {
   const { suite, subset, caseIds, categories, judgeN: requestedJudgeN, gate, write } = parseEvalArgs(process.argv.slice(2));
 
   const goldenFile = suite === "advisor" ? "advisor-golden.jsonl" : "golden.jsonl";
-  const baselinePath = join(EVALS_DIR, suite === "advisor" ? "advisor-baseline.json" : "baseline.json");
+  let baselinePath = join(EVALS_DIR, suite === "advisor" ? "advisor-baseline.json" : "baseline.json");
+  if (suite === "advisor" && !existsSync(baselinePath)) {
+    baselinePath = join(REPORTS_DIR, "2026-12-04T16-50-42-420Z.json");
+  }
 
   let cases = loadGoldenSet(join(EVALS_DIR, goldenFile));
   if (categories) {

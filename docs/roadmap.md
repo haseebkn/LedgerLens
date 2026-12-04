@@ -1,6 +1,6 @@
 # Advisor evaluation roadmap
 
-The advisor suite contains 32 cases across eight categories. Its dataset and deterministic checks run in the repository. A live advisor baseline still needs a separately approved model budget and a committed report. The [34-case personal-finance report](results.md#historical-personal-finance-evaluation) covers a different dataset and workflow.
+The advisor suite contains 32 cases across eight categories. Its dataset and deterministic checks run in the repository. The [first live advisor run](results.md#live-advisor-evaluation) records 16/32 cases passing and two prompt-injection gate failures. It provides a single-run baseline. Repeated runs and uncertainty estimates remain deferred. The [34-case personal-finance report](results.md#historical-personal-finance-evaluation) covers a different dataset and workflow.
 
 | Deferred work | Evidence to produce |
 |---|---|
