@@ -38,6 +38,17 @@ describe("usage accounting", () => {
     expect(cost).toBe(0);
   });
 
+  it.each([
+    ["inputTokens", 2.00],
+    ["outputTokens", 10.00],
+    ["cacheCreationInputTokens", 2.50],
+    ["cacheReadInputTokens", 0.20],
+  ] as const)("prices one million Sonnet 5 %s at $%s", (field, expectedUsd) => {
+    const tokens = { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 };
+    tokens[field] = 1_000_000;
+    expect(estimateCostUsd(tokens, "claude-sonnet-5")).toBe(expectedUsd);
+  });
+
   it("prices claude-sonnet-5, the current AGENT_MODEL default", async () => {
     // Regression guard for exactly how AGENT_MODEL got switched from
     // claude-opus-5 to claude-sonnet-5: config.ts's default changed, but
