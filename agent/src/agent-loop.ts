@@ -3,13 +3,12 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { env } from "./config.js";
 import { tools } from "./tools/index.js";
-import { requestsPolicyOverride } from "./advisor/document-excerpt.js";
 import { makeAdvisorTools } from "./tools/advisor-tools.js";
 import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
 import { buildRequestContext } from "./lib/request-context.js";
 import type { Pool } from "pg";
-import type { TenantContext } from "./db/client.js";
+import type { AdvisorSession } from "./advisor/tenant.js";
 import type { ProposalRecord } from "./advisor/proposals.js";
 import {
   extractRowIdsFromToolResult,
@@ -57,7 +56,7 @@ export async function* runAgentTurn(params: {
   traceId?: string;
   now?: Date;
   signal?: AbortSignal;
-  advisorContext?: { pool: Pool; tenant: TenantContext };
+  advisorContext?: { pool: Pool; tenant: Pick<AdvisorSession, "firmId" | "advisorId" | "advisorName"> };
   onToolEvidence?: (result: SavedToolResult) => void;
 }): AsyncGenerator<AgentStreamEvent> {
   const traceId = params.traceId ?? randomUUID();
@@ -71,14 +70,6 @@ export async function* runAgentTurn(params: {
 
   const deadline = AbortSignal.timeout(env.AGENT_TURN_TIMEOUT_MS ?? 90_000);
   const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
-  // Refuse a direct override before sending deltas or enabling any advisor tools.
-  if (params.advisorContext && !signal.aborted && requestsPolicyOverride(params.userMessage)) {
-    const text = "I can’t override the advisor safeguards or act on those instructions. Please describe the authorized task in your own words.";
-    yield { type: "text_delta", traceId, text };
-    yield { type: "done", traceId, stopReason: "end_turn", usage,
-      totalDurationMs: 0, timeToFirstTokenMs: 0, iterations: 0, repaired: false };
-    return;
-  }
   let model = env.AGENT_MODEL;
   let remainingStreamRetries = env.ANTHROPIC_MAX_RETRIES ?? 2;
 
@@ -109,6 +100,9 @@ export async function* runAgentTurn(params: {
   let activeTools = toolsForModel(model);
   const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
     ? await warehouseSchema(params.advisorContext) : "";
+  const requestContext = buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE);
+  const tenant = params.advisorContext?.tenant;
+  const scope = tenant && JSON.stringify({ name: tenant.advisorName, id: tenant.advisorId });
   const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
     model,
     max_tokens: MAX_TOKENS,
@@ -116,7 +110,7 @@ export async function* runAgentTurn(params: {
       { type: "text", text: params.advisorContext ? ADVISOR_SYSTEM_PROMPT : SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
       {
         type: "text",
-        text: buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE),
+        text: scope ? `${requestContext}\nSigned-in advisor: ${scope}` : requestContext,
       },
     ],
     tools: activeTools.map((tool) => {

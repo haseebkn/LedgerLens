@@ -366,6 +366,9 @@ export function formatReportMarkdown(report: EvalReport, baseline?: EvalReport):
         lines.push("");
         lines.push(`Judge: ${r.judgeExplanation}`);
       }
+      if (r.citationWarnings?.length) {
+        lines.push("", "Grounding warnings", "", "```json", JSON.stringify(r.citationWarnings, null, 2), "```");
+      }
       lines.push("");
     }
   }

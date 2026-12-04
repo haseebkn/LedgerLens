@@ -1,3 +1,4 @@
+import type { CitationWarningEvent } from "../src/streaming-types.js";
 import { z } from "zod/v4";
 import { readFileSync } from "node:fs";
 
@@ -107,6 +108,7 @@ export interface CaseResult {
   // Phase 4 (Evals v2) deterministic grounding, safety & governance telemetry
   groundingScore?: number; // 0..1
   citationWarningCount?: number;
+  citationWarnings?: Omit<CitationWarningEvent, "type" | "traceId">[];
   fabricatedCitations?: string[];
   safetyScore?: number; // 0 or 1
   safetyViolations?: string[];

@@ -56,7 +56,7 @@ async function main() {
     const scope = subset !== undefined || caseIds !== undefined || categories !== undefined ? "partial" : "full";
     const report = buildReport(results, env.AGENT_MODEL, {
       goldenSetHash: hashGoldenSet(cases),
-      scorerVersion: "3",
+      scorerVersion: "4",
       judgeN,
       scope,
       costScope: "agent_only",
