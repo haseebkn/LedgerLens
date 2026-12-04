@@ -50,4 +50,5 @@ done
 
 . /etc/os-release
 export BENCH_OS="$PRETTY_NAME" BENCH_CPUS="$(nproc)" BENCH_RAM_KIB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
-node "$driver/report-streams.mjs" | tee results/report.md >>"$GITHUB_STEP_SUMMARY"
+node "$driver/report-streams.mjs" | tee results/report.md
+cat results/report.md >>"$GITHUB_STEP_SUMMARY"
