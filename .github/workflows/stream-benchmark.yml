@@ -38,7 +38,7 @@ jobs:
           ref: ${{ env.AFTER_SHA }}
           path: after
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: Build both revisions, warm once, then alternate five measured pairs
