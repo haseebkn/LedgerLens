@@ -85,18 +85,19 @@ export async function* runAgentTurn(params: {
     }
   }
 
-  const activeTools = () => params.advisorContext
+  const toolsForModel = (toolModel: string) => params.advisorContext
     ? makeAdvisorTools({
         pool: params.advisorContext.pool,
         tenant: params.advisorContext.tenant,
         traceId,
-        model,
+        model: toolModel,
         onProposalCreated: (p) => pendingProposals.push(p),
       })
     : tools;
 
   const startedAt = Date.now();
-  const schema = !signal.aborted && activeTools().some((tool) => tool.name === "query_warehouse")
+  let activeTools = toolsForModel(model);
+  const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
     ? await warehouseSchema(params.advisorContext) : "";
   const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
     model,
@@ -108,7 +109,7 @@ export async function* runAgentTurn(params: {
         text: buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE),
       },
     ],
-    tools: activeTools().map((tool) => {
+    tools: activeTools.map((tool) => {
       const original = tool as { description?: string; parse: (input: unknown) => unknown; run: (input: unknown) => Promise<string> };
       return {
         ...tool,
@@ -365,6 +366,7 @@ export async function* runAgentTurn(params: {
           await delay(500 * 2 ** retryIndex, undefined, { signal });
         } else {
           model = fallback!;
+          activeTools = toolsForModel(model);
           logger.warn({ trace_id: traceId, model, upstream_status: status }, "Using fallback model");
           yield { type: "model_fallback", traceId, model };
         }

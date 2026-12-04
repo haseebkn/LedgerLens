@@ -44,8 +44,14 @@ batch() {
   compose "$revision" pause postgres agent fake-anthropic web
 }
 
-for label in warmup 1 2 3 4 5; do
-  for revision in before after; do batch "$revision" "$label"; done
+for revision in before after; do batch "$revision" warmup; done
+for round in 1 2 3 4 5; do
+  order=(before after)
+  if (( round % 2 == 0 )); then order=(after before); fi
+  for revision in "${order[@]}"; do
+    batch "$revision" "$round"
+    printf '%s %s\n' "$round" "$revision" >>results/order.txt
+  done
 done
 
 . /etc/os-release

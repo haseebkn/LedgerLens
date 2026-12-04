@@ -12,24 +12,43 @@ Timings are client-observed milliseconds from request start to the first nonempt
 
 | Revision | TTFT median (ms) | TTFT p95 (ms) | Total median (ms) | Total p95 (ms) | Errors |
 |---|---:|---:|---:|---:|---:|
-| before | 203.94455349999998 | 255.28062500000001 | 504.4840905 | 556.623098 | 0/100 (0%) |
-| after | 240.90333300000003 | 280.549413 | 540.2836195 | 581.941968 | 0/100 (0%) |
+| before | 204 | 255 | 504 | 557 | 0/100 (0%) |
+| after | 241 | 281 | 540 | 582 | 0/100 (0%) |
+
+Report timings are rounded to the nearest millisecond after aggregation. The original workflow artifact retains the unrounded samples.
 
 ## Round spread
 
 | Round | Revision | TTFT median (ms) | TTFT p95 (ms) | Total median (ms) | Total p95 (ms) | Errors |
 |---:|---|---:|---:|---:|---:|---:|
-| 1 | before | 233.5757855 | 265.96455399999996 | 534.7456895 | 570.0001870000001 | 0/20 (0%) |
-| 1 | after | 262.183084 | 293.937041 | 562.202042 | 594.605956 | 0/20 (0%) |
-| 2 | before | 212.69224300000002 | 238.055751 | 510.908259 | 540.014596 | 0/20 (0%) |
-| 2 | after | 238.803113 | 267.00185300000004 | 540.0995375 | 568.62324 | 0/20 (0%) |
-| 3 | before | 217.51981999999998 | 243.59933099999998 | 519.193194 | 544.775698 | 0/20 (0%) |
-| 3 | after | 246.89086300000002 | 274.462636 | 545.3765735 | 575.4765140000001 | 0/20 (0%) |
-| 4 | before | 213.6563145 | 243.34321699999998 | 513.7288030000001 | 543.9386189999999 | 0/20 (0%) |
-| 4 | after | 227.5612015 | 255.187187 | 527.4774005 | 556.385882 | 0/20 (0%) |
-| 5 | before | 169.809284 | 189.63969400000002 | 471.398045 | 490.90703199999996 | 0/20 (0%) |
-| 5 | after | 236.37285049999997 | 261.52881399999995 | 535.64588 | 562.56738 | 0/20 (0%) |
+| 1 | before | 234 | 266 | 535 | 570 | 0/20 (0%) |
+| 1 | after | 262 | 294 | 562 | 595 | 0/20 (0%) |
+| 2 | before | 213 | 238 | 511 | 540 | 0/20 (0%) |
+| 2 | after | 239 | 267 | 540 | 569 | 0/20 (0%) |
+| 3 | before | 218 | 244 | 519 | 545 | 0/20 (0%) |
+| 3 | after | 247 | 274 | 545 | 575 | 0/20 (0%) |
+| 4 | before | 214 | 243 | 514 | 544 | 0/20 (0%) |
+| 4 | after | 228 | 255 | 527 | 556 | 0/20 (0%) |
+| 5 | before | 170 | 190 | 471 | 491 | 0/20 (0%) |
+| 5 | after | 236 | 262 | 536 | 563 | 0/20 (0%) |
 
 ## Interpretation
 
-On the scripted MSFT household lookup, the Phase 5 revision was slower on both latency measures at the median and p95 in every paired round. The pooled median first-token time rose by 36.959 ms and the pooled median total turn time rose by 35.800 ms. The ranges across rounds overlap. Both revisions completed all 100 measured requests. This single-run comparison cannot isolate the cause of the additional time or establish how other tools or the hosted Anthropic service perform. The workload exercises `find_clients` and does not measure `summarize_spend` or `query_warehouse` directly.
+On the scripted MSFT household lookup, the Phase 5 revision was slower on both latency measures at the median and p95 in every paired round. The pooled median first-token time rose by 37 ms and the pooled median total turn time rose by 36 ms. The ranges across rounds overlap. Both revisions completed all 100 measured requests. This single-run comparison cannot isolate the cause of the additional time or establish how other tools or the hosted Anthropic service perform. The workload exercises `find_clients` and does not measure `summarize_spend` or `query_warehouse` directly.
+
+## Profiling the original Phase 5 regression
+
+Before sending the first model request, the original Phase 5 code built nine advisor tools twice. Each build constructed Zod validators and converted all nine schemas to JSON Schema synchronously. Twenty simultaneous turns therefore performed 360 schema conversions on the Node event loop before the model could answer. The candidate compiles the schemas once at module load and binds each handler to the current advisor, trace, and model. Fallback still receives its own model attribution.
+
+Local diagnostic on Windows with Node v26.13.0: one discarded warm-up followed by 21 batches of 20, using the real SDK, an in-memory scripted response and a stub database. The table reports the median elapsed time for a whole batch, rounded to whole milliseconds. The agent-turn probe runs one model response without database tool execution. These measurements isolate setup work; they do not measure hosted end-to-end latency.
+
+| Operation, 20 calls per batch | Original Phase 5 (ms) | Candidate (ms) |
+|---|---:|---:|
+| Bind the nine advisor tools once per turn | 17 | 0 |
+| Agent turns with one scripted response | 40 | 6 |
+| Direct Anthropic SDK streams | 2 | 2 |
+| Configured model-client streams | 2 | 2 |
+| Pino info writes / silent control | 0 / 0 | 0 / 0 |
+| OTLP export without a collector | 0 | 0 |
+
+A displayed zero means the batch median rounded to zero. With both OTLP endpoints unset the exporter made zero fetches and never read the trace. The normal completion log and OTLP call occur after the answer has streamed. No logging, tracing, timeout or retry behavior was disabled for the candidate. To repeat the probes, run `npm run build --workspace agent` and `node scripts/smoke/profile-turn.mjs` from the repository root, redirecting stdout to a file for Pino. The profiler writes its summary to stderr and accepts a compiled agent directory as its first argument.
