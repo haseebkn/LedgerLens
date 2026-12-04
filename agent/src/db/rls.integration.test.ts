@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
+import { toolSignal } from "../lib/tool-signal.js";
 import { closePool, createPool, withTenantContext } from "./client.js";
 import { saveComputedSnapshot } from "./computed-results.js";
 import { runMigrations } from "./migrate.js";
@@ -67,6 +68,30 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   afterAll(async () => {
     if (pool) await closePool(pool);
   });
+
+  it("cancels an executing Postgres tool statement with a fully occupied pool", async () => {
+    const single = createPool(DATABASE_URL!, { max: 1 });
+    const controller = new AbortController();
+    const marker = `tool-cancel-${randomUUID()}`;
+    const query = toolSignal.run(controller.signal, () => withTenantContext(single, SARAH, client =>
+      client.query(`SELECT pg_sleep(12) /* ${marker} */`), { readOnly: true }));
+    // Observe settlement immediately so a driver rejection never goes unhandled.
+    const result = query.then(() => null, error => error);
+    try {
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE $1 AND wait_event = 'PgSleep'", [`%${marker}%`]);
+        expect(rows).toHaveLength(1);
+      }, { timeout: 4000 });
+      controller.abort();
+      await expect(result).resolves.toMatchObject({ code: "57014" });
+      expect((await withTenantContext(single, MARCUS, c => c.query("SELECT current_setting('app.advisor_id') AS id"))).rows)
+        .toEqual([{ id: MARCUS.advisorId }]);
+    } finally {
+      controller.abort();
+      await result;
+      await single.end();
+    }
+  }, 8500);
 
   it("keeps computed citations across connections, isolated per advisor and bounded by age and count", async () => {
     const reader = createPool(DATABASE_URL!);

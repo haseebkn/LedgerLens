@@ -1,5 +1,6 @@
 import { z } from "zod/v4";
 import { betaZodTool } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { toolDeadline } from "../lib/tool-signal.js";
 import { env } from "../config.js";
 import { queryRowsParams } from "../lib/duckdb.js";
 import { calendarContext } from "../lib/calendar-time.js";
@@ -63,7 +64,7 @@ export const searchContextTool = betaZodTool({
 
       const response = await fetch(url, {
         headers: { "X-Internal-Token": env.RETRIEVAL_SERVICE_TOKEN ?? "" },
-        signal: AbortSignal.timeout(5_000),
+        signal: toolDeadline(5_000),
       });
 
       if (!response.ok) {

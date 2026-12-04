@@ -1,3 +1,4 @@
+import { toolDeadline } from "../lib/tool-signal.js";
 import { createHash } from "node:crypto";
 
 /**
@@ -120,7 +121,7 @@ export async function embedTexts(texts: string[], options?: EmbeddingProviderOpt
       model: options?.model ?? process.env.EMBEDDING_MODEL ?? "text-embedding-3-small",
       dimensions: EMBEDDING_DIM,
     }),
-    signal: AbortSignal.timeout(15_000),
+    signal: toolDeadline(15_000),
   });
 
   if (!response.ok) {
