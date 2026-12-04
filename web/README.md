@@ -1,35 +1,20 @@
-# Financial Context Web
+# Advisor web workspace
 
-React chat frontend for the [`agent/`](../agent) service. Three tabs:
+The React app uses the [agent API](../agent/README.md) for saved conversations, cited records, proposal decisions and metrics. For a running app and database, use the [advisor quickstart](../README.md#run-the-advisor-demo).
 
-- **Chat** — streams a conversation with the Claude agent over SSE, rendering tool calls, citations, and (per-message) a trace waterfall of spans and token usage.
-- **Metrics** — aggregate stats computed by the agent service from the warehouse's `fct_agent_traces` table (turns, mean iterations, error/repair/cache-hit rates, cost, latency percentiles, tool distribution).
-- **Evals** — renders the latest eval report written by `agent/`'s eval harness (`npm run eval` in `agent/`), with per-category breakdowns and failing/low-scoring cases.
+## Using the workspace
 
-## Setup
+In **Chat**, select **New conversation**. Text streams as it arrives. **Stop** ends the turn and returns focus to the message field. Open a citation to inspect a source or computed table, then press Escape to return to the citation. The conversation ID in the URL restores saved turns after reload and through Back and Forward. Switching between workspace tabs preserves the current composer draft.
 
-```bash
-npm install --workspace web
-npm run dev --workspace web
+In **Proposals**, review extracted changes from notes or emails, edit or reject them, and inspect their audit entries. Chat can also present approval cards. **Metrics** reads advisor-scoped turn data. **Evals** displays the latest available report and identifies its suite. The archived personal-finance evaluation is summarized in the [results](../docs/results.md).
+
+## Development and browser checks
+
+Run these commands from the repository root with the agent listening on port 8787. Vite serves the web app on port 5173 and proxies `/api` to the agent.
+
+```sh
+npm ci
+npm run dev:web
 ```
 
-Opens on [http://localhost:5173](http://localhost:5173). The dev server proxies `/api/*` to the agent service at `http://127.0.0.1:8787` (see `vite.config.ts`), so the agent service must be running for the app to do anything beyond render its shell.
-
-## Scripts
-
-```bash
-npm run dev --workspace web        # dev server with HMR
-npm run build --workspace web      # typecheck + production build (dist/)
-npm run test --workspace web       # vitest run
-npm run test:watch --workspace web
-npm run typecheck --workspace web
-```
-
-## Structure
-
-- `src/lib/sse.ts` — chunk-boundary-safe SSE frame parser and `streamAgentEvents` async generator.
-- `src/lib/message-parts.ts` — splits assistant text into plain-text and citation parts for rendering.
-- `src/hooks/useAgentChat.ts` — the chat state machine: a pure `applyEvent` reducer over the agent's `AgentStreamEvent` union, plus the `send()` action that POSTs to `/api/chat` and drains the SSE stream.
-- `src/components/` — `ChatView`, `MessageBubble`, `ToolTimeline`, `SpanWaterfall`, `CitationChip`, `MetricsView`, `EvalsView`.
-
-Streaming event types are shared with `agent/` via an npm workspace — `financial-context-agent/streaming-types` resolves directly to `agent/src/streaming-types.ts`, so no build step or type duplication is needed to keep the two packages in sync.
+Use `npm test --workspace web`, `npm run lint --workspace web` and `npm run build --workspace web` for component tests, lint and the production build. Follow the [Chromium setup](../README.md#test-the-advisor-workflows-in-chromium) for the six browser tests. They run against the built demo through nginx, including a mobile viewport, automated WCAG checks, streaming cancellation, restored conversations, and approval-to-audit journeys. Automated accessibility checks cover the tested screen and states.

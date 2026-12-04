@@ -86,3 +86,19 @@ Local diagnostic on Windows with Node v26.13.0: one discarded warm-up followed b
 | OTLP export without a collector | 0 | 0 |
 
 A displayed zero means the batch median rounded to zero. With both OTLP endpoints unset the exporter made zero fetches and never read the trace. The normal completion log and OTLP call occur after the answer has streamed. No logging, tracing, timeout or retry behavior was disabled for the candidate. To repeat the probes, run `npm run build --workspace agent` and `node scripts/smoke/profile-turn.mjs` from the repository root, redirecting stdout to a file for Pino. The profiler writes its summary to stderr and accepts a compiled agent directory as its first argument.
+
+## Historical personal-finance evaluation
+
+The August 26, 2026 report covers 34 personal-finance cases for `claude-sonnet-5`. Its workload uses live model responses and the personal-finance warehouse. The advisor stream benchmark above uses a scripted model. [Archived report and manual adjudication](../agent/evals/reports/2026-08-26T01-34-34-845Z.md)
+
+| Measure | Archived result |
+|---|---:|
+| Cases | 34 |
+| Tool-choice accuracy | 100% |
+| Mean recall | 100% |
+| Mean judge score | 4.86/5 |
+| Judge spread, mean / maximum | 0.12 / 1.00 |
+| Median / p95 case latency | 11,735 / 24,347 ms |
+| Reported agent cost | $0.4771 |
+
+The suite covers retrieval, aggregation, multi-hop reasoning, refusal and missing-data cases. For `aggregation-04`, manual review found the cited result supported the disputed figures. The table preserves the original automatic score. The separate 32-case advisor suite has no committed live baseline. [Advisor evaluation roadmap](roadmap.md)
