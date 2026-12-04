@@ -2,6 +2,19 @@
 // come from the tool result returned by the running agent and its database.
 export function advisorChatReply(messages, result, id) {
   const question = messages.findLast((m) => m.role === "user" && typeof m.content === "string")?.content ?? "";
+  if (question === "Stream slowly so I can stop") {
+    return { blocks: [{ type: "text", pieces: ["Starting the answer.", " Finished the answer."] }], stopReason: "end_turn", pauseMs: 1500 };
+  }
+  if (question === "Prepare a follow-up task for Priya Nair.") {
+    if (result !== null) {
+      const { status } = JSON.parse(result);
+      if (status !== "pending") throw new Error("Expected a pending task");
+      return { blocks: [{ type: "text", pieces: ["The task is ready for your review."] }], stopReason: "end_turn" };
+    }
+    return { blocks: [{ type: "tool_use", id, name: "create_task", input: {
+      client_id: "Priya Nair", title: "Review the MSFT holding", summary: "Follow up on the MSFT position.",
+    } }], stopReason: "tool_use" };
+  }
   if (question === "What was that same portfolio total?") {
     const call = messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
       .findLast((block) => block.type === "tool_use" && block.name === "prepare_portfolio_review");

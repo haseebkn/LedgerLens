@@ -24,6 +24,15 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
   const stream = useMemo(() => chatStream(threadId), [threadId]);
   const { messages, isStreaming, send, stop, updateProposal } = useAgentChat(stream, initialMessages, onCompleted);
   const [input, setInput] = useState("");
+  const composer = useRef<HTMLInputElement>(null);
+  const focusAfterStop = useRef(false);
+  useEffect(() => {
+    if (!isStreaming && focusAfterStop.current) {
+      focusAfterStop.current = false;
+      composer.current?.focus();
+    }
+  }, [isStreaming]);
+
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -67,6 +76,7 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
         }}
       >
         <input
+          ref={composer}
           className="chat-input"
           value={input}
           onChange={(e) => setInput(e.target.value)}
@@ -76,7 +86,7 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
           maxLength={MAX_MESSAGE_CHARS}
         />
         {isStreaming ? (
-          <button type="button" className="chat-send" onClick={stop}>Stop</button>
+          <button type="button" className="chat-send" onClick={() => { focusAfterStop.current = true; stop(); }}>Stop</button>
         ) : (
           <button type="submit" className="chat-send" disabled={!input.trim()}>Send</button>
         )}

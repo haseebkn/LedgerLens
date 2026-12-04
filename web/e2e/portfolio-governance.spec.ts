@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 test("search MSFT households, review Priya's portfolio, and reopen its evidence", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("button", { name: "New conversation" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await page.getByRole("button", { name: "Which clients hold MSFT?" }).click();
   await page.getByRole("button", { name: /Open Computed source computed_clients_/ }).click();
   const drawer = page.getByRole("dialog");

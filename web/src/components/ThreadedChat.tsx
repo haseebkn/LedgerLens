@@ -103,7 +103,7 @@ export function ThreadedChat() {
           {threads.map((thread) => (
             <li key={thread.id}>
               <button type="button" aria-current={selected === thread.id ? "true" : undefined}
-                onClick={() => select(thread.id)}>{thread.title}</button>
+                aria-label={`Open saved conversation ${thread.title}`} onClick={() => select(thread.id)}>{thread.title}</button>
             </li>
           ))}
         </ul>

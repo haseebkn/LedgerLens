@@ -101,15 +101,15 @@ function Workspace({ canSignOut, advisorMode }: { canSignOut: boolean; advisorMo
         <div className="app-panel" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden={tab !== "chat"}>
           {advisorMode ? <ThreadedChat /> : <ChatView />}
         </div>
-        {tab === "metrics" && (
-          <div className="app-panel" id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics"><MetricsView advisorMode={advisorMode} /></div>
-        )}
-        {tab === "proposals" && (
-          <div className="app-panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals"><ProposalsAuditView /></div>
-        )}
-        {tab === "evals" && (
-          <div className="app-panel" id="panel-evals" role="tabpanel" aria-labelledby="tab-evals"><EvalsView /></div>
-        )}
+        <div className="app-panel" id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics" hidden={tab !== "metrics"}>
+          {tab === "metrics" && <MetricsView advisorMode={advisorMode} />}
+        </div>
+        <div className="app-panel" id="panel-proposals" role="tabpanel" aria-labelledby="tab-proposals" hidden={tab !== "proposals"}>
+          {tab === "proposals" && <ProposalsAuditView />}
+        </div>
+        <div className="app-panel" id="panel-evals" role="tabpanel" aria-labelledby="tab-evals" hidden={tab !== "evals"}>
+          {tab === "evals" && <EvalsView />}
+        </div>
       </main>
     </div>
   );
