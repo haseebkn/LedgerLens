@@ -139,6 +139,14 @@ describe("independent evidence-aware judge", () => {
     });
   });
 
+  it("detects a missing call despite duplicate IDs and repeated IDs across turns", () => {
+    const call = {turn:1,id:"a",name:"find_clients"};
+    const result = {...call,content:"[]",input:{}};
+    const evidence = formatJudgeEvidence(example,"",{calls:[call,{...call,turn:2}],
+      toolCalls:[call.name,call.name],toolResults:[result,result]});
+    expect(evidence.toolResults?.missing).toBe(1);
+    expect(evidence.status).toBe("missing results");
+  });
   it("labels missing and oversized text explicitly and preserves the order of calls", () => {
     const toolResults = [
       { id: "a", name: "search_notes", input: { query: "a".repeat(3_000) }, content: "a".repeat(30_000) },

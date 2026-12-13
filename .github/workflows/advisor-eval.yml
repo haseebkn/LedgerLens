@@ -1,0 +1,137 @@
+name: Advisor reliability evaluation
+
+# Paid calls are disabled by default. Store ADVISOR_EVAL_API_KEY only in the
+# advisor-eval environment (main only) and, for trusted PRs, advisor-eval-pr
+# with mandatory reviewers. Review the exact commit before approving a PR.
+on:
+  workflow_dispatch:
+    inputs:
+      split:
+        description: Evaluation set
+        type: choice
+        options: [baseline, development]
+        required: true
+      budget_usd:
+        description: Total USD limit for agent and judge across all trials
+        type: string
+        required: true
+      approve_spend:
+        description: Authorize paid model calls for this run
+        type: boolean
+        default: false
+        required: true
+  schedule:
+    - cron: "23 4 * * *"
+  pull_request:
+    branches: [main]
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisor-reliability
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    # A rerun requires fresh approval. A new PR commit never inherits the
+    # author's or reviewer's approval of a previous commit.
+    if: >-
+      github.run_attempt == '1' && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.approve_spend == true) ||
+        (github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+         vars.ADVISOR_EVAL_NIGHTLY_ENABLED == 'true' && vars.ADVISOR_EVAL_NIGHTLY_BUDGET_USD != '') ||
+        (github.event_name == 'pull_request' && github.event.label.name == 'run-advisor-eval' &&
+         vars.ADVISOR_EVAL_PR_ENABLED == 'true' && vars.ADVISOR_EVAL_PR_BUDGET_USD != '' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
+      )
+    environment: ${{ github.event_name == 'pull_request' && 'advisor-eval-pr' || 'advisor-eval' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: ledgerlens
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d ledgerlens"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Generate deterministic synthetic advisor book
+        run: python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out .demo/advisor_book/book.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - name: Run budgeted evaluations in disposable databases
+        id: evaluate
+        env:
+          EVAL_JUDGE_MODEL: claude-sonnet-5
+          ANTHROPIC_API_KEY: ${{ secrets.ADVISOR_EVAL_API_KEY }}
+          DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/ledgerlens
+          DB_APP_ROLE: ledgerlens_app
+          DB_RO_ROLE: ledgerlens_ro
+          RETRIEVAL_MODE: local
+          ADVISOR_BOOK_PATH: ${{ github.workspace }}/.demo/advisor_book/book.json
+          DISPATCH_SPLIT: ${{ inputs.split }}
+          DISPATCH_LIMIT: ${{ inputs.budget_usd }}
+          PR_LIMIT: ${{ vars.ADVISOR_EVAL_PR_BUDGET_USD }}
+          NIGHTLY_LIMIT: ${{ vars.ADVISOR_EVAL_NIGHTLY_BUDGET_USD }}
+        shell: python
+        run: |
+          from os import environ
+          import re
+          import subprocess
+
+          if not environ.get("ANTHROPIC_API_KEY"):
+              raise SystemExit("Missing evaluation key.")
+          event = environ["GITHUB_EVENT_NAME"]
+          if event == "pull_request":
+              limit = environ["PR_LIMIT"]
+              args = ["--split", "development", "--subset", "16", "--repetitions", "1"]
+          elif event == "schedule":
+              limit = environ["NIGHTLY_LIMIT"]
+              args = ["--split", "development", "--repetitions", "3"]
+          elif event == "workflow_dispatch" and environ["DISPATCH_SPLIT"] in ("baseline", "development"):
+              limit = environ["DISPATCH_LIMIT"]
+              split = environ["DISPATCH_SPLIT"]
+              args = ["--split", split, "--repetitions", "1" if split == "baseline" else "3"]
+          else:
+              raise SystemExit("Unknown evaluation mode.")
+          if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", limit) or float(limit) <= 0:
+              raise SystemExit("A positive USD limit is required.")
+          subprocess.run([
+              "npm", "run", "eval:reliability", "--workspace", "agent", "--", *args,
+              "--judge-n", "1", "--budget-usd", limit, "--live", "--gate",
+          ], check=True)
+      - name: Check both run artifacts
+        if: ${{ !cancelled() && steps.evaluate.outcome != 'skipped' }}
+        run: |
+          shopt -s nullglob
+          reports=(agent/evals/reports/reliability/*/)
+          test "${#reports[@]}" -eq 1
+          test -s "${reports[0]}summary.json"
+          test -s "${reports[0]}budget.json"
+      - name: Retain public reports, including gate failures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisor-reliability-${{ github.run_id }}
+          path: agent/evals/reports/reliability/*/*.json
+          if-no-files-found: error
+          retention-days: 30

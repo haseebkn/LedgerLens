@@ -55,6 +55,10 @@ describe("financial review regressions", () => {
       expect(verifyFinancialClaims(date+" contributions were $4,000 [computed_10]",data)[0]!.status).not.toBe("verified");
     }
     expect(verifyFinancialClaims("October 2026 contributions were $4,000 [computed_10]",data).map(c=>c.status)).toEqual(["verified"]);
+    const comparison = "November's net investment was $4,500 higher than October's ($7,500 vs. $3,000) [computed_10, computed_11]";
+    expect(verifyFinancialClaims(comparison,data).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    expect(verifyFinancialClaims(comparison.replace("$7,500 vs. $3,000","$3,000 vs. $7,500"),data)
+      .map(c=>c.status)).toEqual(["verified","unsupported","unsupported"]);
     expect(verifyFinancialClaims("November's net investment was $4,500 higher than October's [computed_10, computed_11]",data)[0]?.method).toBe("difference");
   });
   it("keeps derived facts valid after history projection", () => {
@@ -74,7 +78,7 @@ describe("financial review regressions", () => {
     expect(verify("You bought coffee for $4.50",{result_id:"computed_r",text:"Coffee for $4.50"})[0]?.status).toBe("verified");
   });
   it("uses displayed precision for scaled amounts", () => {
-    for (const [figure,total_aum] of [["$437k",437044.96],["$1.2 million",1230000],["$2B",2000000000]]) {
+    for (const [figure,total_aum] of [["$437k",437044.96],["$437 thousand",437044.96],["$1.2 million",1230000],["$2B",2000000000]]) {
       expect(verify("AUM is "+figure,{result_id:"computed_r",total_aum})[0]?.status).toBe("verified");
     }
     expect(verify("AUM is $437k",{result_id:"computed_r",total_aum:437600})[0]?.status).toBe("unsupported");

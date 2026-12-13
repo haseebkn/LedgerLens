@@ -18,7 +18,7 @@ function sources(directory:string) {
 export function sourceVersions() {
   const src = join(import.meta.dirname,"../src");
   const evals = import.meta.dirname;
-  const files = sources(evals).filter(p => !/^reports[\\/]/.test(p));
+  const files = sources(evals).filter(p => !/^(?:reports|audit)[\\/]/.test(p));
   files.push("../../package-lock.json");
   return {
     agentVersion:fingerprint(sources(src),p => readFileSync(join(src,p),"utf8")),

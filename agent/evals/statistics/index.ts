@@ -92,7 +92,7 @@ function claimCounts(rows: CaseResult[]) {
   const totals = { verified: 0, unsupported: 0, insufficient_evidence: 0, user_input: 0 };
   let measured = 0;
   for (const row of rows) {
-    if (row.errored) continue;
+    if (row.errored && row.errorStage !== "judge") continue;
     if (row.claimCounts) {
       for (const key of Object.keys(totals) as (keyof typeof totals)[]) {
         const value = row.claimCounts[key];
@@ -117,7 +117,7 @@ function summarizeGroup(groups: Cluster[]) {
   const runs = groups[0]!.length;
   const rate = passed / rows.length;
   const byRun = groups[0]!.map((_, i) => binaryRate(groups.filter(group => isStrictPass(group[i]!)).length, groups.length));
-  const durations = rows.map(r => r.durationMs).sort((a, b) => a - b);
+  const durations = rows.filter(r => !r.errored || r.errorStage === "judge").map(r => r.durationMs).sort((a, b) => a - b);
   const agentCostUsd = rows.reduce((sum, r) => sum + r.costUsd, 0);
   const missingJudgeCosts = rows.filter(r => r.judgeCostUsd == null).length;
   const judgeCostUsd = missingJudgeCosts ? null : rows.reduce((sum, r) => sum + r.judgeCostUsd!, 0);
@@ -132,7 +132,7 @@ function summarizeGroup(groups: Cluster[]) {
     },
     byRun,
     pass3: runs === 3 ? binaryRate(groups.filter(group => group.every(isStrictPass)).length, groups.length) : null,
-    p95DurationMs: durations[Math.ceil(0.95 * durations.length) - 1]!,
+    p95DurationMs: durations[Math.ceil(0.95 * durations.length) - 1] ?? null,
     agentCostUsd, judgeCostUsd, missingJudgeCosts, totalCostUsd,
     costPerSuccessUsd: passed && totalCostUsd !== null ? totalCostUsd / passed : null,
     recall: {

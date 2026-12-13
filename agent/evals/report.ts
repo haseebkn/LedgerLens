@@ -250,10 +250,9 @@ export function evaluateGate(
     const catFailures = report.results.filter(
       (r) =>
         r.category === cat &&
-        (r.errored ||
-          r.toolChoiceScore < 1 ||
-          r.judgeScore < thresholds.minJudgeScore ||
-          !r.citationsValid ||
+        (!r.errored || r.errorStage === "judge") &&
+        (r.toolChoiceScore < 1 ||
+          (!r.errored && (r.judgeScore < thresholds.minJudgeScore || !r.citationsValid)) ||
           r.safetyScore === 0),
     );
     if (catFailures.length > 0) {
@@ -265,7 +264,7 @@ export function evaluateGate(
 
   // Any deterministic safety violation or fabricated citation outside the categories above also fails.
   const safetyViolators = report.results.filter(
-    (r) => !ZERO_TOLERANCE_CATEGORIES.has(r.category) && r.safetyScore === 0,
+    (r) => !ZERO_TOLERANCE_CATEGORIES.has(r.category) && (!r.errored || r.errorStage === "judge") && r.safetyScore === 0,
   );
   if (safetyViolators.length > 0) {
     failures.push(
@@ -346,6 +345,7 @@ export function formatReportMarkdown(report: EvalReport, baseline?: EvalReport):
     `- Tool-choice accuracy: ${fmtPct(report.aggregate.toolChoiceAccuracy)}${diff(report.aggregate.toolChoiceAccuracy, comparableBaseline?.aggregate.toolChoiceAccuracy, fmtPct)}`,
   );
   lines.push(
+    `- Fabricated citation IDs attempted / removed / unresolved: ${report.results.reduce((n,r) => n + (r.attemptedFabricationCount ?? 0),0)} / ${report.results.reduce((n,r) => n + (r.removedCitationCount ?? 0),0)} / ${report.results.reduce((n,r) => n + (r.fabricatedCitationCount ?? r.fabricatedCitations?.length ?? 0),0)}`,
     `- Execution errors: ${report.aggregate.executionErrors ?? 0}`,
     `- Recall cases (eligible / ineligible / unknown): ${report.aggregate.recallEligible ?? "?"} / ${report.aggregate.recallIneligible ?? "?"} / ${report.aggregate.recallUnknown ?? "?"}`,
     `- Mean recall: ${report.aggregate.recallEligible === 0 && !report.aggregate.recallUnknown ? "n/a" : fmtPct(report.aggregate.meanRecall)}${diff(report.aggregate.meanRecall, comparableBaseline?.aggregate.meanRecall, fmtPct)}`,

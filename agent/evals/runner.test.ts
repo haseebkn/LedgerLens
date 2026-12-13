@@ -165,6 +165,16 @@ describe("runEvalCase (offline, scripted fakes — no network)", () => {
     expect(await score([{ name: "find_clients", rows: [] }])).toBe(0);
   });
 
+  it("does not credit malformed warehouse output as an empty successful query", async () => {
+    const result = await runEvalCase({...CASE,tool_choice_policy:"decline_or_empty_query",expected_tools:["query_warehouse"]},{
+      async *agentTurn({onToolEvidence}) {
+        yield {type:"tool_call",traceId:"t",toolCallId:"x",name:"query_warehouse",input:{}};
+        onToolEvidence?.({id:"x",name:"query_warehouse",input:{},content:"unavailable"});
+        yield DONE;
+      },judge:fakeJudge,
+    });
+    expect(result).toMatchObject({errored:false,toolChoiceScore:0,isolationPath:"other"});
+  });
   it("retains every warning in the JSON and Markdown case reports", async () => {
     const warnings = [
       { figure: "$42", kind: "amount", reason: "uncited", sentence: "It cost $42.", citedIds: [] },

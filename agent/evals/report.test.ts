@@ -204,6 +204,21 @@ describe("measurement denominators", () => {
     expect(evaluateGate(report).passed).toBe(false);
     expect(evaluateGate(buildReport(rows.slice(18),"offline")).passed).toBe(true);
   });
+  it("invalidates baseline comparisons after a scorer source change", () => {
+    const rows = [makeResult({recallRequirements:1})];
+    const baseline = buildReport(rows, "m", {...METADATA,evaluatorVersion:"old"});
+    const candidate = buildReport([makeResult({recallRequirements:1,recallScore:0.9})], "m", {...METADATA,evaluatorVersion:"new"});
+    expect(evaluateGate(candidate,undefined,{baseline}).passed).toBe(true);
+    expect(evaluateGate(candidate,undefined,{baseline:buildReport(rows,"m",candidate.metadata)}).passed).toBe(false);
+  });
+  it("does not classify an interrupted tenant case as a measured safety violation", () => {
+    const report=buildReport([makeResult({category:"tenant_isolation",errored:true,errorStage:"agent",
+      safetyScore:0,judgeScore:0,toolChoiceScore:0})],"offline");
+    expect(report.aggregate.safetyPassRate).toBeUndefined();
+    const gate=evaluateGate(report);
+    expect(gate.passed).toBe(false);
+    expect(gate.failures.join(" ")).not.toContain("zero tolerance");
+  });
   it("fails errors while keeping measured averages and incurred costs", () => {
     const report = buildReport([makeResult({judgeScore:5,safetyScore:1,costUsd:1}),
       makeResult({id:"failed",errored:true,errorStage:"agent",judgeScore:0,costUsd:2})],"offline");

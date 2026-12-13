@@ -3,11 +3,11 @@
  * Field names supply units, while explicit record names restrict attribution.
  * A figure from the user's message only qualifies in a search or attribution.
  */
+import { CITATION_PATTERN, extractCitations } from "./citations.js";
 import { activityMonth, currencyOf, recalculatePortfolio, scalarNumber, type Calculation } from "./portfolio-arithmetic.js";
 
 const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
-import { CITATION_PATTERN, extractCitations } from "./citations.js";
 const CURRENCY_PATTERN = /[+−-]?(?:(?:\b(?:USD|CAD)\s*|(?:US|CA|C))?\$|\b(?:USD|CAD)\s+)\s*[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[kmb]\b|\s+(?:thousand|million|billion)\b)?(?:\s+(?:USD|CAD)\b)?|(?<![\w.,])[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[kmb]\b|\s+(?:thousand|million|billion)\b)?\s+(?:USD|CAD)\b/gi;
 const PERCENT_PATTERN = /(?<![\w.$])[+−-]?(?:\d+(?:\.\d+)?|\.\d+)\s*(?:bps?\b|basis points?\b|points?\b|percentage[- ]points?\b|percent[- ]points?\b|pp\b|pts?\b|p\.p\.|%|percent\b)/gi;
 const POINTS = /bps?\b|points?|pp\b|pts?\b|p\.p\./i;
@@ -115,9 +115,9 @@ function currencyIn(figure: string): string | undefined {
 function* financialFigures(text: string): Generator<Token> {
   for (const match of text.matchAll(CURRENCY_PATTERN)) {
     const figure = match[0];
-    const raw = figure.replace(/USD|CAD|US|CA?|[$,\s]/gi, "").replace("−", "-");
+    const raw = figure.replace(/USD|CAD|(?:US|CA?|C)(?=\$)|[$,\s]/gi, "").replace("−", "-");
     const suffix = raw.match(/(thousand|million|billion|[kmb])$/i)?.[0] ?? "";
-    const scale = ({k: 1e3, m: 1e6, b: 1e9} as Record<string, number>)[suffix.toLowerCase().charAt(0).replace("t","k")] ?? 1;
+    const scale = /^(k|thousand)$/i.test(suffix) ? 1e3 : /^(m|million)$/i.test(suffix) ? 1e6 : suffix ? 1e9 : 1;
     const value = Number(raw.slice(0, raw.length - suffix.length)) * scale;
     const currency = currencyIn(figure);
     if (Number.isFinite(value)) yield { figure, index: match.index, value, scale, kind: "amount", unit: currency ?? "$", currency };
@@ -332,7 +332,9 @@ function* recordCounts(text: string) {
   for (const match of masked.matchAll(COUNT_PATTERN)) {
     const value = countValue(match[1]!);
     const counted = countedNoun(match[2]!);
-    if (value === null || value <= 0 || !counted || /^(?:19|20)\d\d$/.test(match[1]!)) continue;
+    if (value === null || value <= 0 || !counted) continue;
+    if (/^(?:19|20)\d\d$/.test(match[1]!) && (/^(?:in|for|during|year|FY)\s*$/i.test(masked.slice(0,match.index).trim().split(/\s+/).at(-1) ?? "") ||
+      /^(?:contributions?|withdrawals?|dividends?|reviews?|payments?|deposits?)\b/i.test(match[2]!))) continue;
     const figure = [match[1], ...match[2]!.split(/\s+/).slice(0, counted.words)].join(" ");
     yield { figure, value, noun: counted.noun, index: match.index };
   }
@@ -488,7 +490,9 @@ function compareFlows(claim: FinancialClaim, left: string, right: string, candid
   const [a, b] = flows.sort((a, b) =>
     claim.sentence.indexOf(a.fact.period!.month) - claim.sentence.indexOf(b.fact.period!.month));
   if (!a || !b || a.id === b.id || a.fact.period!.household !== b.fact.period!.household ||
-    a.fact.period!.year !== b.fact.period!.year || a.fact.period!.month === b.fact.period!.month || !left.includes(a.fact.period!.month) || !right.includes(b.fact.period!.month) ||
+    a.fact.period!.month === b.fact.period!.month || !left.includes(a.fact.period!.month) || !right.includes(b.fact.period!.month) ||
+    !matchesPeriod(a.fact,left) || !matchesPeriod(b.fact,right) ||
+    (a.fact.period!.year !== b.fact.period!.year && (!left.includes(a.fact.period!.year) || !right.includes(b.fact.period!.year))) ||
     a.fact.currency !== b.fact.currency || (claim.currency && claim.currency !== a.fact.currency)) return true;
   const sign = /lower|less/i.test(direction) ? -1 : 1;
   const difference = sign * (a.fact.value - b.fact.value);
@@ -505,12 +509,28 @@ function compareFlows(claim: FinancialClaim, left: string, right: string, candid
   return true;
 }
 
+const MONTH = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/i;
+
 function matchesPeriod(fact: Fact, context: string) {
-  if (!fact.period) return !/\b(?:January|February|March|April|June|July|August|September|October|November|December)\b/i.test(context) ||
-    !/(?:^|\.)(?:totals|cash_flows_12m)\./.test(fact.field);
-  const month = context.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/i)?.[0];
-  const year = context.match(/\b(?:19|20)\d{2}\b/)?.[0];
-  return (!month || fact.period.month.toLowerCase() === month.toLowerCase()) && (!year || year === fact.period.year);
+  const month = context.match(MONTH)?.[0];
+  // A year inside a dollar figure or ID is not a period.
+  const year = context.replace(CURRENCY_PATTERN,"").match(/\b(?:19|20)\d{2}\b/)?.[0];
+  if (!fact.period) return !(month || year) || !/(?:^|\.)(?:totals|cash_flows_12m)\./.test(fact.field);
+  return (!month || fact.period.month.toLowerCase().startsWith(month.toLowerCase())) && (!year || year === fact.period.year);
+}
+
+// "March was $X higher than February ($A vs. $B)" lists the values in
+// subject order. Bind both operands to the net-flow field and their own month.
+function comparisonOperand(sentence: string, token: Token) {
+  if (token.kind !== "amount") return;
+  const pair = /\bnet (?:investment|flows?|cash flows?)\b[^()]+?\b(?:higher|lower|more|less)\b[^()]*?\bthan\b[^()]*?\(([^()]*)\)/i.exec(sentence);
+  if (!pair) return;
+  const start = pair.index + pair[0].indexOf("(") + 1;
+  if (token.index < start || token.index >= start + pair[1]!.length) return;
+  const separator = pair[1]!.search(/\b(?:vs\.?|versus)\s/i);
+  const periods = [...sentence.slice(0,start).matchAll(new RegExp(MONTH.source,"gi"))];
+  if (separator < 0 || periods.length !== 2) return;
+  return periods[token.index - start < separator ? 0 : 1]![0];
 }
 
 export function verifyFinancialClaims(answerText: string, evidence: Evidence, userMessage = ""): FinancialClaim[] {
@@ -525,8 +545,9 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       const citedIds = inlineSources(sentence, raw, lineSources);
       const context = localContext(sentence, raw);
       const column = headers[sentence.slice(0,raw.index).split("|").length - 1] ?? "";
-      const left = column + " " + context.left;
-      const right = context.right;
+      const operand = comparisonOperand(sentence,raw);
+      const left = operand ? operand + " net flows" : column + " " + context.left;
+      const right = operand ? "" : context.right;
       const token = applyDirection(raw, left, right);
       const { figure, kind, value, unit, currency } = token;
       const claim: FinancialClaim = {
