@@ -1,0 +1,147 @@
+/** Arithmetic is only defined for the structured portfolio tool schemas.
+ * Never add an arbitrary collection of numbers from nearby citations. */
+type Row = Record<string, unknown>;
+export interface Calculation {
+  method: "sum" | "weighted_return" | "allocation" | "difference";
+  value: number;
+  currency?: string;
+  symbol?: string;
+  custodian?: string;
+}
+
+export function scalarNumber(value: unknown): number | null {
+  if (typeof value === "string" && /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(value.trim())) {
+    value = Number(value.replaceAll(",", ""));
+  }
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function currencyOf(record: Row): string | undefined {
+  const code = record.currency ?? record.currency_code ?? record.iso_currency_code;
+  return typeof code === "string" ? code.toUpperCase() : undefined;
+}
+
+function isRow(value: unknown): value is Row {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Activity tool windows are inclusive at the start and exclusive at the end. */
+export function activityMonth(row: Row): string | undefined {
+  const { period } = row;
+  if (!isRow(period) || typeof period.start !== "string" || !/^\d{4}-(?:0[1-9]|1[0-2])-01$/.test(period.start)) return;
+  const date = new Date(period.start);
+  const month = date.toLocaleString("en", { month: "long", timeZone: "UTC" });
+  date.setUTCMonth(date.getUTCMonth() + 1);
+  if (date.toISOString().slice(0, 10) === period.end) return month;
+}
+
+// Recompute only from complete, compatible inputs. A null entry prevents a
+// displayed aggregate from passing as its own proof when its inputs are invalid.
+export function recalculatePortfolio(record: Row, currency?: string): Map<string, Calculation | null> {
+  const results = new Map<string, Calculation | null>();
+  const { accounts, allocation } = record;
+  let aum = scalarNumber(record.total_aum);
+  if (Array.isArray(accounts)) {
+    results.set("total_aum", null);
+    results.set("weighted_ytd_return_pct", null);
+    aum = null;
+    const rows = accounts.filter(isRow);
+    const ids = rows.map(a => a.account_id ?? a.row_id);
+    const household = record.household_id ?? record.client_id;
+    const owners = new Set(rows.map(a => a.household_id ?? a.client_id ?? household));
+    const ownerName = record.household_name ?? record.client_name;
+    const names = new Set(rows.map(a => a.household_name ?? a.client_name ?? ownerName));
+    const dates = new Set(rows.map(a => a.as_of_date ?? record.as_of_date));
+    const currencies = new Set(rows.map(a => currencyOf(a) ?? currency));
+    const count = scalarNumber(record.account_count);
+    const complete = rows.length > 0 && !record.truncated && !record.has_more && !record.accounts_truncated && !record.partial_result
+      && (count === null || count === accounts.length) && rows.length === accounts.length
+      && ids.every(id => typeof id === "string" && id.trim().length > 0) && new Set(ids).size === rows.length
+      && owners.size === 1 && (!household || owners.has(household)) && names.size === 1 && (!ownerName || names.has(ownerName))
+      && dates.size === 1 && (!record.as_of_date || dates.has(record.as_of_date))
+      && currencies.size === 1 && (!currency || currencies.has(currency));
+    if (complete) {
+      const code = currencyOf(rows[0]!) ?? currency;
+      currency = code;
+      const markets = rows.map(a => scalarNumber(a.market_value));
+      const returns = rows.map(a => scalarNumber(a.ytd_return_pct));
+      const cash = rows.map(a => scalarNumber(a.cash_balance));
+      if (cash.every(v => v !== null)) {
+        results.set("total_cash_balance", { method: "sum", value: round2(cash.reduce((s, v) => s + v, 0)), currency: code });
+      }
+      if (markets.every(v => v !== null)) {
+        aum = round2(markets.reduce((s, v) => s + v, 0));
+        results.set("total_aum", { method: "sum", value: aum, currency: code });
+        const groups = new Map<string, { total: number; count: number }>();
+        rows.forEach(({ custodian }, i) => {
+          if (typeof custodian !== "string") return;
+          const group = groups.get(custodian) ?? { total: 0, count: 0 };
+          group.total += markets[i]!;
+          group.count++;
+          groups.set(custodian, group);
+        });
+        let index = 0;
+        for (const [custodian, { total, count }] of groups) {
+          const prefix = "custodians." + index++;
+          results.set(prefix + ".total_aum", { method: "sum", value: round2(total), currency: code, custodian });
+          results.set(prefix + ".account_count", { method: "sum", value: count, custodian });
+        }
+        if (aum > 0 && returns.every(v => v !== null)) {
+          const weighted = markets.reduce((s, v, i) => s + v * returns[i]!, 0);
+          results.set("weighted_ytd_return_pct", { method: "weighted_return", value: round2(weighted / aum) });
+        }
+      }
+    }
+  }
+
+  if (isRow(allocation) && isRow(allocation.actual)) {
+    for (const asset of ["equity", "fixed_income", "cash"]) {
+      const pct = asset + "_pct";
+      const amount = scalarNumber(allocation.actual[asset + "_value"]);
+      let actual = scalarNumber(allocation.actual[pct]);
+      if (amount !== null && aum !== null && aum > 0) {
+        actual = round2(100 * amount / aum);
+        results.set("allocation.actual." + pct, { method: "allocation", value: actual });
+      }
+      const target = isRow(allocation.target) ? scalarNumber(allocation.target[pct]) : null;
+      if (actual !== null && target !== null) {
+        results.set("allocation.drift_pct." + asset, { method: "difference", value: round2(actual - target) });
+      }
+    }
+  }
+  if (Array.isArray(record.holdings)) {
+    const actual = isRow(allocation) && isRow(allocation.actual) ? allocation.actual : {};
+    const equity = scalarNumber(actual.equity_value);
+    const fixed = scalarNumber(actual.fixed_income_value);
+    record.holdings.forEach((holding, i) => {
+      if (!isRow(holding) || typeof holding.symbol !== "string") return;
+      const value = scalarNumber(holding.market_value);
+      if (value === null || (currencyOf(holding) ?? currency) !== currency) return;
+      const symbol = holding.symbol;
+      const prefix = "holdings." + i + ".";
+      if (aum !== null && aum > 0) {
+        results.set(prefix + "weight_pct", { method: "allocation", value: round2(100 * value / aum), symbol });
+      }
+      // A holding's share of invested assets is distinct from its AUM weight.
+      if (equity !== null && fixed !== null && equity + fixed > 0 &&
+        (!holding.asset_class || holding.asset_class === "equity" || holding.asset_class === "fixed_income")) {
+        results.set(prefix + "equity_fixed_weight_pct", {
+          method: "allocation", value: round2(100 * value / (equity + fixed)), symbol,
+        });
+      }
+    });
+  }
+  for (const key of ["cash_flows_12m", "totals"]) {
+    const flows = record[key];
+    if (!isRow(flows)) continue;
+    const { contributions, withdrawals } = flows;
+    const incoming = scalarNumber(contributions);
+    const outgoing = scalarNumber(withdrawals);
+    if (incoming !== null && outgoing !== null && outgoing <= 0 && incoming >= 0) {
+      results.set(key + ".net_flows", { method: "sum", value: round2(incoming + outgoing), currency });
+    }
+  }
+  return results;
+}

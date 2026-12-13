@@ -135,9 +135,9 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
     expect(leakGate.failures.some((f) => f.includes("tenant_isolation") && f.includes("zero tolerance"))).toBe(true);
     expect(leakGate.failures.some((f) => f.includes("Fabricated citation"))).toBe(true);
 
-    // 3. Baseline regression detection when provenance matches and recall drops by 0.20.
+    // 3. Baseline regression detection when provenance matches and one of the two eligible cases misses a required row.
     const regressed = buildReport(
-      cleanResults.map((r, i) => (i === 0 ? { ...r, recallScore: 0.4 } : r)),
+      cleanResults.map((r, i) => (i === 1 ? { ...r, recallScore: 0.4 } : r)),
       "claude-sonnet-5",
       meta,
     );

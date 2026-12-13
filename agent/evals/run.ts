@@ -1,10 +1,11 @@
 import { writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { sourceVersions } from "./version.js";
 import { join } from "node:path";
 import { loadGoldenSet, type EvalReport } from "./types.js";
 import { runEvalSuite } from "./runner.js";
-import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS } from "./report.js";
+import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS, publicReport, SCORER_VERSION } from "./report.js";
 import { parseEvalArgs } from "./cli.js";
-import { JUDGE_MODEL } from "./scorers/judge.js";
+import { JUDGE_MODEL, JUDGE_PROMPT_VERSION } from "./scorers/judge.js";
 import { env } from "../src/config.js";
 import { closePool, createPool } from "../src/db/client.js";
 
@@ -55,8 +56,9 @@ async function main() {
     const results = await runEvalSuite(cases, { concurrency: 4, judgeN, advisorPool });
     const scope = subset !== undefined || caseIds !== undefined || categories !== undefined ? "partial" : "full";
     const report = buildReport(results, env.AGENT_MODEL, {
-      goldenSetHash: hashGoldenSet(cases),
-      scorerVersion: "5",
+      ...sourceVersions(), goldenSetHash: hashGoldenSet(cases),
+      scorerVersion: SCORER_VERSION,
+      judgePromptVersion: JUDGE_PROMPT_VERSION,
       judgeN,
       scope,
       costScope: "agent_only",
@@ -77,11 +79,7 @@ async function main() {
       mkdirSync(PRIVATE_REPORTS_DIR, { recursive: true });
       writeFileSync(join(PRIVATE_REPORTS_DIR, `${timestamp}.json`), JSON.stringify(report, null, 2));
 
-      const publicReport = {
-        ...report,
-        results: report.results.map(({ answerText: _answerText, seenRowIds: _seenRowIds, errorMessage: _error, ...result }) => result),
-      };
-      writeFileSync(join(publicDir, `${timestamp}.json`), JSON.stringify(publicReport, null, 2));
+      writeFileSync(join(publicDir, `${timestamp}.json`), JSON.stringify(publicReport(report, true), null, 2));
       const publicSummary = {
         ...report,
         results: report.results.map((result) => ({

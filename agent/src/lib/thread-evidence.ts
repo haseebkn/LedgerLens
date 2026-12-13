@@ -9,6 +9,8 @@ export interface SavedToolResult {
   content: string;
 }
 
+import { recalculatePortfolio, currencyOf } from "./portfolio-arithmetic.js";
+
 const READ_TOOLS = new Set(["find_clients", "get_client_profile", "get_client_activity",
   "prepare_portfolio_review", "search_notes", "query_warehouse"]);
 
@@ -26,7 +28,18 @@ function projectResult(result: SavedToolResult, cited: ReadonlySet<string>, budg
     partial_result: "Selected evidence from this earlier result. Query the tool for omitted records or totals.",
   };
   const candidates: Record<string, unknown>[] = [];
-  const fields = Array.isArray(value) ? {rows: value} : value;
+  const fields: Record<string, unknown> = Array.isArray(value) ? {rows: value} : value as Record<string, unknown>;
+  // Resolve all aggregate overrides while the complete inputs still exist.
+  for (const [path, calculated] of recalculatePortfolio(fields, currencyOf(fields))) {
+    const parts = path.split(".");
+    const key = parts.pop()!;
+    let target: unknown = fields;
+    for (const part of parts) target = (target as Record<string, unknown> | undefined)?.[part];
+    if (!target || typeof target !== "object") continue;
+    const record = target as Record<string, unknown>;
+    if (calculated) record[key] = calculated.value;
+    else delete record[key];
+  }
   for (const [key, field] of Object.entries(fields)) {
     if (Array.isArray(field)) {
       for (const row of field) {

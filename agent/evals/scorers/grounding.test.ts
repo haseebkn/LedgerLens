@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { scoreGrounding } from "./grounding.js";
+import { scoreClaims, scoreGrounding } from "./grounding.js";
+
+it("uses an evidence denominator and reports the warning penalty separately", () => {
+  const claims = [{ status: "verified" }, { status: "unsupported" }, { status: "insufficient_evidence" },
+    { status: "user_input" }] as const;
+  expect(scoreClaims(claims, 2, false)).toEqual({
+    claimCounts: { verified: 1, unsupported: 1, insufficient_evidence: 1, user_input: 1 },
+    groundingScore: 1 / 3, legacyGroundingScore: 0.5,
+  });
+  expect(scoreClaims(claims, 2, true).groundingScore).toBe(0);
+  expect(scoreClaims([{ status: "user_input" }], 0, false).groundingScore).toBe(1);
+});
 
 describe("scoreGrounding (Phase 4 deterministic grounding scorer)", () => {
   it("scores 1.0 when all cited IDs were observed and there are no citation warnings", () => {

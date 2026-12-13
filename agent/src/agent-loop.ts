@@ -16,7 +16,7 @@ import {
   validateCitations,
 } from "./lib/citations.js";
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
-import { checkNumericGrounding, extractEvidence, type Evidence } from "./lib/grounding.js";
+import { claimWarnings, verifyFinancialClaims, extractEvidence, type Evidence, type FinancialClaim } from "./lib/grounding.js";
 import type { AgentStreamEvent, SpanType } from "./streaming-types.js";
 import { isModelTimeout, modelClient, modelErrorStatus } from "./lib/model-client.js";
 import { logger } from "./lib/logger.js";
@@ -58,6 +58,7 @@ export async function* runAgentTurn(params: {
   signal?: AbortSignal;
   advisorContext?: { pool: Pool; tenant: Pick<AdvisorSession, "firmId" | "advisorId" | "advisorName"> };
   onToolEvidence?: (result: SavedToolResult) => void;
+  onFinancialClaims?: (claims: FinancialClaim[]) => void;
 }): AsyncGenerator<AgentStreamEvent> {
   const traceId = params.traceId ?? randomUUID();
   const seenRowIds = new Set<string>();
@@ -461,7 +462,9 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  for (const warning of checkNumericGrounding(finalText, evidence, params.userMessage)) {
+  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage);
+  params.onFinancialClaims?.(financialClaims);
+  for (const warning of claimWarnings(financialClaims)) {
     yield { type: "citation_warning", traceId, ...warning };
   }
 
