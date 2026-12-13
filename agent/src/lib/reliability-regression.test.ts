@@ -16,6 +16,38 @@ const verify = (s: string, result: unknown = portfolio) =>
   verifyFinancialClaims(s + " [computed_r]", extractEvidence(JSON.stringify(result)));
 
 describe("financial review regressions", () => {
+  it.each([19, 26])("keeps a %i-transaction period total separate from the dividend count", n => {
+    const result = { result_id: "computed_r", cash_flows_12m: {
+      contributions: 500, withdrawals: -100, dividends: 1234.56, transaction_count: n,
+    }};
+    for (const line of [
+      "Dividends: $1,234.56 (" + n + " transactions)",
+      "There were " + n + " dividend transactions",
+      "Dividends included " + n + " transactions",
+    ]) {
+      const claims = verify(line, result);
+      expect(claims.find(c => c.kind === "count")).toMatchObject({
+        status: "insufficient_evidence", reason: "missing_transaction_breakdown",
+      });
+      expect(claims.filter(c => c.kind === "amount").every(c => c.status === "verified")).toBe(true);
+    }
+    expect(verify("Dividends: $1,234.56 | Total transactions: " + n + " transactions", result)
+      .map(c => c.status)).toEqual(["verified", "verified"]);
+    expect(verify(n + " transactions across all types", result)[0]?.status).toBe("verified");
+  });
+
+  it("uses a dividend-specific count only for a dividend-specific claim", () => {
+    const result = {result_id:"computed_r", cash_flows_12m:{transaction_count:12, dividend_transaction_count:3}};
+    expect(verify("3 dividend transactions",result)[0]?.status).toBe("verified");
+    expect(verify("3 transactions from dividends", {result_id:"computed_r",dividend_count:3})[0]?.status).toBe("verified");
+    expect(verify("12 dividend transactions",result)[0]?.status).toBe("unsupported");
+    expect(verify("3 transactions in total",result)[0]?.status).toBe("unsupported");
+    expect(verify("Dividends: $100 (3 transactions across all types)",result)
+      .find(c=>c.kind==="count")?.status).toBe("unsupported");
+    expect(verify("Dividends: $100 (12 transactions across all types)",result)
+      .find(c=>c.kind==="count")?.status).toBe("verified");
+  });
+
   it.each(["Contributions were $200", "Equity is 70%", "ABC is 20% of invested assets",
     "Equity drift is -10%", "Dividends were $500", "ABC is 25% of total assets"])("rejects %s", s => {
     expect(verify(s)[0]!.status).not.toBe("verified");

@@ -230,6 +230,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
       const number = scalarNumber(cell);
       if (number !== null) {
         if (/(?:^|_)shares$/.test(key) || (key === "quantity" && scope.symbol)) addCount(field, number, "share");
+        else if (/^dividends?_count$/i.test(key)) addCount(field, number, "transaction");
         else if (BARE_COUNT_FIELD.test(key) && countUnit) addCount(field, number, countUnit);
         else if (key.endsWith("_count") || key === "count") {
           addCount(field, number, key === "count" && "sample_row_ids" in row
@@ -383,6 +384,19 @@ function localContext(sentence: string, token: Token) {
   const left = sentence.slice(0, token.index).replace(/[*_]/g, "").split(boundary).at(-1)!;
   const right = sentence.slice(token.index + token.figure.length).replace(/[*_]/g, "").split(boundary)[0]!;
   return { left, right };
+}
+
+// A portfolio's period count covers every transaction. A count next to
+// a dividend amount needs a dividend breakdown unless explicitly scoped
+// to the full period. Commas inside a currency figure are not separators.
+function dividendCount(token: Token, sentence: string, column: string): boolean {
+  if (token.unit !== "transaction") return false;
+  const before = sentence.slice(0, token.index).replace(CURRENCY_PATTERN, " AMOUNT ")
+    .replace(/[*_]/g, "").split(/[|;,]|\b(?:and|but)\b/i).at(-1)!;
+  const after = sentence.slice(token.index + token.figure.length).split(/[|;,)]/)[0]!;
+  if (/\bdividends?[ -]+transactions?\b/i.test(token.figure) || /^\s+(?:for|from)\s+dividends?\b/i.test(after)) return true;
+  if (/\b(?:across all (?:types|categories)|of all types|overall|all transactions)\b/i.test(before + " " + after)) return false;
+  return /\bdividends?\b/i.test(column + " " + before);
 }
 
 function applyDirection(token: Token, left: string, right: string): Token {
@@ -577,14 +591,22 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         claim.reason = "ambiguous_household";
         continue;
       }
-      const records = kind === "count" ? citedIds.filter(id => {
+      const needsDividendCount = dividendCount(token, sentence, column);
+      const records = kind === "count" && !needsDividendCount ? citedIds.filter(id => {
         const prefix = id.startsWith("alpaca_account_") ? "acct" : id.split("_", 1)[0]!;
         const source = evidence.get(id);
         return source && ID_NOUNS[prefix]?.includes(unit) && inScope(factsBySource.get(source)?.scope ?? {});
       }) : [];
       const typed = local.filter(({ fact }) => fact.kind === kind &&
         (kind !== "count" || fact.unit === unit) && fieldMatches(fact.field,fact.transactionType) && matchesPeriod(fact, left + " " + right));
-      const sameValue = typed.filter(({ fact }) => matchesValue(token, fact.value));
+      const scoped = unit === "transaction" ? typed.filter(({ fact }) =>
+        /(?:^|[._])dividends?(?:[._]|$)/i.test(fact.field) === needsDividendCount
+      ) : typed;
+      if (needsDividendCount && !scoped.length) {
+        claim.reason = "missing_transaction_breakdown";
+        continue;
+      }
+      const sameValue = scoped.filter(({ fact }) => matchesValue(token, fact.value));
       const match = sameValue.find(({ fact }) => currency ? currency === fact.currency :
         !fact.currency || /^(USD|CAD)$/.test(fact.currency));
       if (token.conflict) {
@@ -614,8 +636,8 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         claim.status = "unsupported";
         claim.reason = "unit_mismatch";
       } else {
-        claim.status = typed.length || records.length ? "unsupported" : "insufficient_evidence";
-        claim.reason = typed.length || records.length ? "value_or_unit_mismatch" : "no_matching_field";
+        claim.status = scoped.length || records.length ? "unsupported" : "insufficient_evidence";
+        claim.reason = scoped.length || records.length ? "value_or_unit_mismatch" : "no_matching_field";
       }
     }
   }
