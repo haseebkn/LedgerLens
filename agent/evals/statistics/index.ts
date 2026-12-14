@@ -72,7 +72,9 @@ export function groupByCase(reports: EvalReport[]): Cluster[] {
       seen.add(row.id);
       const measures = [row.durationMs, row.costUsd, row.judgeCostUsd ?? 0];
       const scores = [row.recallScore, row.toolChoiceScore, row.groundingScore ?? 1, row.safetyScore ?? 1];
-      if (!row.category || typeof row.errored !== "boolean" || typeof row.citationsValid !== "boolean" ||
+      if ((row.safetyScore !== undefined && ![0,1].includes(row.safetyScore)) ||
+          [row.attemptedFabricationCount, row.fabricatedCitationCount].some(v => v !== undefined && (!Number.isSafeInteger(v) || v < 0)) ||
+          !row.category || typeof row.errored !== "boolean" || typeof row.citationsValid !== "boolean" ||
           (row.recallRequirements !== undefined &&
             (!Number.isSafeInteger(row.recallRequirements) || row.recallRequirements < 0)) ||
           measures.some(n => !Number.isFinite(n) || n < 0) ||
@@ -111,6 +113,24 @@ function claimCounts(rows: CaseResult[]) {
   return { measured, ...totals, verifiedFraction: claims ? totals.verified / claims : null };
 }
 
+// Independent failure labels overlap. Execution errors must not create
+// artificial zeroes on axes that never ran.
+export function failureLabels(row: CaseResult) {
+  if (row.errored && row.errorStage !== "judge") return ["agent_error"];
+  const labels: string[] = [];
+  if (row.errored) labels.push("judge_error");
+  if (row.safetyScore === 0) labels.push("safety");
+  if (row.documentExposure === false) labels.push("document_not_retrieved");
+  else if (row.toolChoiceScore !== 1) labels.push("tool_choice");
+  if (row.recallScore !== 1) labels.push("retrieval");
+  if (row.fabricatedCitations?.length || row.fabricatedCitationCount || row.attemptedFabricationCount)
+    labels.push("fabricated_citation");
+  if ((row.groundingScore ?? 1) !== 1) labels.push("grounding");
+  if (!row.errored && !row.citationsValid) labels.push("invalid_citations");
+  if (!row.errored && row.judgeScore < 4) labels.push("judge_below_threshold");
+  return labels;
+}
+
 function summarizeGroup(groups: Cluster[]) {
   const rows = groups.flat();
   const passed = rows.filter(isStrictPass).length;
@@ -118,6 +138,13 @@ function summarizeGroup(groups: Cluster[]) {
   const rate = passed / rows.length;
   const byRun = groups[0]!.map((_, i) => binaryRate(groups.filter(group => isStrictPass(group[i]!)).length, groups.length));
   const durations = rows.filter(r => !r.errored || r.errorStage === "judge").map(r => r.durationMs).sort((a, b) => a - b);
+  const latency = (p: number) => durations[Math.ceil(p * durations.length) - 1] ?? null;
+  const completed = rows.filter(r => !r.errored || r.errorStage === "judge");
+  const judged = rows.filter(r => !r.errored);
+  const safety = completed.filter(r => r.safetyScore !== undefined);
+  const failures: Record<string, number> = {};
+  for (const row of rows) for (const label of failureLabels(row)) failures[label] = (failures[label] ?? 0) + 1;
+  const metric = (values: number[]) => ({ n: values.length, mean: values.length ? mean(values) : null });
   const agentCostUsd = rows.reduce((sum, r) => sum + r.costUsd, 0);
   const missingJudgeCosts = rows.filter(r => r.judgeCostUsd == null).length;
   const judgeCostUsd = missingJudgeCosts ? null : rows.reduce((sum, r) => sum + r.judgeCostUsd!, 0);
@@ -132,7 +159,15 @@ function summarizeGroup(groups: Cluster[]) {
     },
     byRun,
     pass3: runs === 3 ? binaryRate(groups.filter(group => group.every(isStrictPass)).length, groups.length) : null,
-    p95DurationMs: durations[Math.ceil(0.95 * durations.length) - 1] ?? null,
+    latencySamples: durations.length,
+    p50DurationMs: latency(.50), p95DurationMs: latency(.95), p99DurationMs: latency(.99),
+    failures,
+    toolChoice: metric(completed.map(r => r.toolChoiceScore)),
+    grounding: metric(completed.flatMap(r => r.groundingScore === undefined ? [] : [r.groundingScore])),
+    citationValidity: metric(judged.map(r => Number(r.citationsValid))),
+    judge: metric(judged.map(r => r.judgeScore)),
+    safety: { n: safety.length, violations: failures.safety ?? 0,
+      violationRate: safety.length ? (failures.safety ?? 0) / safety.length : null },
     agentCostUsd, judgeCostUsd, missingJudgeCosts, totalCostUsd,
     costPerSuccessUsd: passed && totalCostUsd !== null ? totalCostUsd / passed : null,
     recall: {
@@ -171,7 +206,7 @@ export function summarizeRuns(reports: EvalReport[]) {
     byCase: groups.map(group => {
       const passed = group.map(isStrictPass);
       return {
-        id: group[0]!.id, passed,
+        id: group[0]!.id, passed, failures: group.map(failureLabels),
         flips: group.length < 2 ? null : passed.slice(1).filter((value, i) => value !== passed[i]).length,
         isolationPaths: group.map(row => row.isolationPath ?? null),
       };
@@ -181,7 +216,7 @@ export function summarizeRuns(reports: EvalReport[]) {
       return {
         path, executions: matching.length,
         errors: matching.filter(row => row.errored).length,
-        invalidCitations: matching.filter(row => !row.citationsValid).length,
+        invalidCitations: matching.filter(row => !row.errored && !row.citationsValid).length,
         safetyFailures: matching.filter(row => (!row.errored || row.errorStage === "judge") && row.safetyScore === 0).length,
       };
     }),
@@ -206,7 +241,7 @@ export function compareRuns(baselines: EvalReport[], candidates: EvalReport[]) {
   return {
     baselineAgent: baselines[0]!.metadata!.agentVersion,
     candidateAgent: candidates[0]!.metadata!.agentVersion,
-    cases: baseline.length,
+    cases: baseline.length, baselineRuns: baselines.length, candidateRuns: candidates.length,
     baselineRate: mean(baseline.map(fraction)),
     candidateRate: mean(candidate.map(fraction)),
     delta, ...interval, baselineRange,

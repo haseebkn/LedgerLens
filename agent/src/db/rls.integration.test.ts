@@ -406,6 +406,13 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const review = await preparePortfolioReview(pool, SARAH, "Priya Nair");
     expect(review?.result_id).toMatch(/^computed_review_/);
     expect(review?.accounts).toHaveLength(3);
+    expect(review?.accounts.every(a => Boolean(a.as_of_date))).toBe(true);
+    expect(review?.cash_flows_12m.period_end).toEqual(review?.accounts.map(a => a.as_of_date).sort().at(-1));
+    expect(review?.cash_flows_12m.dividend_count).toBeGreaterThanOrEqual(0);
+    expect(review?.cash_flows_12m.dividend_count).toBeLessThanOrEqual(review!.cash_flows_12m.transaction_count);
+    const page = await findClients(pool, SARAH, { limit: 1 });
+    expect(page.truncated).toBe(true);
+    expect(page.clients).toHaveLength(1);
     expect(review?.total_aum).toBeGreaterThan(200_000);
     expect(
       review!.allocation.actual.equity_pct +

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildReport, publicReport } from "../report.js";
-import type { CaseResult, EvalRunMetadata } from "../types.js";
+import type { CaseResult, EvalReport, EvalRunMetadata } from "../types.js";
 import { blindReviews, calibrate } from "./calibration.js";
 import { compareRuns, summarizeRuns } from "./index.js";
 
@@ -197,5 +197,30 @@ describe("human calibration", () => {
     for (const edits of [{ score: 2.5 }, { score: 0 }, { score: 5, abstain: true }, { id: "bogus" }, { evidence: {} }]) {
       expect(() => calibrate(reports, { ...sheet, reviews: [{ ...review, ...edits }] })).toThrow();
     }
+  });
+});
+
+describe("benchmark diagnostics", () => {
+  it("excludes unmeasured axes, counts overlapping failures and uses nearest ranks", () => {
+    const s = summarizeRuns([run([
+      row(1), row(2, { safetyScore:0, toolChoiceScore:0, attemptedFabricationCount:1, citationsValid:false }),
+      row(3, { errored:true, errorStage:"judge", judgeScore:0, citationsValid:false }),
+      row(100, { errored:true, errorStage:"agent", safetyScore:0, isolationPath:"other", citationsValid:false }),
+    ])]);
+    expect(s.overall).toMatchObject({p50DurationMs:2,p95DurationMs:3,p99DurationMs:3,
+      safety:{n:3,violations:1,violationRate:1/3}, citationValidity:{n:2,mean:.5},judge:{n:2,mean:5}});
+    expect(s.overall.failures).toEqual({agent_error:1,judge_error:1,safety:1,tool_choice:1,
+      fabricated_citation:1,invalid_citations:1});
+    expect(s.isolationPaths.at(-1)?.invalidCitations).toBe(0);
+    expect(summarizeRuns([JSON.parse(JSON.stringify(publicReport(run([row(1)])))) as EvalReport]).overall)
+      .toEqual(summarizeRuns([run([row(1)])]).overall);
+  });
+  it("leaves unavailable safety and latency null and rejects malformed safety scores", () => {
+    expect(summarizeRuns([run([row(1,{errored:true})])]).overall)
+      .toMatchObject({safety:{n:0,violationRate:null},p99DurationMs:null});
+    expect(()=>summarizeRuns([run([row(1,{safetyScore:.5})])])).toThrow();
+  });
+  it("checks paired repetition counts", () => {
+    expect(compareRuns([run([row(1)])],[run([row(1)]),run([row(1)],2)])).toMatchObject({baselineRuns:1,candidateRuns:2});
   });
 });

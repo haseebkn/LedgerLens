@@ -122,3 +122,9 @@ describe("financial review regressions", () => {
     expect(extractRowIdsFromToolResult('{"filters":{"row_id":"hh_bad"},"rows":[{"row_id":"hh_a"}]}')).toEqual(["hh_a"]);
   });
 });
+
+it("does not promote partial pages to household totals", () => {
+  const result = {result_id:"computed_r",client_count:2,clients:[{household_id:"hh_a"},{household_id:"hh_b"}]};
+  expect(verify("2 households",result)[0]?.status).toBe("verified");
+  expect(verify("2 households",{...result,truncated:true})[0]?.status).toBe("insufficient_evidence");
+});

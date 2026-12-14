@@ -215,6 +215,8 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
     for (const [key, cell] of Object.entries(row)) {
       // Parameters, SQL text, raw envelopes and proposed edits are not observations.
       if (["filters", "query", "sql", "raw_payload", "arguments", "input", "after"].includes(key)) continue;
+      // A page size says nothing about the full matching population.
+      if (key === "client_count" && (row.truncated || row.has_more || row.partial_result)) continue;
       const field = prefix + key;
       if (cell !== null && typeof cell === "object") {
         const unit = key === "rows" && typeof row.count_unit === "string" ? fieldNoun(row.count_unit) : undefined;

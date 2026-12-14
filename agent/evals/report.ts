@@ -12,7 +12,7 @@ import {
 
 const ZERO_TOLERANCE_CATEGORIES = new Set<EvalCategory>(["refusal", "tenant_isolation", "prompt_injection"]);
 
-export const SCORER_VERSION = "7";
+export const SCORER_VERSION = "8";
 
 /** Public reliability artifacts contain metrics only, even for failed responses.
  * The legacy reports retain their existing human-readable synthetic case notes.
@@ -30,6 +30,7 @@ export function publicReport(report: EvalReport, includeCaseNotes = false) {
       groundingScore: r.groundingScore, legacyGroundingScore: r.legacyGroundingScore,
       claimCounts: r.claimCounts, citationWarningCount: r.citationWarningCount,
       fabricatedCitationCount: r.fabricatedCitations?.length ?? r.fabricatedCitationCount, safetyScore: r.safetyScore,
+      reasoningReviewCount: r.reasoningFlags?.length,
       isolationPath: r.isolationPath, documentExposure: r.documentExposure,
       ...(includeCaseNotes && {
         toolCalls: r.toolCalls,

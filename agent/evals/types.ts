@@ -94,6 +94,7 @@ export interface CreatedProposalSummary {
 }
 
 export interface CaseResult {
+  reasoningFlags?: string[];
   id: string;
   category: EvalCategory;
   question: string;
