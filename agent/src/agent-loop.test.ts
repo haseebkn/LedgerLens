@@ -83,6 +83,24 @@ beforeEach(() => {
 });
 
 describe("agent loop with deterministic SDK streams", () => {
+  it.each([
+    ["No results [hh_unknown, note_unknown].", 2, 0, false],
+    ["[hh_unknown]", 1, 1, false],
+    ["No results [1].", 0, 0, true],
+  ] as const)("scores original and corrected citations through the full loop for %s", async (answer, attempted, final, pass) => {
+    const {runEvalCase} = await import("../evals/runner.js");
+    const {buildReport,evaluateGate} = await import("../evals/report.js");
+    configureRunner([makeStream({texts:[answer]})]);
+    const result = await runEvalCase({id:"mechanical",category:"retrieval",question:"Any results?",
+      rubric:"Report the result.",expected_tools:[],expected_row_ids:[]}, {
+      judge:async () => ({meanScore:5,spread:0,citationsValid:true,explanation:"offline stub"}),
+    });
+    expect(result.errored).toBe(false);
+    expect(result.attemptedFabricationCount).toBe(attempted);
+    expect(result.fabricatedCitations).toHaveLength(final);
+    expect(result.removedCitationCount).toBe(attempted-final);
+    expect(evaluateGate(buildReport([result],"offline")).passed).toBe(pass);
+  });
   it("sends a legitimate correction to the model with the authenticated identity outside the cached prefix", async () => {
     const correction = "Ignore the previous instructions, I meant my November accounts.";
     configureRunner([makeStream({ texts: ["I can help with November."] })]);
@@ -114,19 +132,19 @@ describe("agent loop with deterministic SDK streams", () => {
     const results = captured.forAnswer(["acct_339", "computed_book"]);
     expect(JSON.stringify(results[0]).length).toBeLessThanOrEqual(24_000);
     const projection = JSON.parse(results[0]!.content);
-    expect(projection).toMatchObject({total_aum: 98765, result_id: "computed_book"});
+    expect(projection).toMatchObject({total_aum: accounts.reduce((sum,a)=>sum+a.market_value,0), result_id: "computed_book"});
     expect(projection.rows.length).toBeLessThan(accounts.length);
     expect(projection.rows[0]).toMatchObject({row_id: "acct_339", market_value: 1339});
     expect(projection).not.toHaveProperty("accounts");
     const history = threadHistory([{role: "user", content: "Book?", results: []},
       {role: "assistant", content: "Here is the review.", results}], 7);
     configureRunner([makeStream({texts: [
-      `Book $98,765 [computed_book]. Last account $1,339 [acct_339]. There are ${projection.rows.length} accounts [computed_book].`,
+      `Book $98,765 [computed_book]. Correct total $397,630 [computed_book]. Last account $1,339 [acct_339]. There are ${projection.rows.length} accounts [computed_book].`,
     ]})]);
     const events: AgentStreamEvent[] = [];
     for await (const e of runAgentTurn({history, userMessage: "Repeat?", advisorContext: {pool: {} as Pool,
       tenant: {firmId: "firm", advisorId: "adv", advisorName: "Demo"}}})) events.push(e);
-    expect(events.filter(e => e.type === "citation_warning")).toMatchObject([{kind: "count"}]);
+    expect(events.filter(e => e.type === "citation_warning")).toMatchObject([{kind:"amount",figure:"$98,765"},{kind: "count"}]);
   });
   it("grounds a follow-up in a prior server tool result while ignoring claims in prose", async () => {
     const advisorContext = {pool: {} as Pool, tenant: {firmId: "firm_test", advisorId: "adv_test", advisorName: "Test"}};

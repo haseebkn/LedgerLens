@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
-import { closePool, createPool, withTenantContext } from "./client.js";
+import { closePool, createPool, type TenantContext, withTenantContext } from "./client.js";
 import { saveComputedSnapshot } from "./computed-results.js";
 import { runMigrations } from "./migrate.js";
 import { seedAdvisorBook, type AdvisorBookData } from "./seed.js";
@@ -406,6 +406,13 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const review = await preparePortfolioReview(pool, SARAH, "Priya Nair");
     expect(review?.result_id).toMatch(/^computed_review_/);
     expect(review?.accounts).toHaveLength(3);
+    expect(review?.accounts.every(a => Boolean(a.as_of_date))).toBe(true);
+    expect(review?.cash_flows_12m.period_end).toEqual(review?.accounts.map(a => a.as_of_date).sort().at(-1));
+    expect(review?.cash_flows_12m.dividend_count).toBeGreaterThanOrEqual(0);
+    expect(review?.cash_flows_12m.dividend_count).toBeLessThanOrEqual(review!.cash_flows_12m.transaction_count);
+    const page = await findClients(pool, SARAH, { limit: 1 });
+    expect(page.truncated).toBe(true);
+    expect(page.clients).toHaveLength(1);
     expect(review?.total_aum).toBeGreaterThan(200_000);
     expect(
       review!.allocation.actual.equity_pct +
@@ -540,6 +547,40 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const audit = await listAuditLog(pool, SARAH, 20);
     expect(audit.some((a) => a.auditId === approved.auditEntry.auditId)).toBe(true);
     expect(audit.some((a) => a.auditId === rejected.auditEntry.auditId)).toBe(true);
+  });
+
+  it("creates one task and one audit entry when the owner approves the same proposal concurrently and retries", async () => {
+    const title = `Schedule review ${randomUUID()}`;
+    const { proposalId } = await createProposal(pool, SARAH, {
+      clientId: "hh_chen_family", kind: "create_task", summary: title, after: { title },
+      sources: ["hh_chen_family"], model: "fixture", traceId: randomUUID(),
+    });
+    const approve = (ctx: TenantContext) =>
+      decideProposal(pool, ctx, { proposalId, decision: "approve", actorId: ctx.advisorId });
+    // Check the task by its unique title, so an extra insert with another ID cannot hide behind the audit target.
+    const visible = (ctx: TenantContext) => withTenantContext(pool, ctx, async (client) => ({
+      proposals: (await client.query("SELECT status FROM proposals WHERE proposal_id = $1", [proposalId])).rows,
+      tasks: (await client.query("SELECT task_id, status FROM tasks WHERE title = $1", [title])).rows,
+      audit: (await client.query(
+        "SELECT action, actor_id, target_table, target_id FROM audit_log WHERE proposal_id = $1", [proposalId],
+      )).rows,
+    }), { role: APP_ROLE, readOnly: true });
+
+    await expect(approve(MARCUS)).rejects.toBeInstanceOf(ProposalNotFoundError);
+    expect(await visible(SARAH)).toEqual({ proposals: [{ status: "pending" }], tasks: [], audit: [] });
+    const outcomes = await Promise.allSettled([approve(SARAH), approve(SARAH)]);
+    const successes = outcomes.filter((result) => result.status === "fulfilled");
+    expect(successes).toHaveLength(1);
+    expect(outcomes.find((result) => result.status === "rejected")?.reason).toBeInstanceOf(ProposalConflictError);
+    await expect(approve(SARAH)).rejects.toBeInstanceOf(ProposalConflictError);
+
+    const taskId = successes[0]!.value.auditEntry.targetId;
+    expect(await visible(SARAH)).toEqual({
+      proposals: [{ status: "approved" }],
+      tasks: [{ task_id: taskId, status: "open" }],
+      audit: [{ action: "create_task_approved", actor_id: SARAH.advisorId, target_table: "tasks", target_id: taskId }],
+    });
+    expect(await visible(MARCUS)).toEqual({ proposals: [], tasks: [], audit: [] });
   });
 
   it("keeps competing CRM decisions, edited tasks, and unsent drafts consistent and tenant-scoped", async () => {

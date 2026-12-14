@@ -130,14 +130,16 @@ export async function findClients(
     LIMIT $5
   `;
 
-  const values = [holding, minAum, lastReviewBefore, namePattern, limit];
+  const values = [holding, minAum, lastReviewBefore, namePattern, limit + 1];
   return withTenantContext(
     pool,
     ctx,
     async (client) => {
-      const rows = (await client.query(sql, values)).rows;
+      const matches = (await client.query(sql, values)).rows;
+      const rows = matches.slice(0, limit);
       const payload = {
         filters: { holding, min_aum: minAum, last_review_before: lastReviewBefore, name: params.name ?? null },
+        truncated: matches.length > limit,
         client_count: rows.length,
         clients: rows.map((r) => ({
           row_id: String(r["household_id"]),
@@ -165,7 +167,7 @@ export async function findClients(
         sql: sql.trim(),
         params: values,
         rows: payload.clients as unknown as Record<string, unknown>[],
-        summary: { client_count: payload.client_count, ...payload.filters },
+        summary: { client_count: payload.client_count, truncated: payload.truncated, ...payload.filters },
       });
 
       return { result_id: resultId, ...payload };
@@ -322,6 +324,7 @@ export async function getClientActivity(
           withdrawal_count: withdrawalCount,
           transaction_count: rows.length,
         },
+        transactions_truncated: rows.length > 50,
         transactions: rows.slice(0, 50).map((r) => ({
           row_id: String(r["transaction_id"]),
           transaction_id: String(r["transaction_id"]),
@@ -395,6 +398,7 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
              COALESCE(SUM(CASE WHEN txn_type = 'contribution' THEN amount ELSE 0 END), 0)::double precision AS contributions,
              COALESCE(SUM(CASE WHEN txn_type = 'withdrawal' THEN amount ELSE 0 END), 0)::double precision AS withdrawals,
              COALESCE(SUM(CASE WHEN txn_type = 'dividend' THEN amount ELSE 0 END), 0)::double precision AS dividends,
+             COUNT(*) FILTER (WHERE txn_type = 'dividend') AS dividend_count,
              COUNT(*)::int AS txn_count
            FROM transactions
            CROSS JOIN (
@@ -491,12 +495,16 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
         next_review_date: hh["next_review_date"] ? String(hh["next_review_date"]) : null,
         total_aum: totalAum,
         weighted_ytd_return_pct: weightedYtdPct,
+        weight_basis: "total_aum",
+        drift_unit: "percentage_points",
+        currency: null, // No currency code in the account records.
         custodians,
         accounts: acctRes.rows.map((a) => ({
           row_id: String(a["account_id"]),
           account_id: String(a["account_id"]),
           custodian: String(a["custodian"]),
           account_type: String(a["account_type"]),
+          as_of_date: a["as_of_date"] ?? null,
           market_value: round2(Number(a["market_value"] ?? 0)),
           cash_balance: round2(Number(a["cash_balance"] ?? 0)),
           ytd_return_pct: Number(a["ytd_return_pct"] ?? 0),
@@ -527,6 +535,9 @@ export async function preparePortfolioReview(pool: Pool, ctx: TenantContext, cli
           withdrawals,
           net_flows: round2(contributions + withdrawals),
           dividends: round2(Number(flow["dividends"] ?? 0)),
+          period_end: acctRes.rows.map(a => a["as_of_date"]).filter(Boolean).sort().at(-1) ?? null,
+          transaction_scope: "all transaction types",
+          dividend_count: flow["dividend_count"] == null ? null : Number(flow["dividend_count"]),
           transaction_count: Number(flow["txn_count"] ?? 0),
         },
         recent_meetings: notesRes.rows.map((n) => ({ row_id: String(n["note_id"]), ...n, excerpt: documentExcerpt(n["excerpt"]) })),
@@ -587,17 +598,21 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
   );
 
   const limited = rows.slice(0, 200);
-  const resultId = createResultId("pgquery", { sql: guard.sql, rows: limited });
+  // A full display page may include the SQL guard's implicit LIMIT.
+  const truncated = rows.length >= 200;
+  const resultId = createResultId("pgquery", { sql: guard.sql, rows: limited, truncated });
   await withTenantContext(pool, ctx, (client) => saveComputedSnapshot(client, ctx, resultId, {
     kind: "query",
     sql: guard.sql!,
     rows: limited,
+    summary: { truncated },
   }), { statementTimeoutMs: 5_000 });
 
   const countUnit = countUnitOf(guard.sql!);
   return {
     result_id: resultId,
     rows: limited,
+    truncated,
     // Lets numeric grounding check "36 households" against COUNT(*) AS n.
     ...(countUnit ? { count_unit: countUnit } : {}),
     ...(rows.length === 0 ? { note: "Query returned 0 rows." } : {}),

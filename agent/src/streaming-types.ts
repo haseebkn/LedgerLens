@@ -95,14 +95,14 @@ export interface ProposalCreatedEvent extends TraceMeta {
 }
 
 /**
- * A dollar figure or record count in the final answer that its sentence's
+ * A financial figure or record count in the final answer that its sentence's
  * citations don't support: either nothing is cited, or no cited row/result
  * contains it.
  */
 export interface CitationWarningEvent extends TraceMeta {
   type: "citation_warning";
   figure: string;
-  kind: "amount" | "count";
+  kind: "amount" | "count" | "percentage" | "percentage_point";
   sentence: string;
   reason: "uncited" | "not_in_source";
   citedIds: string[];

@@ -46,12 +46,18 @@ export function addUsage(accumulated: UsageSummary, raw: RawUsage, model: string
   return next;
 }
 
-export function estimateCostUsd(usage: Omit<UsageSummary, "estimatedCostUsd">, model: string): number {
-  if (!hasModelPricing(model)) return 0;
-  const promptTokens = usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
-  const price = model === "claude-haiku-5-5" && promptTokens > 100_000
+/** USD per million tokens, before display rounding. Unknown models have no rate. */
+export function getModelPricing(model: string, promptTokens: number) {
+  if (!hasModelPricing(model)) return undefined;
+  return model === "claude-haiku-5-5" && promptTokens > 100_000
     ? { input: 0.50, output: 2.50, cacheWrite: 0.625, cacheRead: 0.05 }
     : PRICE_PER_MTOK[model]!;
+}
+
+export function estimateCostUsd(usage: Omit<UsageSummary, "estimatedCostUsd">, model: string): number {
+  const promptTokens = usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
+  const price = getModelPricing(model, promptTokens);
+  if (!price) return 0;
   const cost =
     (usage.inputTokens / 1_000_000) * price.input +
     (usage.outputTokens / 1_000_000) * price.output +
