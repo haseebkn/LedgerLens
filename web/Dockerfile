@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:22-slim AS build
+FROM node:25-slim AS build
 WORKDIR /repo
 
 COPY package.json package-lock.json ./
