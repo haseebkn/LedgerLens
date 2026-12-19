@@ -5,7 +5,7 @@ COPY scripts/seed/generate_advisor_book.py scripts/seed/
 COPY tests/fixtures/raw/alpaca/ tests/fixtures/raw/alpaca/
 RUN python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out /book.json
 
-FROM node:22-slim AS build
+FROM node:25-slim AS build
 WORKDIR /repo
 
 # Install from the workspace root so the agent/web workspace link resolves
@@ -23,14 +23,14 @@ RUN npm run build --workspace agent
 # react-dom, scheduler) and both workspace links: 28 top-level packages
 # instead of 12. web/package.json is still copied because npm ci validates
 # the lockfile against every workspace.
-FROM node:22-slim AS deps
+FROM node:25-slim AS deps
 WORKDIR /repo
 COPY package.json package-lock.json ./
 COPY agent/package.json agent/package.json
 COPY web/package.json web/package.json
 RUN npm ci --omit=dev --workspace agent
 
-FROM node:22-slim AS runtime
+FROM node:25-slim AS runtime
 WORKDIR /repo
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
