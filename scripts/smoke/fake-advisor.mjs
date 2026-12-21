@@ -48,6 +48,17 @@ export function advisorChatReply(messages, result, id) {
       stopReason: "end_turn",
     };
   }
+  const tables = "Show the portfolio review for Priya Nair as tables.";
+  const truncated = "Start the portfolio review for Priya Nair and pause.";
+  if (question === tables || question === truncated) {
+    // Exercise the real renderer with an authorized result across stream chunks.
+    return {
+      blocks: [{ type: "text", pieces: [
+        "Port", "folio tables for ", data.household_id, " [", data.result_id, "].  ",
+      ] }],
+      stopReason: question === truncated ? "max_tokens" : "end_turn",
+    };
+  }
   const amount = data.total_aum.toLocaleString("en-US", { style: "currency", currency: "USD" });
   const position = data.holdings.find((holding) => holding.symbol === "MSFT").position_ids[0];
   return {
