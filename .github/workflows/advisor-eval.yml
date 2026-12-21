@@ -74,7 +74,7 @@ jobs:
           python-version: "3.11"
       - name: Generate deterministic synthetic advisor book
         run: python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out .demo/advisor_book/book.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - run: npm ci
