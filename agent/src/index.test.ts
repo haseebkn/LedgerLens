@@ -450,3 +450,29 @@ describe("sign-in and limits (AUTH_MODE=cognito)", () => {
     expect(emptyContent.status).toBe(400);
   });
 });
+
+it.each(["GET","POST"])("sanitizes uncaught %s thread errors",async method=>{
+  const spy=vi.spyOn(console,"error").mockImplementation(()=>{});
+  try {
+    const advisorPool={query:async()=>{throw Error("private-marker")}} as unknown as Pool;
+    const response=await createApp({authMode:"none",advisorPool,limiter:new UsageLimiter({turnsPerHour:1,userTokensPerDay:100,globalTokensPerDay:100})}).request("/api/threads",{method});
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({error:"Internal server error"});
+    expect(spy).not.toHaveBeenCalled();
+  } finally { spy.mockRestore(); }
+});
+
+it("limits approval bodies and prevents caching private API responses",async()=>{
+  const large=await app.request("/api/proposals/prop_a/approve",{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({edits:{address:"x".repeat(140000)}})});
+  expect(large.status).toBe(413);
+  for(const path of ["/api/threads","/api/proposals","/api/audit-log","/api/evals/latest"]){
+    expect((await app.request(path)).headers.get("Cache-Control")).toContain("no-store");
+  }
+});
+it("does not serve global eval results through an unmapped advisor session",async()=>{
+  const target=createApp({authMode:"none",advisorPool:{query:async()=>({rows:[]})} as unknown as Pool,
+    limiter:new UsageLimiter({turnsPerHour:5,userTokensPerDay:30,globalTokensPerDay:100})});
+  expect((await target.request("/api/evals/latest")).status).toBe(403);
+  expect(mocks.getLatestEvalReport).not.toHaveBeenCalled();
+});

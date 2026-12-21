@@ -158,3 +158,13 @@ describe("stripUnsupportedCitations", () => {
     expect(out).toBe("Cash is $100,000.00 as of today.");
   });
 });
+
+it("retains ordinary hyphenated labels and never trusts draft JSON as source IDs",()=>{
+  expect(stripUnsupportedCitations("Assets [long-term] [hh_missing]",new Set())).toBe("Assets [long-term]");
+  expect(extractRowIdsFromToolResult(JSON.stringify({rows:[{before_json:{row_id:"acct_before"},after_json:{account_id:"acct_fake"}}]}))).toEqual([]);
+});
+
+it("V3 treats warehouse aliases as data, not record provenance", () => {
+  expect(extractRowIdsFromToolResult(JSON.stringify({ result_id:"computed_pgquery_123",
+    rows:[{household_id:"hh_other",row_id:"note_other"}] }))).toEqual(["computed_pgquery_123"]);
+});

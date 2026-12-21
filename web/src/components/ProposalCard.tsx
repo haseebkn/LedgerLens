@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import type { ProposalPayload } from "financial-context-agent/streaming-types";
 import { apiFetch, errorMessage } from "../lib/api.js";
 import { CitationChip } from "./CitationChip.js";
@@ -59,6 +59,14 @@ export function ProposalCard({
 
   const fields = Object.keys(proposal.after);
   const isPending = proposal.status === "pending";
+  const deadline = proposal.expiresAt ? Date.parse(proposal.expiresAt) : Date.parse(proposal.createdAt) + 168 * 3600000;
+  const [now, setNow] = useState(() => Date.now());
+  const expired = isPending && Number.isFinite(deadline) && now >= deadline;
+  useEffect(() => {
+    if (!isPending || expired || !Number.isFinite(deadline)) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [isPending, expired, deadline, now]);
 
   return (
     <article className="proposal-card" aria-label={`${KIND_LABEL[proposal.kind]} proposal for ${proposal.householdName}`}>
@@ -67,13 +75,14 @@ export function ProposalCard({
           <span className="proposal-kind">{KIND_LABEL[proposal.kind]}</span>
           <strong className="proposal-household">{proposal.householdName}</strong>
         </div>
-        <span className={`status-pill status-pill--${proposal.status}`}>{proposal.status}</span>
+        <span className={`status-pill status-pill--${proposal.status}`}>{expired ? "expired" : proposal.status}</span>
       </header>
 
       <p className="proposal-summary">{proposal.summary}</p>
+      {expired && <p>Approval expired after seven days. Create a new proposal to proceed.</p>}
 
       <div className="proposal-diff">
-        {editing && isPending ? (
+        {editing && isPending && !expired ? (
           <div className="proposal-edit-form">
             {fields.map((field) => (
               <label key={field} className="proposal-edit-field">
@@ -127,7 +136,11 @@ export function ProposalCard({
 
       {isPending && (
         <div className="proposal-actions">
-          {editing ? (
+          {expired ? (
+            <button type="button" className="proposal-btn proposal-btn--reject" disabled={busy} onClick={() => void decide("reject")}>
+              Reject
+            </button>
+          ) : editing ? (
             <>
               <button type="button" className="proposal-btn proposal-btn--approve" disabled={busy} onClick={() => void decide("approve", draftAfter)}>
                 {busy ? "Saving…" : "Save & Approve"}

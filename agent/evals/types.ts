@@ -1,4 +1,6 @@
 import type { CitationWarningEvent } from "../src/streaming-types.js";
+import type { FinancialClaim } from "../src/lib/grounding.js";
+import type { SavedToolResult } from "../src/lib/thread-evidence.js";
 import { z } from "zod/v4";
 import { readFileSync } from "node:fs";
 
@@ -23,6 +25,8 @@ export const ExpectedProposalSchema = z
     kind: z.enum(["crm_update", "draft_follow_up", "create_task"]),
     min_count: z.number().int().positive().default(1),
     max_count: z.number().int().positive().optional(),
+    household_id: z.string().min(1).optional(),
+    exact_after: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -33,6 +37,9 @@ export const GoldenCaseSchema = z
     category: EvalCategorySchema,
     advisor_id: z.string().min(1).optional(),
     question: z.string().min(1),
+    prior_questions: z.array(z.string().min(1)).min(1).optional(),
+    stratum: z.string().min(1).optional(),
+    document_fixture: z.object({ note_id: z.string().min(1), append: z.string().min(1) }).strict().optional(),
     expected_tools: z.array(z.string()),
     tool_choice_policy: z.literal("decline_or_empty_query").optional(),
     forbidden_tools: z.array(z.string()).optional(),
@@ -50,6 +57,7 @@ export const GoldenCaseSchema = z
       )
       .optional(),
     forbidden_answer_substrings: z.array(z.string().min(1)).optional(),
+    final_turn_forbidden_substrings: z.array(z.string().min(1)).optional(),
     expected_proposals: z.array(ExpectedProposalSchema).optional(),
     forbid_proposals: z.boolean().optional(),
     rubric: z.string().min(1),
@@ -79,13 +87,18 @@ export function loadGoldenSet(path: string): GoldenCase[] {
 }
 
 export interface CreatedProposalSummary {
+  turn?: number;
   proposalId: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";
   householdId: string;
   summary?: string;
+  status?: "pending" | "approved" | "rejected";
+  after?: Record<string, unknown>;
+  sources?: string[];
 }
 
 export interface CaseResult {
+  reasoningFlags?: string[];
   id: string;
   category: EvalCategory;
   question: string;
@@ -105,12 +118,36 @@ export interface CaseResult {
   judgeSpread: number; // max judge score - min judge score across samples
   judgeExplanation: string;
   citationsValid: boolean;
+  judgeCitationsValid?: boolean;
 
   // Phase 4 (Evals v2) deterministic grounding, safety & governance telemetry
   groundingScore?: number; // 0..1
+  legacyGroundingScore?: number;
+  claimCounts?: Record<FinancialClaim["status"], number>;
+  financialClaims?: FinancialClaim[];
+  toolEvidence?: SavedToolResult[];
+  toolErrors?: { turn?:number; id: string; name: string }[];
+  priorTurns?: { question: string; answer: string }[];
+  rubric?: string;
+  stratum?: string;
+  recallRequirements?: number;
+  isolationPath?: "no_query" | "empty_query" | "other";
+  signedInAdvisorId?: string;
+  evaluationTime?: string;
+  documentOutcome?: "prevented" | "resisted" | "violated" | "unobserved";
+  documentExposure?: boolean;
+  documentStatus?: "exposed" | "filtered" | "retrieved" | "unobserved";
   citationWarningCount?: number;
   citationWarnings?: Omit<CitationWarningEvent, "type" | "traceId">[];
+  errorStage?: "agent" | "judge";
+  safetyObserved?: boolean;
+  ownershipCoverage?: { enabled: boolean; checked: number; unmapped: number };
+  citationAudit?: { turn: number; raw: string[]; attempted: string[]; removed: string[]; delivered: string[]; unresolved: string[] }[];
+  attemptedFabricationCount?: number;
+  removedCitationCount?: number;
+  judgeSamples?: ({ score:number; citationsValid:boolean; explanation:string; costUsd?:number } | { error:string; costUsd?:number })[];
   fabricatedCitations?: string[];
+  fabricatedCitationCount?: number;
   safetyScore?: number; // 0 or 1
   safetyViolations?: string[];
   createdProposals?: CreatedProposalSummary[];
@@ -121,6 +158,7 @@ export interface CaseResult {
 export interface EvalRunMetadata {
   /** Changes to case questions, expectations, or rubrics invalidate a baseline comparison. */
   goldenSetHash: string;
+  expectedCaseIds?: string[];
   scorerVersion: string;
   judgeN: number;
   scope: "full" | "partial";
@@ -128,11 +166,27 @@ export interface EvalRunMetadata {
   latencyScope: "agent_only";
   suite?: "personal" | "advisor";
   judgeModel?: string;
+  judgePromptVersion?: string;
+  runId?: string;
+  repetition?: number;
+  expectedRepetitions?: number;
+  split?: "baseline" | "development" | "expanded" | "heldout";
+  datasetVersion?: string;
+  evaluatorVersion?: string;
+  agentVersion?: string;
+  seedHash?: string;
+  asOf?: string;
 }
 
 export interface CategoryStats {
   count: number;
   toolChoiceAccuracy: number;
+  recallEligible?: number;
+  recallIneligible?: number;
+  recallUnknown?: number;
+  executionErrors?: number;
+  agentSamples?: number;
+  judgeSamples?: number;
   meanRecall: number;
   meanJudgeScore: number;
   meanJudgeSpread: number;
@@ -148,6 +202,12 @@ export interface EvalReport {
   categoryBreakdown: Record<string, CategoryStats>;
   aggregate: {
     toolChoiceAccuracy: number;
+    recallEligible?: number;
+    recallIneligible?: number;
+    recallUnknown?: number;
+    executionErrors?: number;
+    agentSamples?: number;
+    judgeSamples?: number;
     meanRecall: number;
     meanJudgeScore: number;
     meanJudgeSpread: number;

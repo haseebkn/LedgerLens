@@ -56,8 +56,8 @@ export async function searchAdvisorNotes(
             n.household_id,
             h.name AS household_name,
             n.meeting_date::text AS doc_date,
-            n.title,
-            n.transcript AS snippet,
+            CASE WHEN n.injection_detected THEN 'Flagged document' ELSE n.title END AS title,
+            CASE WHEN n.injection_detected THEN '[Untrusted instruction omitted]' ELSE n.transcript END AS snippet,
             n.search_tsv,
             n.embedding
           FROM meeting_notes n
@@ -72,8 +72,8 @@ export async function searchAdvisorNotes(
             e.household_id,
             h.name AS household_name,
             e.sent_at::date::text AS doc_date,
-            e.subject AS title,
-            e.body AS snippet,
+            CASE WHEN e.injection_detected THEN 'Flagged document' ELSE e.subject END AS title,
+            CASE WHEN e.injection_detected THEN '[Untrusted instruction omitted]' ELSE e.body END AS snippet,
             e.search_tsv,
             e.embedding
           FROM emails e
@@ -126,7 +126,7 @@ export async function searchAdvisorNotes(
         householdId: r.household_id,
         householdName: r.household_name,
         date: r.doc_date,
-        title: r.title,
+        title: documentExcerpt(r.title),
         snippet: documentExcerpt(r.snippet),
         rrfScore: Number(r.rrf_score),
       }));

@@ -1,10 +1,11 @@
 import { extractCitations } from "../../src/lib/citations.js";
+import type { FinancialClaim } from "../../src/lib/grounding.js";
+import type { CaseResult } from "../types.js";
 
 /**
  * Deterministic Phase 4 grounding scorer.
  *
- * Unlike the LLM judge (which only reads prose), this scorer checks two hard
- * structural invariants on every answer:
+ * Historical scoring rule, retained for side-by-side reporting.
  * 1. Zero fabricated citations: every bracketed `[row_id]` cited in the final
  *    answer must have appeared in `seenRowIds` (tool results or citation events
  *    from the current turn). Any fabricated ID fails grounding (score 0).
@@ -16,6 +17,23 @@ export interface GroundingScoreResult {
   citationPrecision: number;
   citationWarningCount: number;
   fabricatedCitations: string[];
+}
+
+/** A verified claim earns credit once. User input is excluded from both sides.
+ * Missing evidence stays in the denominator. Any fabricated citation fails the case.
+ * Compute the two scores from the same verifier output to isolate the metric change.
+ */
+export function scoreClaims(claims: readonly Pick<FinancialClaim, "status">[], warnings: number, fabricated: boolean) {
+  const claimCounts: NonNullable<CaseResult["claimCounts"]> = {
+    verified: 0, unsupported: 0, insufficient_evidence: 0, user_input: 0,
+  };
+  for (const { status } of claims) claimCounts[status]++;
+  const checked = claims.length - claimCounts.user_input;
+  const legacyGroundingScore = fabricated ? 0 : Math.max(0, 1 - 0.25 * warnings);
+  return {
+    claimCounts, legacyGroundingScore,
+    groundingScore: fabricated ? 0 : checked ? claimCounts.verified / checked : legacyGroundingScore,
+  };
 }
 
 export function scoreGrounding(params: {

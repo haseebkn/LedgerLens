@@ -85,6 +85,7 @@ export interface ProposalPayload {
   model: string;
   traceId: string;
   createdAt: string;
+  expiresAt?: string;
   decidedAt: string | null;
   decidedBy: string | null;
 }
@@ -95,14 +96,14 @@ export interface ProposalCreatedEvent extends TraceMeta {
 }
 
 /**
- * A dollar figure or record count in the final answer that its sentence's
+ * A financial figure or record count in the final answer that its sentence's
  * citations don't support: either nothing is cited, or no cited row/result
  * contains it.
  */
 export interface CitationWarningEvent extends TraceMeta {
   type: "citation_warning";
   figure: string;
-  kind: "amount" | "count";
+  kind: "amount" | "count" | "percentage" | "percentage_point";
   sentence: string;
   reason: "uncited" | "not_in_source";
   citedIds: string[];
@@ -110,7 +111,8 @@ export interface CitationWarningEvent extends TraceMeta {
 
 export interface TextCorrectionEvent extends TraceMeta {
   type: "text_correction";
-  /** Replaces the text streamed so far — issued when citation repair rewrites the answer. */
+  /** Older events without a discriminator were always citation repairs. */
+  correctionType?: "portfolio_render" | "citation_repair" | "repair_and_render";
   text: string;
   reason: string;
 }

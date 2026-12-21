@@ -88,3 +88,15 @@ describe("proposal approval request", () => {
     expect((await approve("{}")).status).toBe(403);
   });
 });
+
+it("rejects unseen proposal sources before database access",async()=>{
+  const connect=vi.fn();
+  const tools=makeAdvisorTools({pool:{connect} as unknown as Pool,tenant:{firmId:"firm",advisorId:"first"},
+    visibleSources:new Set(["note_seen"]),traceId:"source-check",model:"fake"});
+  const task=tools[7];
+  await expect(task.run({
+    client_id:"hh_1",title:"Review",priority:"medium",summary:"Review",
+    sources:["note_seen","note_unseen"],
+  })).rejects.toThrow("visible in this conversation");
+  expect(connect).not.toHaveBeenCalled();
+});

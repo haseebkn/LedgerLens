@@ -18,6 +18,7 @@ export async function resolveAdvisorSession(
   pool: Pool,
   userId: string,
   fallbackAdvisorId: string = process.env.DEFAULT_ADVISOR_ID?.trim() || DEFAULT_ADVISOR_ID,
+  authMode: string = process.env.AUTH_MODE ?? "none",
 ): Promise<AdvisorSession | null> {
   const res = await pool.query<{
     advisor_id: string;
@@ -31,13 +32,14 @@ export async function resolveAdvisorSession(
             f.name AS firm_name, f.is_synthetic
      FROM advisors a
      JOIN firms f ON f.firm_id = a.firm_id
-     WHERE a.auth_subject = $1 OR a.advisor_id = $1
-     LIMIT 1`,
-    [userId],
+     WHERE a.auth_subject = $1 OR ($2::boolean AND f.is_synthetic AND a.advisor_id = $1)
+     LIMIT 2`,
+    [userId, authMode === "none"],
   );
 
+  if (res.rows.length > 1) return null;
   let row = res.rows[0];
-  if (!row && (userId === "local-user" || userId === "demo")) {
+  if (!row && authMode === "none" && (userId === "local-user" || userId === "demo")) {
     const fb = await pool.query<{
       advisor_id: string;
       firm_id: string;
@@ -50,7 +52,7 @@ export async function resolveAdvisorSession(
               f.name AS firm_name, f.is_synthetic
        FROM advisors a
        JOIN firms f ON f.firm_id = a.firm_id
-       WHERE a.advisor_id = $1
+       WHERE a.advisor_id = $1 AND f.is_synthetic
        LIMIT 1`,
       [fallbackAdvisorId],
     );

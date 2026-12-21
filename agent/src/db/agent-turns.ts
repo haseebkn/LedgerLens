@@ -30,9 +30,19 @@ export function getAdvisorTrace(pool: Pool, tenant: TenantContext, traceId: stri
   }, { statementTimeoutMs: 2_000 });
 }
 
-export function getAdvisorMetrics(pool: Pool, tenant: TenantContext, days: number): Promise<AggregateMetrics> {
+type AdvisorMetrics = {
+  [K in keyof AggregateMetrics]: K extends "turns" | "turnsPerDay" | "toolCallDistribution"
+    ? AggregateMetrics[K] : AggregateMetrics[K] | null;
+} & {
+  abortRate: number | null;
+  citationWarningRate: number | null;
+  p50FirstTokenMs: number | null;
+  p95FirstTokenMs: number | null;
+};
+
+export function getAdvisorMetrics(pool: Pool, tenant: TenantContext, days: number): Promise<AdvisorMetrics> {
   return withTenantContext(pool, tenant, async (client) => {
-    const { rows } = await client.query<AggregateMetrics>(`
+    const { rows } = await client.query<AdvisorMetrics>(`
       WITH recent AS (
         SELECT * FROM agent_turns WHERE ${TENANT_FILTER} AND created_at >= now() - ($1::int * interval '1 day')
       ), tools AS (
@@ -44,18 +54,18 @@ export function getAdvisorMetrics(pool: Pool, tenant: TenantContext, days: numbe
         FROM recent GROUP BY 1
       )
       SELECT count(*)::int AS turns,
-        coalesce(avg(iterations), 0)::float8 AS "meanIterations",
-        coalesce(avg(repaired::int), 0)::float8 AS "repairRate",
-        coalesce(avg(errored::int), 0)::float8 AS "errorRate",
-        coalesce(avg((stop_reason = 'client_aborted')::int), 0)::float8 AS "abortRate",
-        coalesce(avg((citation_warnings > 0)::int), 0)::float8 AS "citationWarningRate",
-        coalesce(sum(cost_usd), 0)::float8 AS "totalCostUsd",
-        coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY total_duration_ms), 0) AS "p50DurationMs",
-        coalesce(percentile_cont(0.95) WITHIN GROUP (ORDER BY total_duration_ms), 0) AS "p95DurationMs",
+        avg(iterations)::float8 AS "meanIterations",
+        avg(repaired::int)::float8 AS "repairRate",
+        avg(errored::int)::float8 AS "errorRate",
+        avg((stop_reason = 'client_aborted')::int)::float8 AS "abortRate",
+        avg((citation_warnings > 0)::int)::float8 AS "citationWarningRate",
+        sum(cost_usd)::float8 AS "totalCostUsd",
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY total_duration_ms) AS "p50DurationMs",
+        percentile_cont(0.95) WITHIN GROUP (ORDER BY total_duration_ms) AS "p95DurationMs",
         percentile_cont(0.5) WITHIN GROUP (ORDER BY time_to_first_token_ms) AS "p50FirstTokenMs",
         percentile_cont(0.95) WITHIN GROUP (ORDER BY time_to_first_token_ms) AS "p95FirstTokenMs",
-        coalesce(sum(cache_read_input_tokens)::float8 / nullif(sum(
-          input_tokens + cache_creation_input_tokens + cache_read_input_tokens), 0), 0) AS "cacheHitRate",
+        sum(cache_read_input_tokens)::float8 / nullif(sum(
+          input_tokens + cache_creation_input_tokens + cache_read_input_tokens), 0) AS "cacheHitRate",
         coalesce((SELECT jsonb_agg(tools ORDER BY count DESC, name) FROM tools), '[]'::jsonb) AS "toolCallDistribution",
         coalesce((SELECT jsonb_agg(daily ORDER BY day DESC) FROM daily), '[]'::jsonb) AS "turnsPerDay"
       FROM recent`, [days]);

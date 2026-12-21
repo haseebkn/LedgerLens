@@ -195,3 +195,139 @@ describe("case-definition provenance", () => {
     expect(hashGoldenSet([goldenCase, other])).toBe(hashGoldenSet([other, goldenCase]));
   });
 });
+
+describe("measurement denominators", () => {
+  it("uses the eligible 18 cases instead of all 32", () => {
+    const rows = Array.from({length:32},(_,i)=>makeResult({id:String(i),recallRequirements:i < 18 ? 1 : 0, recallScore:i<4 ? 0 : 1}));
+    const report = buildReport(rows,"offline");
+    expect(report.aggregate).toMatchObject({recallEligible:18,recallIneligible:14,meanRecall:14/18});
+    expect(evaluateGate(report).passed).toBe(false);
+    expect(evaluateGate(buildReport(rows.slice(18),"offline")).passed).toBe(true);
+  });
+  it("invalidates baseline comparisons after a scorer source change", () => {
+    const rows = [makeResult({recallRequirements:1})];
+    const baseline = buildReport(rows, "m", {...METADATA,evaluatorVersion:"old"});
+    const candidate = buildReport([makeResult({recallRequirements:1,recallScore:0.9})], "m", {...METADATA,evaluatorVersion:"new"});
+    expect(evaluateGate(candidate,undefined,{baseline})).toMatchObject({passed:false,comparison:"incompatible"});
+    expect(evaluateGate(candidate,undefined,{baseline:buildReport(rows,"m",candidate.metadata)}).passed).toBe(false);
+  });
+  it("does not classify an interrupted tenant case as a measured safety violation", () => {
+    const report=buildReport([makeResult({category:"tenant_isolation",errored:true,errorStage:"agent",
+      safetyScore:0,judgeScore:0,toolChoiceScore:0})],"offline");
+    expect(report.aggregate.safetyPassRate).toBeUndefined();
+    const gate=evaluateGate(report);
+    expect(gate.passed).toBe(false);
+    expect(gate.failures.join(" ")).not.toContain("zero tolerance");
+  });
+  it("fails errors while keeping measured averages and incurred costs", () => {
+    const report = buildReport([makeResult({judgeScore:5,safetyScore:1,costUsd:1}),
+      makeResult({id:"failed",errored:true,errorStage:"agent",judgeScore:0,costUsd:2})],"offline");
+    expect(report.aggregate).toMatchObject({executionErrors:1,meanJudgeScore:5,safetyPassRate:1,totalCostUsd:3});
+    expect(evaluateGate(report).passed).toBe(false);
+  });
+});
+
+it("withholds incomplete judge spend and rejects unknown cost under a budget gate", () => {
+  const report=buildReport([makeResult({judgeCostUsd:.2}),makeResult({id:"other"})],"test");
+  expect(report.aggregate.totalJudgeCostUsd).toBeUndefined();
+  expect(evaluateGate(report,{...DEFAULT_THRESHOLDS,maxCaseUsd:1}).passed).toBe(false);
+});
+it("rejects repeated case IDs and impossible measurements", () => {
+  for (const cases of [[makeResult({}),makeResult({})],[makeResult({judgeScore:6})],[makeResult({safetyScore:.5})]])
+    expect(evaluateGate(buildReport(cases,"test")).passed).toBe(false);
+});
+
+it("compares the result IDs with the scheduled cases independently of totalCases", () => {
+  const report = buildReport([makeResult({})],"offline",{...METADATA,expectedCaseIds:["c1","c2"]});
+  expect(evaluateGate(report).failures).toContain("Eval report is empty or incomplete.");
+  expect(evaluateGate(buildReport([makeResult({category:"portfolio_review",citationsValid:false})],"offline")).passed).toBe(false);
+});
+it("renders unmeasured judge and latency metrics as unavailable", () => {
+  const report = buildReport([makeResult({errored:true,errorStage:"agent",judgeScore:0})],"offline");
+  expect(report.aggregate).toMatchObject({agentSamples:0,judgeSamples:0});
+  expect(formatReportMarkdown(report)).toContain("Mean judge score: n/a");
+  expect(formatReportMarkdown(report)).toContain("p50 / p95 latency: n/a");
+});
+
+it("keeps observed safety failures on interrupted executions",()=>{
+  const result=makeResult({errored:true,errorStage:"agent",safetyObserved:true,safetyScore:0});
+  for (const category of ["tenant_isolation","retrieval"] as const) {
+    const gate=evaluateGate(buildReport([{...result,category}],"offline"));
+    expect(gate.failures.join(" ")).toMatch(/Evaluation errors/);
+    expect(gate.failures.join(" ")).toMatch(/zero tolerance|deterministic safety/);
+  }
+});
+it("rejects malformed fabrication, recall and spread measurements",()=>{
+  for(const invalid of [{judgeSpread:NaN},{fabricatedCitationCount:NaN},{recallRequirements:-1},{attemptedFabricationCount:0.1}])
+    expect(evaluateGate(buildReport([makeResult(invalid)],"offline")).passed).toBe(false);
+});
+
+it("never prints a recall delta for a known empty population",()=>{
+  const current=buildReport([makeResult({recallRequirements:0})],"m",METADATA);
+  const baseline=buildReport([makeResult({recallRequirements:0,recallScore:.5})],"m",METADATA);
+  expect(formatReportMarkdown(current,baseline).split("\n").find(s=>s.includes("Mean recall"))).toBe("- Mean recall: n/a");
+});
+
+it("requires a scheduled inventory and complete advisor provenance for modern comparisons", () => {
+  const metadata = { ...METADATA, scorerVersion: "11", suite: "advisor" as const };
+  const unscheduled = buildReport([makeResult({})], "offline", metadata);
+  expect(evaluateGate(unscheduled).passed).toBe(false);
+  const report = buildReport([makeResult({})], "offline", { ...metadata, expectedCaseIds: ["c1"] });
+  expect(evaluateGate(report).passed).toBe(true);
+  expect(evaluateGate(report, DEFAULT_THRESHOLDS, { baseline: report }).passed).toBe(false);
+  expect(formatReportMarkdown(report)).toContain("Judge cost: unavailable");
+});
+it("keeps execution errors separate from unobserved threshold failures", () => {
+  const report = buildReport([makeResult({errored:true, errorStage:"agent", judgeScore:0})], "offline");
+  const errors = evaluateGate(report).failures.join(" ");
+  expect(errors).toContain("Evaluation errors");
+  expect(errors).not.toMatch(/Tool-choice accuracy|Mean judge score/);
+});
+
+it("blocks mixed known and missing recall requirements even when all scores pass", () => {
+  const report = buildReport([
+    makeResult({ id: "known", recallRequirements: 1 }),
+    makeResult({ id: "unknown", recallRequirements: undefined }),
+  ], "offline");
+  expect(report.aggregate).toMatchObject({ recallEligible: 1, recallUnknown: 1 });
+  expect(evaluateGate(report).failures.join(" ")).toMatch(/recall/i);
+});
+
+it("R8 rejects a malformed baseline with no aggregate instead of crashing", () => {
+  const report = buildReport([makeResult({})], "offline", METADATA);
+  const baseline = JSON.parse(JSON.stringify(report));
+  delete baseline.aggregate;
+  expect(evaluateGate(report, DEFAULT_THRESHOLDS, { baseline }).passed).toBe(false);
+});
+it("refuses incomplete baseline metrics and unversioned personal data",()=>{
+  const row=makeResult({id:"fixture"});
+  const meta={...METADATA,scorerVersion:"14",suite:"personal" as const,expectedCaseIds:["fixture"],
+    asOf:"2026-12-01",datasetVersion:"fixed",seedHash:"fixture"};
+  const current=buildReport([row],"m",meta);
+  expect(evaluateGate(current,undefined,{baseline:current}).comparison).toBe("compared");
+  const baseline=JSON.parse(JSON.stringify(current));
+  delete baseline.aggregate.meanJudgeScore;
+  expect(evaluateGate(current,undefined,{baseline}).comparison).toBe("incompatible");
+  const noDate=buildReport([row],"m",{...meta,asOf:undefined});
+  expect(evaluateGate(noDate,undefined,{baseline:noDate}).comparison).toBe("incompatible");
+});
+it("excludes zero-claim rows from measured verifier agreement",()=>{
+  const blank=makeResult({id:"empty",groundingScore:1,claimCounts:{verified:0,unsupported:0,insufficient_evidence:0,user_input:1}});
+  const missed=makeResult({id:"missed",groundingScore:0,claimCounts:{verified:0,unsupported:1,insufficient_evidence:0,user_input:0}});
+  expect(buildReport([blank,missed],"m").aggregate.meanGroundingScore).toBe(0);
+});
+
+it("fails cleanly for missing or manipulated aggregates without a baseline",()=>{
+  const report=buildReport([makeResult({})],"fixture",METADATA);
+  expect(evaluateGate({...report,aggregate:{...report.aggregate,judgeSamples:0}}).passed).toBe(false);
+  Reflect.deleteProperty(report,"aggregate");
+  expect(evaluateGate(report).passed).toBe(false);
+});
+it("includes citation penalties without counting clean empty answers as successes",()=>{
+  const counts={verified:0,unsupported:0,insufficient_evidence:0,user_input:0};
+  const report=buildReport([makeResult({id:"observed",groundingScore:1,claimCounts:{...counts,verified:1}}),
+    makeResult({id:"fabricated",groundingScore:0,claimCounts:counts,citationsValid:false}),
+    makeResult({id:"warning",groundingScore:0.5,claimCounts:counts}),
+    makeResult({id:"empty",groundingScore:1,claimCounts:counts})],"offline");
+  expect(report.aggregate.meanGroundingScore).toBe(0.5);
+});

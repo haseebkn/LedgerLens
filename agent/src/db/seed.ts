@@ -143,6 +143,7 @@ export async function seedAdvisorBook(pool: Pool, book: AdvisorBookData): Promis
              account_type, status, cash_balance, market_value, ytd_return_pct, as_of_date
            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
            ON CONFLICT (account_id) DO UPDATE SET
+             status = EXCLUDED.status, account_type = EXCLUDED.account_type, custodian = EXCLUDED.custodian,
              cash_balance = EXCLUDED.cash_balance, market_value = EXCLUDED.market_value,
              ytd_return_pct = EXCLUDED.ytd_return_pct, as_of_date = EXCLUDED.as_of_date`,
           [

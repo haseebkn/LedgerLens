@@ -1,0 +1,315 @@
+// Structured advisor review. Regenerate a table from one explicitly supplied,
+// authorized review. Never edit an answer, copy a nearby citation or run SQL.
+import { createResultId } from "./result-id.js";
+import { recalculatePortfolio } from "./portfolio-arithmetic.js";
+import { z } from "zod/v4";
+import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+
+const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
+const asset = ["equity","fixed_income","cash"] as const;
+const percent = z.number().min(0).max(100);
+const policy = z.object({equity_pct:percent,fixed_income_pct:percent,cash_pct:percent});
+const review = z.object({
+  result_id:z.string().regex(/^computed_review_[a-zA-Z0-9_]+$/),
+  household_id:z.string().regex(/^hh_[a-zA-Z0-9_-]+$/),
+  total_aum:z.number().positive(),
+  allocation:z.object({
+    actual:policy.extend({cash_pct:z.number(),equity_value:z.number(),fixed_income_value:z.number(),cash_value:z.number()}),
+    target:policy,
+    drift_pct:z.object({equity:z.number(),fixed_income:z.number(),cash:z.number()}),
+  }),
+  holdings:z.array(z.object({
+    symbol:z.string().regex(/^[A-Z][A-Z0-9.-]{0,11}$/),market_value:z.number(),
+    cost_basis:z.number(),weight_pct:percent,unrealized_gain:z.number()
+  })).min(1)
+});
+
+export function renderReviewTables(input: unknown, household: string) {
+  const data=review.parse(input);
+  const {actual,target,drift_pct}=data.allocation;
+  const ids=new Set(data.holdings.map(x=>x.symbol));
+  if (data.household_id!==household || ids.size!==data.holdings.length ||
+      Math.abs(asset.reduce((n,a)=>n+actual[a+"_value" as keyof typeof actual],0)-data.total_aum)>0.011 ||
+      Math.abs(asset.reduce((n,a)=>n+target[a+"_pct" as keyof typeof target],0)-100)>0.011)
+    throw new Error("Inconsistent review scope or totals");
+  const source="["+data.result_id+"]";
+  const allocation=["| Asset class | Actual | Target | Drift | Source |","|---|---|---|---|---|"];
+  const holdings=["| Symbol | Market value | Weight (% of total AUM) | Unrealized gain | Source |","|---|---|---|---|---|"];
+  for (const a of asset) {
+    const pct=(a+"_pct") as keyof typeof target;
+    const amount=actual[(a+"_value") as keyof typeof actual];
+    allocation.push("| "+a.replace("_"," ")+" | "+actual[pct].toFixed(2)+"% ("+money(amount)+") | "+
+      target[pct].toFixed(2)+"% | "+drift_pct[a].toFixed(2)+" pp | "+source+" |");
+  }
+  for (const r of data.holdings) holdings.push("| "+r.symbol+" | "+money(r.market_value)+" | "+
+    r.weight_pct.toFixed(2)+"% | "+money(r.unrealized_gain)+" | "+source+" |");
+  const text=allocation.join("\n")+"\n\n"+holdings.join("\n");
+  const claims=verifyFinancialClaims(text,extractEvidence(JSON.stringify(input)));
+  if (claims.length!==12+3*ids.size || claims.some(c=>c.status!=="verified" || c.sourceIds[0]!==data.result_id))
+    throw new Error("Review table failed the evidence check");
+  return {text,claims};
+}
+
+
+// Each directive selects a field, never a model-supplied number. Keep new
+// output separate from the archived prose and verify against the same record.
+export function reviewFact(input:unknown, field:string) {
+  // A missing allocation target prevents a drift calculation but does not
+  // remove evidence for unrelated account balances or actual weights.
+  const data=review.extend({
+    accounts:z.array(z.object({account_id:z.string().min(1)})).min(1),
+    allocation:review.shape.allocation.extend({
+      target:z.object({equity_pct:percent.nullable(),fixed_income_pct:percent.nullable(),cash_pct:percent.nullable()}),
+      drift_pct:z.object({equity:z.number().nullable(),fixed_income:z.number().nullable(),cash:z.number().nullable()}),
+    }),
+    holdings:z.array(review.shape.holdings.element)
+  }).parse(input);
+  if (new Set(data.holdings.map(h=>h.symbol)).size!==data.holdings.length)
+    throw Error("Duplicate holding");
+  if (new Set(data.accounts.map(a=>a.account_id)).size!==data.accounts.length)
+    throw Error("Duplicate account");
+  const {actual,target,drift_pct}=data.allocation;
+  let body:string | undefined;
+  for (const a of asset) {
+    const key=(a+"_pct") as keyof typeof target;
+    const name=a.replace("_"," ");
+    if (field===a+".drift" && drift_pct[a]!==null) body=name+" drift is "+drift_pct[a].toFixed(2)+" pp";
+    if (field===a+".actual") body=name+" actual allocation is "+actual[key].toFixed(2)+"%";
+    if (field===a+".target" && target[key]!==null) body=name+" target is "+target[key].toFixed(2)+"%";
+  }
+  if (field==="cash.value") {
+    const calculated = recalculatePortfolio(input as Record<string,unknown>);
+    const pct = calculated.get("allocation.actual.cash_pct");
+    if (!pct || Math.abs(pct.value-actual.cash_pct)>0.011)
+      throw Error("Inconsistent cash allocation");
+    body="Portfolio cash is "+money(actual.cash_value);
+  }
+  if (field==="cash.account_balance") {
+    const balance=recalculatePortfolio(input as Record<string,unknown>).get("total_cash_balance");
+    if (!balance) throw Error("Incomplete account cash balances");
+    body="Total cash balance is "+money(balance.value);
+  }
+  if (field==="accounts") {
+    body="Portfolio has "+data.accounts.length+" accounts";
+  }
+  for (const h of data.holdings) if (field===h.symbol+".weight")
+    body=h.symbol+" weight is "+h.weight_pct.toFixed(2)+"% of total AUM";
+  if (!body) throw Error("Unknown portfolio fact");
+  return checkedFact(body[0]!.toUpperCase()+body.slice(1),data.result_id,input);
+}
+
+function contributionFact(input:unknown,id:string) {
+  if (id==="contributions") {
+    const activity=z.object({period:z.object({start:z.iso.date(),end:z.iso.date(),end_inclusive:z.literal(false)}),
+      totals:z.object({contributions:z.number().nonnegative()}),result_id:z.string()}).parse(input);
+    const date=new Date(activity.period.start+"T00:00:00Z");
+    const next=new Date(date);
+    next.setUTCMonth(next.getUTCMonth()+1);
+    if (date.getUTCDate()!==1 || next.toISOString().slice(0,10)!==activity.period.end) throw Error("Require a full month");
+    const month=date.toLocaleString("en-US",{month:"long",year:"numeric",timeZone:"UTC"});
+    return checkedFact("Total "+month+" contributions were $"+activity.totals.contributions.toFixed(2),activity.result_id,input);
+  }
+  const {transactions}=z.object({transactions:z.array(z.unknown())}).parse(input);
+  const rows=transactions.filter(r=>(r as {transaction_id?:string})?.transaction_id===id);
+  if (rows.length!==1) throw Error("No unique contribution");
+  const txn=z.object({row_id:z.literal(id),txn_type:z.literal("contribution"),
+    account_type:z.enum(["RRSP","TFSA","RESP","FHSA","RRIF","LIRA","Taxable","Non-registered","Joint","Trust"]),
+    amount:z.number().positive(),txn_date:z.string().regex(/^\d{4}-\d\d-\d\d$/)}).parse(rows[0]);
+  return checkedFact(txn.account_type+" contribution of $"+txn.amount.toFixed(2)+" on "+txn.txn_date,id,input);
+}
+
+function checkedFact(body:string,id:string,input:unknown) {
+  const line=body+" ["+id+"].";
+  const claims=verifyFinancialClaims(line,extractEvidence(JSON.stringify(input)));
+  if (claims.length!==1 || claims[0]!.status!=="verified" || claims[0]!.sourceIds[0]!==id)
+    throw Error("Fact failed the evidence check");
+  return line;
+}
+
+export function missingFact(reason:string) {
+  switch(reason) {
+    case "activity": return "Check the transaction ledger before reporting a contribution from a note.";
+    case "estimate": return "The notes describe a plan. Confirm the budget and time horizon before estimating costs.";
+    case "identity": return "The household match is ambiguous. Please select the intended household.";
+    case "comparison": return "Request a scoped comparison with explicit totals and denominators before reporting a difference or average.";
+    default: return "Financial figure unavailable. Request a fresh result.";
+  }
+}
+
+type ToolRow=Record<string,unknown>;
+const rowObject=(x:unknown):x is ToolRow=>!!x && typeof x==="object" && !Array.isArray(x);
+const householdId=(x:unknown):x is string=>typeof x==="string" && /^hh_[\w-]+$/.test(x);
+type Current={id:string;household:string;record:ToolRow};
+
+// A profile refresh normally evicts a review from extractEvidence. Reuse
+// that result only when both projections expose the same portfolio snapshot.
+function sameProfile(profile:ToolRow,review:ToolRow) {
+  const h=profile.household;
+  if (!rowObject(h) || profile.partial_result || profile.portfolio_projection ||
+      h.total_aum!==review.total_aum || !Array.isArray(profile.accounts) ||
+      !Array.isArray(review.accounts) || profile.accounts.length!==review.accounts.length) return false;
+  const accounts=new Map<string,ToolRow>();
+  for (const row of review.accounts) {
+    if (!rowObject(row) || typeof row.account_id!=="string" || accounts.has(row.account_id)) return false;
+    accounts.set(row.account_id,row);
+  }
+  for (const row of profile.accounts) {
+    if (!rowObject(row) || typeof row.account_id!=="string" || row.status!=="active") return false;
+    const prior=accounts.get(row.account_id);
+    if (!prior || typeof row.as_of_date!=="string" || !Number.isFinite(row.market_value) ||
+        ["as_of_date","custodian","account_type","market_value","cash_balance","ytd_return_pct"]
+          .some(key=>row[key]!==prior[key])) return false;
+    accounts.delete(row.account_id);
+  }
+  const target=rowObject(review.allocation) && review.allocation.target;
+  if (!rowObject(target)) return false;
+  return asset.every(a=>{
+    const value=h["target_"+a+"_pct"];
+    return value===null ? target[a+"_pct"]===null :
+      (typeof value==="number" || (typeof value==="string" && value.trim()!=="")) &&
+      Number(value)===target[a+"_pct"];
+  });
+}
+
+export class TurnReviewTables {
+  private current?: Current;
+  private activity?: Current;
+  private households=new Set<string>();
+  private ambiguous=false;
+  constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
+
+  private noteOwner(row:unknown) {
+    if (!rowObject(row)) return;
+    for (const id of [row.household_id,row.row_id,row.population_household_id,
+      rowObject(row.household) && row.household.household_id]) {
+      if (householdId(id)) this.households.add(id);
+    }
+  }
+
+  observe(name:string,content:string) {
+    const activity=name==="get_client_activity";
+    const profile=name==="get_client_profile";
+    const portfolio=name==="prepare_portfolio_review";
+    const previous=this.current;
+    if (activity || name==="find_clients") this.activity=undefined;
+    if (portfolio || profile || name==="find_clients") this.current=undefined;
+    if (this.ambiguous) return;
+    let record:unknown;
+    try { record=JSON.parse(content); }
+    catch {
+      if (profile) this.activity=undefined;
+      return;
+    }
+    // Inspect structured identity fields only. Never infer identity from
+    // snippets, titles, summaries, or account number substrings.
+    this.noteOwner(record);
+    if (Array.isArray(record)) record.forEach(row=>this.noteOwner(row));
+    if (rowObject(record)) {
+      for (const rows of [record.households,record.clients,record.rows,record.hits]) {
+        if (Array.isArray(rows)) rows.forEach(row=>this.noteOwner(row));
+      }
+      if (record.status==="ambiguous" || (Array.isArray(record.households) && record.households.length>1))
+        this.ambiguous=true;
+      if (record.portfolio_projection===true) this.current=undefined;
+    }
+    if (this.households.size>1 || this.ambiguous) {
+      this.current=this.activity=undefined;
+      this.ambiguous=true;
+      return;
+    }
+    if (!rowObject(record)) return;
+    if (profile) {
+      const id=[record.household_id,record.row_id,rowObject(record.household) && record.household.household_id].find(householdId);
+      if (!id) this.activity=undefined;
+      if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;
+      this.current=previous;
+      // Restore just the reviewed aggregate, never its old nested account,
+      // note or household rows. The freshly read profile owns those IDs.
+      if (this.evidence && !this.evidence.has(previous.id)) {
+        const facts=extractEvidence(JSON.stringify(previous.record)).get(previous.id);
+        if (facts) this.evidence.set(previous.id,facts);
+        else this.current=undefined;
+      }
+      return;
+    }
+    if ((!activity && !portfolio) || !householdId(record.household_id)) return;
+    const {result_id,...payload}=record;
+    if (typeof result_id!=="string" || result_id!==createResultId(activity?"activity":"review",payload) || record.partial_result) return;
+    const result={id:result_id,household:record.household_id,record};
+    if (activity) this.activity=result;
+    else if (Array.isArray(record.accounts) && record.accounts.length &&
+      record.weight_basis==="total_aum" && record.drift_unit==="percentage_points") this.current=result;
+  }
+
+  expand(text: string, complete = true) {
+    const marker = /^Portfolio (tables|fact [\w.-]+) for (hh_[a-zA-Z0-9_-]+) \[(computed_(?:review|activity)_[a-zA-Z0-9_]+)\]$/;
+    const count = text.split(/[\r\n\u2028\u2029]/).filter(line =>
+      /^Portfolio tables for\b/.test(line.replace(lineStart, ""))).length;
+    return text.replace(/^.*$/gm, line => {
+      const command = line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
+      if (!directiveStart.test(command)) return line;
+      const missing = /^Missing fact (activity|estimate|identity|comparison)$/.exec(command);
+      if (missing) return missingFact(missing[1]!);
+      const unavailable = command.startsWith("Portfolio tables")
+        ? "Portfolio tables unavailable. Request a fresh review for a single household."
+        : missingFact("");
+      const matched = marker.exec(command);
+      if (!complete || !matched) return unavailable;
+      const [,what,household,id] = matched;
+      const activity = id!.startsWith("computed_activity_");
+      const current = activity ? this.activity : this.current;
+      if (!current || this.households.size !== 1 || current.household !== household || current.id !== id)
+        return unavailable;
+      try {
+        if (what === "tables") {
+          if (count !== 1 || activity) return unavailable;
+          return "\n" + renderReviewTables(current.record,household!).text + "\n";
+        }
+        const field = what!.slice(5);
+        if (activity) return field === "contributions" || /^txn_\w+$/.test(field)
+          ? contributionFact(current.record,field) : unavailable;
+        return reviewFact(current.record,field);
+      } catch { return unavailable; }
+    });
+  }
+}
+
+// A directive can span arbitrarily many SDK chunks. Release ordinary text
+// as soon as the current line can no longer be a directive. Withhold
+// control lines until the turn has stopped and evidence has been checked.
+const prefixes = ["Portfolio tables for", "Portfolio fact", "Missing fact activity",
+  "Missing fact identity", "Missing fact comparison", "Missing fact estimate"];
+const lineStart = /^[ \t]*(?:[-*+][ \t]+)?/;
+const directiveStart = /^(?:Portfolio (?:tables for|fact)|Missing fact (?:activity|identity|comparison|estimate))\b/;
+
+export class ReviewStream {
+  private pending = "";
+  private mode: "check" | "show" | "hide" = "check";
+
+  push(chunk: string) {
+    let visible = "";
+    for (const part of chunk.split(/([\r\n\u2028\u2029])/)) {
+      if (!part) continue;
+      if (/^[\r\n\u2028\u2029]$/.test(part)) {
+        visible += this.finishLine() + part;
+      } else if (this.mode === "show") {
+        visible += part;
+      } else if (this.mode === "check") {
+        this.pending += part;
+        const start = this.pending.replace(lineStart, "");
+        if (/^[-*+]$/.test(start) || prefixes.some(key => key.startsWith(start))) continue;
+        this.mode = directiveStart.test(start) ? "hide" : "show";
+        if (this.mode === "show") visible += this.pending;
+        this.pending = "";
+      }
+    }
+    return visible;
+  }
+
+  finishLine() {
+    const rest = directiveStart.test(this.pending.replace(lineStart, "")) ? "" : this.pending;
+    this.pending = "";
+    this.mode = "check";
+    return rest;
+  }
+}

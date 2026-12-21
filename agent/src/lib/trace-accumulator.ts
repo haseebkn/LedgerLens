@@ -14,6 +14,7 @@ export function buildTraceRecord(events: AgentStreamEvent[], question: string, m
   let stopReason = "unknown";
   let iterations = 0;
   let repaired = false;
+  let portfolioRendered = false;
   let errored = false;
   let errorMessage: string | null = null;
   let clientAborted = false;
@@ -57,12 +58,12 @@ export function buildTraceRecord(events: AgentStreamEvent[], question: string, m
         citationWarnings++;
         break;
       case "text_correction":
-        repaired = true;
-        // citations_valid tracks whether the ORIGINAL streamed answer had a
-        // valid citation set, not whether the post-repair text does — a
-        // text_correction only ever fires because validateCitations()
-        // found an unsupported citation in that original answer.
-        citationsValid = false;
+        if (event.correctionType === "portfolio_render" || event.correctionType === "repair_and_render")
+          portfolioRendered = true;
+        if (event.correctionType !== "portfolio_render") {
+          repaired = true;
+          citationsValid = false;
+        }
         break;
       case "error":
         if (event.fatal) {
@@ -105,6 +106,7 @@ export function buildTraceRecord(events: AgentStreamEvent[], question: string, m
     stop_reason: stopReason,
     iterations,
     repaired,
+    portfolio_rendered: portfolioRendered,
     errored,
     error_message: errorMessage,
     citations_valid: citationsValid,

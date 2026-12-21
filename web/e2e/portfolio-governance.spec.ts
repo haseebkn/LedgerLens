@@ -32,6 +32,17 @@ test("search MSFT households, review Priya's portfolio, and reopen its evidence"
   await drawer.getByRole("button", { name: "Close source" }).click();
 
   await page.getByRole("textbox", { name: "Message" }).fill("What was that same portfolio total?");
+  const frames = await sendAndCapture(page);
+  const eventTypes = frames.split("\n").filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6)).type);
+  expect(eventTypes).toContain("done");
+  for (const unexpected of ["tool_call", "citation_warning", "error"]) expect(eventTypes).not.toContain(unexpected);
+  await expect(page.getByRole("log")).toContainText(`The previous review total was ${total.toLocaleString("en-US", { style: "currency", currency: "USD" })}`);
+  await expect(reviewCitation).toHaveCount(2);
+  expect(await reviewCitation.last().getAttribute("title")).toBe(reviewId);
+});
+
+async function sendAndCapture(page: Page) {
   // Chromium keeps no body for a response the page reads as a stream, so
   // response.text() on /api/chat fails ("No data found for resource").
   // Fetch this one turn through the route instead: the test keeps the
@@ -50,15 +61,50 @@ test("search MSFT households, review Priya's portfolio, and reopen its evidence"
     }
   }, { times: 1 });
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const frames = await followup;
-  const eventTypes = frames.split("\n").filter((line) => line.startsWith("data: "))
-    .map((line) => JSON.parse(line.slice(6)).type);
-  expect(eventTypes).toContain("done");
-  for (const unexpected of ["tool_call", "citation_warning", "error"]) expect(eventTypes).not.toContain(unexpected);
-  await expect(page.getByRole("log")).toContainText(`The previous review total was ${total.toLocaleString("en-US", { style: "currency", currency: "USD" })}`);
-  await expect(reviewCitation).toHaveCount(2);
-  expect(await reviewCitation.last().getAttribute("title")).toBe(reviewId);
-});
+  return followup;
+}
+
+for (const interrupted of [false, true]) {
+  test(`portfolio tables survive the stream and reload (${interrupted ? "interrupted" : "complete"})`, async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await page.getByRole("textbox", { name: "Message" }).fill(interrupted
+      ? "Start the portfolio review for Priya Nair and pause."
+      : "Show the portfolio review for Priya Nair as tables.");
+
+    const body = await sendAndCapture(page);
+    const events = body.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+    const deltas = events.filter(event => event.type === "text_delta").map(event => event.text).join("");
+    expect(deltas.trim()).toBe("");
+    const corrections = events.filter(event => event.type === "text_correction");
+    expect(corrections).toHaveLength(1);
+    expect(corrections[0]).toMatchObject({ correctionType: "portfolio_render" });
+    expect(corrections[0].text).not.toContain("Portfolio tables for");
+    expect(events.find(event => event.type === "done")).toMatchObject({ repaired: false });
+    expect(events.filter(event => ["error", "citation_warning"].includes(event.type))).toEqual([]);
+
+    const log = page.getByRole("log");
+    const tables = log.getByRole("table");
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      if (interrupted) {
+        await expect(log).toContainText("Portfolio tables unavailable.");
+        await expect(tables).toHaveCount(0);
+      } else {
+        await expect(tables).toHaveCount(2);
+        await expect(tables.first().getByRole("columnheader", { name: "Drift" })).toBeVisible();
+        await expect(tables.last().getByRole("columnheader", { name: "Weight (% of total AUM)" })).toBeVisible();
+        await expect(tables.last().getByRole("cell", { name: "MSFT", exact: true })).toBeVisible();
+      }
+      await expect(log).not.toContainText("Portfolio tables for");
+      await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
+    }
+    if (!interrupted) {
+      await tables.last().getByRole("button", { name: /Open Computed source computed_review_/ }).first().click();
+      await expect(page.getByRole("dialog")).toContainText("Priya Nair");
+    }
+  });
+}
 
 async function upload(page: Page, name: string, content: string) {
   const isEmail = name.endsWith(".eml");

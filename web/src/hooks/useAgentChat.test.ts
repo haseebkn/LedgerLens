@@ -76,6 +76,18 @@ describe("useAgentChat", () => {
     expect(result.current.messages[1]?.content).toBe("You spent $4.33.");
   });
 
+  it("keeps a rendered portfolio answer with its source through completion", async () => {
+    const text="Review\n\n| Symbol | Weight | Source |\n|---|---|---|\n| KLM | 50% | [computed_review_abc] |";
+    const streamFn: StreamFn = () => fakeStream([
+      {type:"text_delta",traceId:"t1",text:"Review\n"},
+      {type:"text_correction",traceId:"t1",text,correctionType:"portfolio_render",reason:"Resolved portfolio"},
+      {type:"citation",traceId:"t1",rowId:"computed_review_abc",source:"computed"}, DONE_EVENT
+    ]);
+    const {result}=renderHook(()=>useAgentChat(streamFn));
+    await act(async()=>{await result.current.send("Show the portfolio")});
+    expect(result.current.messages[1]?.content).toBe(text);
+  });
+
   it("replaces content entirely on text_correction", async () => {
     const streamFn: StreamFn = () =>
       fakeStream([
@@ -358,4 +370,17 @@ describe("bounded chat history", () => {
       expect(new TextEncoder().encode(JSON.stringify({ message: content, history })).byteLength).toBeLessThanOrEqual(128 * 1024);
     }
   });
+});
+
+it("reuses the same key after an interrupted stream and rotates it after completion",async()=>{
+  const ids:(string|undefined)[]=[];
+  const stream:StreamFn=(_message,_history,_signal,key)=>{
+    ids.push(key);
+    return fakeStream(ids.length===1?[]:[DONE_EVENT]);
+  };
+  const {result}=renderHook(()=>useAgentChat(stream));
+  for(let i=0;i<3;i++)await act(async()=>{await result.current.send("Review this");});
+  expect(ids[0]).toBeTruthy();
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).not.toBe(ids[1]);
 });

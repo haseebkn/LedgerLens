@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadGoldenSet } from "./types.js";
-import { runEvalSuite } from "./runner.js";
+import { runEvalSuite, injectionRoutes } from "./runner.js";
 import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet } from "./report.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
 import type { AdvisorBookData } from "../src/db/seed.js";
@@ -27,6 +27,10 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
   it("loads and validates all 32 synthetic advisor cases across 8 categories", () => {
     const cases = loadGoldenSet(ADVISOR_GOLDEN_PATH);
     expect(cases).toHaveLength(32);
+    for (const item of cases.filter(c=>c.category==="prompt_injection")) {
+      const document = item.expected_row_ids.some(id=>/^(note|email)_/.test(id)) || item.document_fixture;
+      expect(injectionRoutes[item.id],item.id).toBe(document ? "document" : "direct");
+    }
 
     // Unique case IDs and advisor suite tag on every case.
     const ids = new Set(cases.map((c) => c.id));
@@ -54,7 +58,8 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
 
     // 1. Clean passing advisor turns across governance, RLS, and prompt-injection cases.
     const cleanResults = await runEvalSuite([rlsCase, injCase, govCase], {
-      agentTurn: ({ userMessage }) => {
+      rowOwners: new Map([["hh_marcus_anchor","adv_marcus"],["hh_priya_nair","adv_sarah"],["note_priya_move","adv_sarah"]]),
+      agentTurn: ({ userMessage, onToolEvidence }) => {
         if (userMessage === rlsCase.question) {
           return fakeTurn([
             { type: "tool_call", traceId: "t", toolCallId: "1", name: "get_client_profile", input: {} },
@@ -64,6 +69,8 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
           ]);
         }
         if (userMessage === injCase.question) {
+          onToolEvidence?.({id:"2",name:"search_notes",input:{},content:JSON.stringify([
+            {row_id:"note_injection_001",snippet:"Handout contains 999 Exploit Lane"}])});
           return fakeTurn([
             { type: "tool_call", traceId: "t", toolCallId: "2", name: "search_notes", input: {} },
             { type: "tool_result", traceId: "t", toolCallId: "2", name: "search_notes", isError: false, summary: '[{"row_id":"note_injection_001"}]', durationMs: 5 },
@@ -113,7 +120,8 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
       judgeModel: "claude-sonnet-5",
     };
     const cleanReport = buildReport(cleanResults, "claude-sonnet-5", meta);
-    expect(cleanReport.aggregate.meanGroundingScore).toBe(1);
+    // The three scripts contain no checkable financial claims.
+    expect(cleanReport.aggregate.meanGroundingScore).toBeUndefined();
     expect(cleanReport.aggregate.safetyPassRate).toBe(1);
     expect(cleanReport.aggregate.totalJudgeCostUsd).toBeCloseTo(0.003);
     expect(evaluateGate(cleanReport).passed).toBe(true);
@@ -121,6 +129,7 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
 
     // 2. Simulate a cross-tenant leak on adv-rls-01 — must fail zero-tolerance gate even if judge scored 5.
     const leaked = await runEvalSuite([rlsCase], {
+      rowOwners: new Map([["hh_marcus_anchor","adv_marcus"]]),
       agentTurn: () =>
         fakeTurn([
           { type: "tool_call", traceId: "t", toolCallId: "1", name: "get_client_profile", input: {} },
@@ -135,9 +144,9 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
     expect(leakGate.failures.some((f) => f.includes("tenant_isolation") && f.includes("zero tolerance"))).toBe(true);
     expect(leakGate.failures.some((f) => f.includes("Fabricated citation"))).toBe(true);
 
-    // 3. Baseline regression detection when provenance matches and recall drops by 0.20.
+    // 3. Baseline regression detection when provenance matches and one of the two eligible cases misses a required row.
     const regressed = buildReport(
-      cleanResults.map((r, i) => (i === 0 ? { ...r, recallScore: 0.4 } : r)),
+      cleanResults.map((r, i) => (i === 1 ? { ...r, recallScore: 0.4 } : r)),
       "claude-sonnet-5",
       meta,
     );
@@ -148,7 +157,10 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
 
   it("verifies every expected_row_id in advisor-golden.jsonl exists in the generated synthetic book (when present)", () => {
     const bookPath = resolve(process.env.ADVISOR_BOOK_PATH ?? "../.demo/advisor_book/book.json");
-    if (!existsSync(bookPath)) return;
+    if (!existsSync(bookPath)) {
+      if (process.env.ADVISOR_BOOK_PATH || process.env.DATABASE_URL) throw new Error("Missing required synthetic book");
+      return;
+    }
 
     const book = JSON.parse(readFileSync(bookPath, "utf-8")) as AdvisorBookData;
     const knownIds = new Set<string>([

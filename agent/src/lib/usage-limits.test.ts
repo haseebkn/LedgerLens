@@ -38,3 +38,14 @@ describe("UsageLimiter", () => {
     expect(l.begin("u1", T0 + 60 * 60_000 + 1).allowed).toBe(true);
   });
 });
+
+it("refunds only the rejected reservation once even with simultaneous turns",()=>{
+  const limiter=new UsageLimiter({...limits,turnsPerHour:2});
+  const first=limiter.begin("a",T0);
+  limiter.begin("a",T0);
+  if(!first.allowed)throw Error("missing reservation");
+  first.cancelBeforeStart();
+  first.cancelBeforeStart();
+  expect(limiter.begin("a",T0).allowed).toBe(true);
+  expect(limiter.begin("a",T0).allowed).toBe(false);
+});

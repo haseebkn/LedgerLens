@@ -5,6 +5,7 @@ import { env } from "./config.js";
 import { tools } from "./tools/index.js";
 import { makeAdvisorTools } from "./tools/advisor-tools.js";
 import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
+import { ReviewStream, TurnReviewTables } from "./lib/review-tables.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
 import { buildRequestContext } from "./lib/request-context.js";
 import type { Pool } from "pg";
@@ -16,7 +17,7 @@ import {
   validateCitations,
 } from "./lib/citations.js";
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
-import { checkNumericGrounding, extractEvidence, type Evidence } from "./lib/grounding.js";
+import { claimWarnings, verifyFinancialClaims, extractEvidence, type Evidence, type FinancialClaim } from "./lib/grounding.js";
 import type { AgentStreamEvent, SpanType } from "./streaming-types.js";
 import { isModelTimeout, modelClient, modelErrorStatus } from "./lib/model-client.js";
 import { logger } from "./lib/logger.js";
@@ -58,14 +59,19 @@ export async function* runAgentTurn(params: {
   signal?: AbortSignal;
   advisorContext?: { pool: Pool; tenant: Pick<AdvisorSession, "firmId" | "advisorId" | "advisorName"> };
   onToolEvidence?: (result: SavedToolResult) => void;
+  onDraftCitations?: (ids: string[]) => void;
+  onFinancialClaims?: (claims: FinancialClaim[]) => void;
 }): AsyncGenerator<AgentStreamEvent> {
   const traceId = params.traceId ?? randomUUID();
   const seenRowIds = new Set<string>();
   const evidence: Evidence = new Map();
+  const tables = params.advisorContext ? new TurnReviewTables(evidence) : undefined;
+  const preview = tables ? new ReviewStream() : undefined;
   let usage = emptyUsage();
   const toolNameById = new Map<string, string>();
   const pendingToolIds = new Map<string, string[]>();
   const toolTimings = new Map<string, { startedAtUnixMs: number; durationMs: number }>();
+  const emittedProposalIds = new Set<string>();
   const pendingProposals: ProposalRecord[] = [];
 
   const deadline = AbortSignal.timeout(env.AGENT_TURN_TIMEOUT_MS ?? 90_000);
@@ -92,7 +98,12 @@ export async function* runAgentTurn(params: {
         tenant: params.advisorContext.tenant,
         traceId,
         model: toolModel,
-        onProposalCreated: (p) => pendingProposals.push(p),
+        visibleSources: seenRowIds,
+        onProposalCreated: (p) => {
+          if (emittedProposalIds.has(p.proposalId)) return;
+          emittedProposalIds.add(p.proposalId);
+          pendingProposals.push(p);
+        },
       })
     : tools;
 
@@ -201,18 +212,24 @@ export async function* runAgentTurn(params: {
                   // still records when its first token arrived.
                   if (spanState.current) spanState.current.timeToFirstTokenMs = spanFirstTokenMs;
                 }
-                if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-                if (!emittedText && textSegments.length > 0) {
-                  yield { type: "text_delta", traceId, text: "\n\n" };
-                } else if (pendingBlockSeparator) {
-                  yield { type: "text_delta", traceId, text: "\n" };
-                }
+                const separator = !emittedText && textSegments.length > 0 ? "\n\n" : pendingBlockSeparator ? "\n" : "";
                 pendingBlockSeparator = false;
                 emittedText = true;
-                yield { type: "text_delta", traceId, text: delta };
+                for (const chunk of [separator, delta]) {
+                  if (!chunk) continue;
+                  const visible = preview ? preview.push(chunk) : chunk;
+                  if (!visible) continue;
+                  firstTokenMs ??= Date.now() - startedAt;
+                  yield { type: "text_delta", traceId, text: visible };
+                }
               }
             }
             finalMessage = await stream.finalMessage();
+            const rest = preview?.finishLine();
+            if (rest) {
+              firstTokenMs ??= Date.now() - startedAt;
+              yield { type: "text_delta", traceId, text: rest };
+            }
           } finally {
             signal.removeEventListener("abort", abortStream);
           }
@@ -282,9 +299,13 @@ export async function* runAgentTurn(params: {
                   for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
                   extractEvidence(text, evidence);
                   const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
+                  if (call) tables?.observe(call.name,text);
                   if (call) params.onToolEvidence?.({ id: call.id, name: call.name, input: call.input, content: text });
                 }
-                if (block.is_error) batchHadError = true;
+                if (block.is_error) {
+                  batchHadError = true;
+                  tables?.observe(toolNameById.get(block.tool_use_id ?? "") ?? "", "");
+                }
 
                 yield {
                   type: "tool_result",
@@ -409,43 +430,35 @@ export async function* runAgentTurn(params: {
     return;
   }
 
-  // Citation validation — single repair pass, not a second agentic turn.
-  // IMPORTANT: the original (unrepaired) text was already streamed live to
-  // the caller as text_delta events above, before validation could run —
-  // that's the cost of streaming immediately rather than buffering the
-  // whole answer. If repair changes the text, a text_correction event tells
-  // the caller to replace what it already rendered, rather than silently
-  // disagreeing with what the user already saw.
+  // Audit the model's original IDs before stripping any, including IDs
+  // withheld from the visible preview. Never emit a partially repaired
+  // answer containing control lines, even between two corrections.
   const validation = validateCitations(finalText, seenRowIds);
+  params.onDraftCitations?.(validation.citedIds);
   let repaired = false;
   if (!validation.valid) {
-    const citationSpanId = randomUUID();
-    const citationSpanStart = Date.now();
-    yield { type: "span_start", traceId, spanId: citationSpanId, spanType: "citation_validation", startedAtUnixMs: citationSpanStart };
-
-    // Deterministic, subtractive repair — no second model call. See
-    // stripUnsupportedCitations() for why the previous LLM rewrite was
-    // removed: asked to "remove unsupported citations" with an empty allowed
-    // list, it rewrote correct answers into false denials.
-    const strippedText = stripUnsupportedCitations(finalText, seenRowIds);
-    if (strippedText.trim() && strippedText !== finalText) {
-      finalText = strippedText;
+    const spanId = randomUUID();
+    const start = Date.now();
+    yield { type: "span_start", traceId, spanId, spanType: "citation_validation", startedAtUnixMs: start };
+    const stripped = stripUnsupportedCitations(finalText, seenRowIds);
+    if (stripped.trim() && stripped !== finalText) {
+      finalText = stripped;
       repaired = true;
-      yield {
-        type: "text_correction",
-        traceId,
-        text: finalText,
-        reason: `Removed unsupported citation(s): ${validation.unsupportedIds.join(", ")}`,
-      };
     }
+    yield { type: "span_end", traceId, spanId, spanType: "citation_validation",
+      durationMs: Date.now() - start, isError: !repaired };
+  }
 
+  const expanded = tables?.expand(finalText, finalStopReason === "end_turn") ?? finalText;
+  const rendered = expanded !== finalText;
+  if (rendered || repaired) {
+    finalText = expanded;
+    firstTokenMs ??= Date.now() - startedAt;
     yield {
-      type: "span_end",
-      traceId,
-      spanId: citationSpanId,
-      spanType: "citation_validation",
-      durationMs: Date.now() - citationSpanStart,
-      isError: !repaired,
+      type: "text_correction", traceId, text: finalText,
+      correctionType: repaired ? (rendered ? "repair_and_render" : "citation_repair") : "portfolio_render",
+      reason: repaired ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
+        : "Resolved the current portfolio evidence.",
     };
   }
 
@@ -461,7 +474,9 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  for (const warning of checkNumericGrounding(finalText, evidence, params.userMessage)) {
+  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage);
+  params.onFinancialClaims?.(financialClaims);
+  for (const warning of claimWarnings(financialClaims)) {
     yield { type: "citation_warning", traceId, ...warning };
   }
 

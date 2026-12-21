@@ -100,8 +100,27 @@ export function beginThreadTurn(pool: Pool, tenant: TenantContext, id: string, t
       // A follow-up should request the tool again if the source drawer can no longer open its snapshot.
       const ids = [...new Set([...computed.values()].flat())];
       const live = await liveComputedResultIds(client, tenant, ids);
-      for (const message of previous) {
-        message.results = message.results.filter(r => (computed.get(r) ?? []).every(id => live.has(id)));
+      // An expired portfolio must not make an older profile current again.
+      // Walk backwards so later fresh evidence remains available. Drop an
+      // overlapping lookup as a unit rather than changing its list totals.
+      const stale = new Set<string>();
+      let unknownOwner = false;
+      for (const message of [...previous].reverse()) {
+        const retained: SavedToolResult[] = [];
+        for (const r of [...message.results].reverse()) {
+          const missing = (computed.get(r) ?? []).filter(id => !live.has(id));
+          const portfolio = r.name === "prepare_portfolio_review" || missing.some(id=>id.startsWith("computed_review_"));
+          if (portfolio || r.name === "get_client_profile" || r.name === "find_clients") {
+            const owners = extractRowIdsFromToolResult(r.content).filter(id => id.startsWith("hh_"));
+            if (portfolio && missing.length) {
+              if (!owners.length) unknownOwner = true;
+              owners.forEach(id => stale.add(id));
+            }
+            if (unknownOwner || (stale.size && (!owners.length || owners.some(id => stale.has(id))))) continue;
+          }
+          if (!missing.length) retained.push(r);
+        }
+        message.results = retained.reverse();
       }
     }
     return threadHistory(previous, messageLength);

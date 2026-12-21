@@ -31,6 +31,11 @@ export async function runMigrations(pool: Pool, migrationsDir: string = DEFAULT_
     try {
       await client.query("BEGIN");
       await client.query(sql);
+      // Run the ownership check before recording each FK migration so a bad
+      // legacy row rolls back the DDL. 014 also covers already-upgraded installs.
+      if (file === "011_owner_keys.sql" || file === "013_extended_owners.sql") {
+        await client.query(readFileSync(join(DEFAULT_MIGRATIONS_DIR, "014_validate_owners.sql"), "utf8"));
+      }
       await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [file]);
       await client.query("COMMIT");
       newlyApplied.push(file);

@@ -69,3 +69,22 @@ describe("countUnitOf for the monthly position history view", () => {
     expect(countUnitOf("SELECT COUNT(*) AS n FROM v_positions")).toBe("position");
   });
 });
+
+it("withholds population units from limited, grouped and compounded queries",async()=>{
+  const {countUnitOf}=await import("./queries.js");
+  for(const sql of ["SELECT account_id FROM v_accounts LIMIT 5","SELECT count(*) FROM v_accounts a, v_accounts b",
+    "SELECT count(*) FROM v_accounts GROUP BY household_id","SELECT count(*) FILTER (WHERE amount>0) FROM v_transactions",
+    "SELECT * FROM v_accounts UNION ALL SELECT * FROM v_accounts"])expect(countUnitOf(sql)).toBeUndefined();
+});
+
+it("requests one additional row for complete-page detection and preserves explicit limits",async()=>{
+  const {guardPgSql}=await import("./sql-guard-pg.js");
+  expect(guardPgSql("SELECT account_id FROM v_accounts",true).sql).toMatch(/LIMIT 201$/);
+  expect(guardPgSql("SELECT account_id FROM v_accounts LIMIT 5",true).sql).toMatch(/LIMIT 5$/);
+});
+it("allows reporting primitives but rejects runtime functions and free text",()=>{
+  expect(guardPgSql("SELECT MAX(market_value) FROM v_accounts").ok).toBe(true);
+  for(const q of ["SELECT version() FROM v_accounts","SELECT json_agg(body) FROM v_emails",
+    "SELECT title FROM v_meeting_notes","SELECT array_agg(name) FROM v_households"])
+    expect(guardPgSql(q).ok).toBe(false);
+});

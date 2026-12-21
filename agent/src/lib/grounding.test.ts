@@ -117,8 +117,8 @@ describe("count grounding", () => {
     ]);
   });
 
-  it("ignores zero counts and numbers that aren't record counts", () => {
-    expect(checkNumericGrounding("There were 0 transactions. It took 3 days and 2 calls.", evidence())).toEqual([]);
+  it("checks zero counts and ignores numbers that aren't record counts", () => {
+    expect(checkNumericGrounding("There were 0 transactions. It took 3 days and 2 calls.", evidence())).toHaveLength(1);
   });
 
   it("tags dollar warnings as amounts", () => {
@@ -312,14 +312,17 @@ describe("count phrases from PR #30 review", () => {
 describe("claims from the first live advisor evaluation", () => {
   const review = extractEvidence(JSON.stringify({
     result_id: "computed_review_878dc4075c3122fd",
-    accounts: [{ row_id: "acct_0001", market_value: 278734.96, cash_balance: 37401.16, ytd_return_pct: 10.02 }],
-    allocation: { actual: { equity_value: 205499.70 }, drift_pct: { equity: -32.98 } },
+    accounts: [
+      { row_id: "acct_0001", account_type:"RRSP", market_value: 278734.96, cash_balance: 37401.16, ytd_return_pct: 10.02 },
+      { row_id: "acct_0002", market_value: 158310 },
+    ],
+    allocation: { actual: { equity_value: 205499.70 }, target: { equity_pct: 80 }, drift_pct: { equity: -32.98 } },
     cash_flows_12m: { contributions: 40577.04, withdrawals: -4148.90 },
   }));
   const source = "[computed_review_878dc4075c3122fd]";
   it("uses the review footnote for each checked amount in a table or list", () => {
     const table = "| acct_0001 | Northstar Custody | RRSP | $278,734.96 | $37,401.16 | 10.02% |\n" +
-      "| Equity | 47.02% | $205,499.70 | 80% | **-32.98 pp (underweight)** |";
+      "| Equity | 47.02% | $205,499.70 | Target 80% | **-32.98 pp (underweight)** |";
     const list = "- Contributions: **$40,577.04**\n- Withdrawals: **-$4,148.90**";
     expect(checkNumericGrounding(table + "\n\n" + source + "\n\n" + list + "\n" + source, review)).toEqual([]);
     expect(checkNumericGrounding(table.replace("$205,499.70", "$205,499.71") + "\n" + source, review))

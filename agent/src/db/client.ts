@@ -85,7 +85,7 @@ export async function withTenantContext<T>(
     throw new Error("TenantContext requires non-empty firmId and advisorId");
   }
 
-  const role = options.role ?? (options.readOnly ? process.env.DB_RO_ROLE : process.env.DB_APP_ROLE);
+  const role = options.role ?? process.env.DB_APP_ROLE;
   if (role && !ROLE_NAME_RE.test(role)) {
     throw new Error(`Invalid Postgres role name: ${role}`);
   }
@@ -146,7 +146,14 @@ export async function withTenantContext<T>(
   } catch (err) {
     if (onAbort) signal!.removeEventListener("abort", onAbort);
     await cancellation;
-    if (!discarded) await client.query("ROLLBACK").catch(() => {});
+    if (!discarded) {
+      try { await client.query("ROLLBACK"); }
+      catch {
+        // Transaction-local tenant state is unknown. Never lend this connection again.
+        discarded = true;
+        client.release(true);
+      }
+    }
     throw err;
   } finally {
     if (!discarded) client.release();

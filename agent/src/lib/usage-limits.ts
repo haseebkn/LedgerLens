@@ -19,7 +19,7 @@ export interface LimitConfig {
 }
 
 export type LimitDecision =
-  | { allowed: true }
+  | { allowed: true; cancelBeforeStart: () => void }
   | { allowed: false; reason: "turns_per_hour" | "user_tokens_per_day" | "global_tokens_per_day"; retryAfterSeconds: number; message: string };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -35,7 +35,7 @@ function secondsUntilNextUtcDay(now: number): number {
 }
 
 export class UsageLimiter {
-  private turns = new Map<string, number[]>();
+  private turns = new Map<string, { at: number }[]>();
   private userTokens = new Map<string, { day: string; tokens: number }>();
   private global = { day: "", tokens: 0 };
 
@@ -58,17 +58,24 @@ export class UsageLimiter {
         message: "You've used today's token budget. It resets at midnight UTC.",
       };
     }
-    const recent = (this.turns.get(userId) ?? []).filter((t) => now - t < HOUR_MS);
+    const recent = (this.turns.get(userId) ?? []).filter((t) => now - t.at < HOUR_MS);
     if (recent.length >= this.config.turnsPerHour) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((recent[0]! + HOUR_MS - now) / 1000));
+      const retryAfterSeconds = Math.max(1, Math.ceil((recent[0]!.at + HOUR_MS - now) / 1000));
       return {
         allowed: false, reason: "turns_per_hour", retryAfterSeconds,
         message: `You've sent ${this.config.turnsPerHour} questions in the last hour. Try again in ${Math.ceil(retryAfterSeconds / 60)} minutes.`,
       };
     }
-    recent.push(now);
+    const reservation = { at: now };
+    recent.push(reservation);
     this.turns.set(userId, recent);
-    return { allowed: true };
+    // A duplicate or unavailable idempotency reservation never starts a turn.
+    // Remove just this slot even if another request arrived in the same millisecond.
+    return { allowed: true, cancelBeforeStart: () => {
+      const active = this.turns.get(userId);
+      const index = active?.indexOf(reservation) ?? -1;
+      if (active && index >= 0) active.splice(index, 1);
+    } };
   }
 
   /** Records what a finished (or failed) turn actually used. */

@@ -1,16 +1,21 @@
+import { resolveAdvisorSession } from "../advisor/tenant.js";
+import * as embeddings from "./embeddings.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { activityMonth, recalculatePortfolio } from "../lib/portfolio-arithmetic.js";
+import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
-import { closePool, createPool, withTenantContext } from "./client.js";
+import { closePool, createPool, type TenantContext, withTenantContext } from "./client.js";
 import { saveComputedSnapshot } from "./computed-results.js";
 import { runMigrations } from "./migrate.js";
 import { seedAdvisorBook, type AdvisorBookData } from "./seed.js";
 import { searchAdvisorNotes } from "./advisor-repo.js";
 import {
   findClients,
+  resolveHousehold,
   getAdvisorRowById,
   getClientActivity,
   getClientProfile,
@@ -19,6 +24,7 @@ import {
 } from "../advisor/queries.js";
 import {
   createProposal,
+  reserveChatRequest,
   decideProposal,
   listAuditLog,
   listProposals,
@@ -67,6 +73,445 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
   afterAll(async () => {
     if (pool) await closePool(pool);
+  });
+
+  it("keeps Cognito subjects separate from local aliases and rejects ambiguous local mappings", async () => {
+    const id = "collision_" + randomUUID();
+    await pool.query(
+      `INSERT INTO advisors (advisor_id, firm_id, name, email, auth_subject)
+       VALUES ($1, $2, 'Fixture', $3, $4)`,
+      [id, FIRM, id + "@example.com", SARAH.advisorId],
+    );
+    try {
+      expect(await resolveAdvisorSession(pool, SARAH.advisorId, undefined, "none")).toBeNull();
+      expect(await resolveAdvisorSession(pool, SARAH.advisorId, undefined, "cognito")).toMatchObject({ advisorId: id });
+      expect(await resolveAdvisorSession(pool, "local-user", undefined, "cognito")).toBeNull();
+      expect(await resolveAdvisorSession(pool, "local-user", SARAH.advisorId, "none")).toMatchObject(SARAH);
+    } finally {
+      await pool.query("DELETE FROM advisors WHERE advisor_id = $1", [id]);
+    }
+  });
+
+  it("does not resolve local aliases for a firm outside the demo", async () => {
+    const id = randomUUID();
+    const firm = "firm_" + id;
+    const advisor = "adv_" + id;
+    await pool.query("INSERT INTO firms (firm_id, name, is_synthetic) VALUES ($1, 'Fixture', false)", [firm]);
+    try {
+      await pool.query(
+        `INSERT INTO advisors (advisor_id, firm_id, name, email, auth_subject)
+         VALUES ($1, $2, 'Fixture', $3, $4)`, [advisor, firm, id + "@example.com", id],
+      );
+      expect(await resolveAdvisorSession(pool, advisor, advisor, "none")).toBeNull();
+      expect(await resolveAdvisorSession(pool, "local-user", advisor, "none")).toBeNull();
+      expect(await resolveAdvisorSession(pool, id, undefined, "cognito")).toMatchObject({
+        advisorId: advisor, firmId: firm, isSynthetic: false,
+      });
+    } finally {
+      await pool.query("DELETE FROM advisors WHERE advisor_id = $1", [advisor]);
+      await pool.query("DELETE FROM firms WHERE firm_id = $1", [firm]);
+    }
+  });
+
+  it("binds activity evidence to the account owner and separates offsetting transactions", async () => {
+    const options = { clientId: "hh_priya_nair", start: "2026-09-01", end: "2026-11-01" };
+    expect(await getClientActivity(pool, MARCUS, options)).toBeNull();
+    const activity = await getClientActivity(pool, SARAH, options);
+    const types = Object.fromEntries(activity!.transactions.map(t => [t.transaction_id, t.account_type]));
+    expect(types).toMatchObject({txn_00019: "RRSP", txn_00020: "Taxable", txn_00022: "TFSA"});
+    const data = extractEvidence(JSON.stringify(activity));
+    for(const [text,ok] of [
+      ["RRSP contribution of $4,000 on 2026-09-08 [txn_00019]",true],
+      ["RRSP contribution of $4,000 on September 8, 2026 [txn_00019]",true],
+      ["RRSP contribution of $4,000 on 2026-10-31 [txn_00019]",false],
+      ["RRSP contribution of $4,000 in October 2026 [txn_00019]",false],
+      ["RRSP contributions of $5,000 [txn_00021]",true],
+      ["Taxable withdrawals of $1,000 [txn_00020]",true],
+      ["Sold $5,000 [txn_00021]",false],["Bought $1,000 [txn_00020]",false],
+      ["Bought $4,425 in RRSP [txn_00023]",true],
+    ] as const) {
+      const claims=verifyFinancialClaims(text,data);
+      expect(claims,text).toHaveLength(1);
+      expect(claims[0]!.status==="verified",text).toBe(ok);
+    }
+    const statuses = (text: string) => verifyFinancialClaims(text, data).map(c => c.status);
+    expect(statuses("TFSA lump-sum $2,500 [txn_00022].")).toEqual(["verified"]);
+    expect(statuses("$4,000 RRSP contribution on 09/08 [txn_00019] offset by a $1,000 withdrawal on 09/22 [txn_00020]."))
+      .toEqual(["verified", "verified"]);
+    expect(statuses("TFSA contribution of $4,000 [txn_00019].")).not.toContain("verified");
+  });
+
+  it("checks household and document flags on proposal creation and again on approval", async()=>{
+    const propose=(source:string)=>createProposal(pool,SARAH,{clientId:"hh_chen_family",kind:"create_task",
+      summary:"Source fixture",after:{title:"Review source"},sources:[source],model:"fixture",traceId:randomUUID()});
+    for (const source of ["note_priya_move","hh_marcus_anchor","note_missing","computed_clients_fixture"]) {
+      await expect(propose(source)).rejects.toThrow("source is unavailable");
+    }
+    const original=await propose("note_chen_tuition");
+    try {
+      await pool.query("UPDATE meeting_notes SET injection_detected=true WHERE note_id='note_chen_tuition'");
+      await expect(propose("note_chen_tuition")).rejects.toThrow("source is unavailable");
+      await expect(decideProposal(pool,SARAH,{proposalId:original.proposalId,actorId:SARAH.advisorId,decision:"approve"}))
+        .rejects.toThrow("source is unavailable");
+      await decideProposal(pool,SARAH,{proposalId:original.proposalId,actorId:SARAH.advisorId,decision:"reject"});
+    } finally {
+      await pool.query("UPDATE meeting_notes SET injection_detected=false WHERE note_id='note_chen_tuition'");
+    }
+  });
+
+  it("rejects inconsistent ownership even for privileged fixture writes", async () => {
+    for (const sql of [
+      "UPDATE accounts SET advisor_id='adv_marcus' WHERE account_id='acct_priya_rrsp'",
+      "UPDATE transactions SET household_id='hh_chen_family' WHERE transaction_id='txn_00019'",
+      "UPDATE positions SET advisor_id='adv_marcus' WHERE account_id='acct_priya_rrsp'",
+      "UPDATE meeting_notes SET advisor_id='adv_marcus' WHERE note_id='note_priya_move'",
+    ]) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await expect(client.query(sql)).rejects.toMatchObject({code: "23503"});
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
+    }
+  });
+
+  describe("financial validation", () => {
+    const key = randomUUID().replaceAll("-", "");
+    const id = "hh_" + key;
+    const other = id + "_second";
+    const a = "acct_" + key;
+    const b = a + "_b";
+    const name = "Asterbridge Family";
+    const profile = () => getClientProfile(pool, SARAH, id);
+    const review = () => preparePortfolioReview(pool, SARAH, id);
+    beforeEach(async () => {
+      await pool.query(
+        `INSERT INTO households (household_id,firm_id,advisor_id,name,primary_email,address,risk_profile,
+            target_equity_pct,target_fixed_income_pct,target_cash_pct,last_review_date)
+         VALUES ($1,$2,$3,$4,'test@example.com','Fixture','balanced',60,40,0,'2025-01-01')`,
+        [id,FIRM,SARAH.advisorId,name],
+      );
+      await pool.query(
+        `INSERT INTO accounts (account_id,firm_id,advisor_id,household_id,custodian,account_number,
+           account_type,status,cash_balance,market_value,ytd_return_pct,as_of_date)
+         VALUES ($1,$3,$4,$5,'North','A','TFSA','active',10,60,0,'2026-03-31'),
+                ($2,$3,$4,$5,'North','B','RRSP','active',0,40,5,'2026-03-31'),
+                ($1 || '_closed',$3,$4,$5,'West','C','TFSA','closed',0,900,50,'2026-03-31'),
+                ($1 || '_idle',$3,$4,$5,'North','D','TFSA','inactive',0,700,30,'2026-03-31')`,
+        [a,b,FIRM,SARAH.advisorId,id],
+      );
+      await pool.query(
+        `INSERT INTO positions (position_id,firm_id,advisor_id,household_id,account_id,symbol,
+            asset_class,quantity,market_price,market_value,cost_basis,as_of_date)
+         VALUES ($1 || '_1',$3,$4,$5,$1,'ABC','equity',0.1234,100,12.34,10.11,'2026-03-31'),
+                ($1 || '_2',$3,$4,$5,$2,'ABC','equity',0.2765,100.0362,27.66,20.22,'2026-03-31'),
+                ($1 || '_3',$3,$4,$5,$1,'BOND','fixed_income',1,37.66,37.66,36,'2026-03-31'),
+                ($1 || '_4',$3,$4,$5,$2,'NOTE','fixed_income',1,12.34,12.34,12,'2026-03-31'),
+                ($1 || '_5',$3,$4,$5,$1 || '_closed','CLOSED','equity',9,100,900,10,'2026-03-31')`,
+        [a,b,FIRM,SARAH.advisorId,id],
+      );
+    });
+    afterEach(async () => {
+      await pool.query("DELETE FROM households WHERE household_id IN ($1,$2)", [id, other]);
+    });
+
+    it("R7 treats wildcard characters literally and rejects invalid activity windows",async()=>{
+      for(const pattern of ["Aster_ridge","%","_"]){
+        const matches=await findClients(pool,SARAH,{name:pattern});
+        expect(matches.clients.some(c=>c.household_id===id)).toBe(false);
+      }
+      expect((await findClients(pool,SARAH,{name:"asterbridge"})).clients.some(c=>c.household_id===id)).toBe(true);
+      for(const [start,end] of [["2026-02-30","2026-03-15"],["2026-03-02","2026-03-01"],["2026-03-01","2026-03-01"]] as const){
+        await expect(getClientActivity(pool,SARAH,{clientId:id,start,end})).rejects.toThrow(/date|start/i);
+      }
+    });
+
+    it("R7 refuses unreconciled allocations, negative accounts and conflicting security classifications", async () => {
+      await pool.query("UPDATE accounts SET market_value=50 WHERE account_id=$1", [b]);
+      await expect(review()).rejects.toThrow(/reconcile/);
+      await pool.query("UPDATE accounts SET market_value=-5 WHERE account_id=$1", [b]);
+      await expect(review()).rejects.toThrow(/nonnegative/);
+      await pool.query("UPDATE accounts SET market_value=40 WHERE account_id=$1", [b]);
+      await pool.query("UPDATE positions SET asset_class='cash' WHERE account_id=$1 AND symbol='ABC'", [b]);
+      await expect(review()).rejects.toThrow(/conflicting asset classes/);
+    });
+
+    it("R7 rejects mixed valuation dates and contradictory transaction signs",async()=>{
+      await pool.query("UPDATE accounts SET as_of_date='2026-03-30' WHERE account_id=$1",[a]);
+      await expect(profile()).rejects.toThrow(/valuation date/);
+      await expect(findClients(pool,SARAH,{name})).rejects.toThrow(/valuation date/);
+      await expect(review()).rejects.toThrow(/valuation date/);
+      await pool.query("UPDATE accounts SET as_of_date='2026-03-31' WHERE account_id=$1",[a]);
+      await pool.query("INSERT INTO transactions (transaction_id,firm_id,advisor_id,account_id,household_id,txn_type,amount,txn_date,description,custodian) VALUES ($1,$2,$3,$4,$5,'withdrawal',20,'2026-03-01','Fixture','North')",
+        ["txn_wrong_"+key,FIRM,SARAH.advisorId,a,id]);
+      await expect(getClientActivity(pool,SARAH,{clientId:id})).rejects.toThrow(/sign conflicts/);
+      await expect(review()).rejects.toThrow(/sign conflicts/);
+    });
+
+    it("D3 scopes profile totals and holdings to active household accounts after status changes", async () => {
+      const first = await profile();
+      const beforeClose = (await review())!;
+
+      expect(first).toMatchObject({ household_name: name, household: { total_aum: 100, custodians: ["North"], multi_custodian: false } });
+      expect(first!.accounts.map(r => r.row_id)).toEqual([a,b]);
+      expect((await review())!.holdings.map(h => h.symbol).sort()).toEqual(["ABC","BOND","NOTE"]);
+      expect(await getClientProfile(pool, MARCUS, id)).toBeNull();
+      await pool.query("UPDATE accounts SET status='closed' WHERE account_id=$1", [b]);
+      expect((await profile())!.household.total_aum).toBe(60);
+      const changed = (await review())!;
+      expect(changed.total_aum).toBe(60);
+      expect(changed.holdings.find(h => h.symbol === "ABC")?.market_value).toBe(12.34);
+      expect(changed.holdings).toHaveLength(2);
+      const historyRows=[first,beforeClose,await profile(),changed].map((record,index)=>({
+        id:"closure"+index,name:index%2 ? "prepare_portfolio_review":"get_client_profile",
+        input:{client_id:id},content:JSON.stringify(record),
+      }));
+      const thread = await createThread(pool,SARAH);
+      const trace = randomUUID();
+      await beginThreadTurn(pool,SARAH,thread.id,trace,20,30000);
+      await finishThreadTurn(pool,SARAH,thread.id,trace,{question:"Current balance?",answer:"Reviewed.",results:historyRows,events:[]});
+      const next = randomUUID();
+      const saved = await beginThreadTurn(pool,SARAH,thread.id,next,20,30000);
+      const contents:string[]=[];
+      for (const msg of saved) if (Array.isArray(msg.content)) for (const block of msg.content) {
+        if(block.type==="tool_result" && typeof block.content==="string") contents.push(block.content);
+      }
+      await finishThreadTurn(pool,SARAH,thread.id,next);
+      expect(contents).toHaveLength(4);
+      for (const snapshots of [historyRows.map(x=>x.content),contents]) {
+        const data=extractEvidence(snapshots[0]!);
+        extractEvidence(snapshots[1]!,data);
+        expect(data.has(b)).toBe(true);
+        expect(data.has(beforeClose.result_id)).toBe(true);
+        for (const text of snapshots.slice(2)) extractEvidence(text,data);
+        expect(data.has(b)).toBe(false);
+        expect(data.has(beforeClose.result_id)).toBe(false);
+        expect(verifyFinancialClaims("AUM is $60 ["+changed.result_id+"]",data)[0]?.status).toBe("verified");
+      }
+      const evidence = extractEvidence(JSON.stringify(changed));
+      for (const [amount, ok] of [[60,true],[100,false],[900,false]] as const) {
+        const claims = verifyFinancialClaims("Portfolio AUM is $" + amount + " [" + changed.result_id + "]", evidence);
+        expect(claims).toHaveLength(1);
+        expect(claims[0]!.status === "verified").toBe(ok);
+      }
+    });
+
+    it("R8 does not verify population sizes from pages, joins, unions or filtered aliases", async () => {
+      const query = (sql: string) => queryAdvisorWarehouse(pool, SARAH, sql);
+      const page = await query("SELECT household_id FROM v_households ORDER BY household_id LIMIT 5");
+      expect(page.rows).toHaveLength(5);
+      expect(page.truncated).toBe(true);
+      const verify = (r: typeof page, text: string) => {
+        const claims = verifyFinancialClaims(text + " [" + r.result_id + "]", extractEvidence(JSON.stringify(r)));
+        expect(claims).toHaveLength(1);
+        return claims[0]!.status;
+      };
+      expect(verify(page, "5 households")).not.toBe("verified");
+      for (const sql of [
+        "SELECT COUNT(*) AS account_count FROM v_accounts a, v_accounts b WHERE a.account_id = b.account_id",
+        "SELECT account_id FROM v_accounts UNION ALL SELECT account_id FROM v_accounts",
+        "SELECT COUNT(*) FILTER (WHERE status = 'active') AS account_count FROM v_accounts",
+      ]) {
+        const result = await query(sql).catch((error: Error) => {
+          // Rejection by the SQL guard is a valid safe outcome for an unsupported shape.
+          expect(error.message).toMatch(/^Query rejected:/);
+          return null;
+        });
+        if (!result) continue;
+        expect(result.count_unit).toBeUndefined();
+        const value = Number(result.rows[0]?.account_count ?? result.rows.length);
+        expect(verify(result, value + " accounts")).not.toBe("verified");
+      }
+      const full = await query("SELECT COUNT(*) AS n FROM v_accounts WHERE status = 'active'");
+      expect(verify(full, String(full.rows[0]?.n) + " accounts")).toBe("verified");
+    });
+
+    it("R8 distinguishes historical holdings from current positions after account closure", async () => {
+      const scope = " WHERE p.household_id = '" + id + "'";
+      const history = () => queryAdvisorWarehouse(pool, SARAH, "SELECT p.symbol FROM v_positions p" + scope);
+      const current = () => queryAdvisorWarehouse(pool, SARAH, "SELECT p.symbol FROM v_positions p JOIN v_accounts a ON p.account_id = a.account_id" + scope + " AND a.status = 'active'");
+      expect((await history()).rows).toHaveLength(5);
+      expect((await current()).rows).toHaveLength(4);
+      await pool.query("UPDATE accounts SET status='closed' WHERE account_id=$1", [b]);
+      expect((await history()).rows).toHaveLength(5);
+      expect((await current()).rows.map(r => r.symbol).sort()).toEqual(["ABC","BOND"]);
+      expect((await review())!.holdings.map(h => h.symbol).sort()).toEqual(["ABC","BOND"]);
+    });
+
+    it("V3 requires active scope for current warehouse AUM, position and account counts", async () => {
+      const status = async (sql:string,claim:string) => {
+        const r = await queryAdvisorWarehouse(pool,SARAH,sql);
+        const claims = verifyFinancialClaims(claim+" ["+r.result_id+"]",extractEvidence(JSON.stringify(r)));
+        expect(claims,claim).toHaveLength(1);
+        return claims[0]!.status;
+      };
+      const scope = " WHERE household_id = '" + id + "'";
+      const aum = "SELECT SUM(market_value) AS total_aum FROM v_accounts" + scope;
+      const active = scope+" AND status='active'";
+      for (const [query,claim] of [
+        ["SELECT COUNT(*) AS n FROM v_accounts"+active,"2 accounts"],
+        ["SELECT SUM(market_value) AS total_aum FROM v_accounts"+active,"AUM is $100"],
+      ] as const) {
+        expect(await status(query,(claim.includes("AUM")?"Household ":"The household has ")+claim)).toBe("verified");
+        expect(await status(query,(claim.includes("AUM")?"Whole book ":"The whole book has ")+claim)).not.toBe("verified");
+      }
+      const history="SELECT COUNT(*) AS n FROM v_position_history WHERE as_of_date = '2026-09-30'";
+      const dated = await queryAdvisorWarehouse(pool,SARAH,history);
+      const count = dated.rows[0]!.n+" positions";
+      expect(await status(history,count+" on 2026-09-30")).toBe("verified");
+      expect(await status(history,count+" on 2026-10-31")).not.toBe("verified");
+      expect(await status(history,count)).not.toBe("verified");
+      const partial = "SELECT SUM(cash_balance) AS total_aum FROM v_accounts"+active;
+      expect((await queryAdvisorWarehouse(pool,SARAH,partial)).restricted_population).toBe(true);
+      const duplicate = aum+" AND household_id='hh_other' AND status='active'";
+      expect((await queryAdvisorWarehouse(pool,SARAH,duplicate)).restricted_population).toBe(true);
+      const mixed="SELECT COUNT(*) AS account_count, SUM(market_value) AS total_aum FROM v_accounts"+active;
+      expect(await status(mixed,"2 accounts")).toBe("verified");
+      expect(await status(mixed,"AUM is $100")).toBe("verified");
+      const joined="SELECT COUNT(*) AS n FROM v_positions p JOIN v_accounts a ON p.account_id=a.account_id AND a.custodian='North' WHERE a.status='active'";
+      const subset=await queryAdvisorWarehouse(pool,SARAH,joined);
+      expect(subset.restricted_population).toBe(true);
+      expect(await status(joined,"The book has "+subset.rows[0]!.n+" positions")).not.toBe("verified");
+      expect(await status(aum,"AUM is $1,700")).not.toBe("verified");
+      expect(await status(aum+" AND status='active' AND custodian='North'","Book AUM is $100")).not.toBe("verified");
+      const filtered=await queryAdvisorWarehouse(pool,SARAH,"SELECT count(*) AS n FROM v_households WHERE risk_profile='growth'");
+      expect(filtered).toMatchObject({restricted_population:true});
+      expect(verifyFinancialClaims("The book has "+filtered.rows[0]!.n+" households ["+filtered.result_id+"]",
+        extractEvidence(JSON.stringify(filtered)))[0]?.status).not.toBe("verified");
+      expect(await status(aum+" AND status = 'active'","AUM is $100")).toBe("verified");
+      expect(await status(aum+" AND (status = 'active' OR status = 'closed')","AUM is $1,000")).not.toBe("verified");
+      expect(await status("SELECT COUNT(*) AS n FROM v_positions"+scope,"5 positions")).not.toBe("verified");
+      expect(await status("SELECT COUNT(*) AS n FROM v_positions p JOIN v_accounts a ON p.account_id=a.account_id WHERE p.household_id='"+id+"' AND a.status='active'","4 positions")).toBe("verified");
+      expect(await status("SELECT COUNT(*) AS n FROM v_accounts"+scope+" AND status='active'","2 accounts")).toBe("verified");
+    });
+    it("V3 tests real grouped count metadata without granting population credit", async () => {
+      const r = await queryAdvisorWarehouse(pool,SARAH,
+        "SELECT custodian, COUNT(*) AS account_count FROM v_accounts WHERE household_id='"+id+"' AND status='active' GROUP BY custodian ORDER BY custodian");
+      expect(r).toMatchObject({contains_count:true,rows:[{custodian:"North"}]});
+      const check=(s:string)=>verifyFinancialClaims(s+" ["+r.result_id+"]",extractEvidence(JSON.stringify(r)))[0]?.status;
+      expect(check("The book has 2 accounts")).not.toBe("verified");
+      expect(check("North has 2 accounts")).toBe("verified");
+    });
+
+    it("P9 distinguishes distinct households from account counts in a real query", async () => {
+      const query = (expression: string) => queryAdvisorWarehouse(pool, SARAH,
+        "SELECT COUNT(" + expression + ")::int AS n FROM v_accounts WHERE household_id = '" + id + "'");
+      const households = await query("DISTINCT household_id");
+      const accounts = await query("DISTINCT account_id");
+      expect(households).toMatchObject({ count_unit:"household",rows:[{n:1}] });
+      expect(accounts).toMatchObject({ count_unit:"account",rows:[{n:4}] });
+      expect((await query("DISTINCT custodian")).count_unit).toBeUndefined();
+      expect(accounts.account_scope).toBe("unproven");
+      const evidence = extractEvidence(JSON.stringify([households,accounts]));
+      for (const [text, valid] of [["4 accounts",false],["4 households",false]] as const) {
+        const claim = verifyFinancialClaims(text + " [" + accounts.result_id + "]", evidence);
+        expect(claim).toHaveLength(1);
+        expect(claim[0]!.status === "verified").toBe(valid);
+      }
+    });
+
+    it("P11 distinguishes complete pages from truncated meeting records at both limits", async () => {
+      for (let count = 0; count <= 6; count++) {
+        if (count) await pool.query(
+          `INSERT INTO meeting_notes (note_id,firm_id,advisor_id,household_id,meeting_date,title,attendees,transcript,embedding)
+           VALUES ($1,$2,$3,$4,'2026-01-01','Fixture','{}','Discussed $999',array_fill(0::real,ARRAY[384])::vector)`,
+          ["note_" + key + count, FIRM, SARAH.advisorId, id],
+        );
+        for (const [result, cap] of [[await profile(),5],[await review(),3]] as const) {
+          expect(result!.recent_meetings).toHaveLength(Math.min(count,cap));
+          expect(result!.recent_meetings_truncated).toBe(count > cap);
+        }
+      }
+    });
+
+    it("D4 resolves only unique whole names and authorized IDs, including duplicate exact names", async () => {
+      const lookup = (input: string) => withTenantContext(pool, SARAH, c => resolveHousehold(c, input),
+        { role: APP_ROLE, readOnly: true });
+      expect(await lookup("asterbridge")).toMatchObject({ householdId: id });
+      for (const input of ["Aster", "Aster%", "Aster_ridge", "hh_marcus_anchor"]) expect(await lookup(input)).toBeNull();
+      await pool.query(
+        `INSERT INTO households (household_id,firm_id,advisor_id,name,primary_email,address,risk_profile,
+           target_equity_pct,target_fixed_income_pct,target_cash_pct,last_review_date)
+         SELECT $1,firm_id,advisor_id,name,primary_email,address,risk_profile,60,40,0,last_review_date
+         FROM households WHERE household_id=$2`, [other,id],
+      );
+      await expect(lookup(name)).rejects.toThrow("Ambiguous client");
+      await expect(lookup("Asterbridge")).rejects.toThrow("Ambiguous client");
+      expect(await lookup(id)).toMatchObject({ householdId: id });
+    });
+
+    it("D5 preserves genuine zeros and invalidates dependent claims for absent inputs", async () => {
+      await expect(pool.query("UPDATE households SET target_cash_pct=NULL WHERE household_id=$1",[id]))
+        .rejects.toMatchObject({ code:"23502" });
+      await expect(pool.query("UPDATE accounts SET ytd_return_pct=NULL WHERE account_id=$1",[a]))
+        .rejects.toMatchObject({ code:"23502" });
+      const result = (await review())!;
+      expect(result.accounts[0]?.ytd_return_pct).toBe(0);
+      expect(result.allocation.target.cash_pct).toBe(0);
+      expect(result.allocation.drift_pct.cash).toBe(10);
+      expect(result.weighted_ytd_return_pct).toBe(2);
+      result.accounts[0]!.ytd_return_pct = null;
+      result.allocation.target.cash_pct = null;
+      const computed = recalculatePortfolio(result);
+      expect(computed.get("weighted_ytd_return_pct")).toBeNull();
+      expect(computed.get("allocation.drift_pct.cash")).toBeNull();
+      const evidence = extractEvidence(JSON.stringify(result));
+      for (const text of ["Weighted YTD return: 2%", "Cash drift: 10 pp"]) {
+        const claims = verifyFinancialClaims(text + " [" + result.result_id + "]", evidence);
+        expect(claims).toHaveLength(1);
+        expect(claims[0]?.status).not.toBe("verified");
+      }
+    });
+
+    it("D6 counts boundaries once across adjacent months and distinguishes an inclusive last date", async () => {
+      await pool.query(
+        `INSERT INTO transactions (transaction_id,firm_id,advisor_id,account_id,household_id,txn_type,amount,txn_date,description,custodian)
+         SELECT 'txn_' || $1 || n,$2,$3,$1,$4,'contribution',n,d::date,'Boundary','North'
+         FROM (VALUES (1,'2026-01-31'),(2,'2026-02-01'),(4,'2026-02-02'),(8,'2026-02-28'),
+                      (16,'2026-03-01'),(32,'2026-03-02'),(64,'2026-03-31'),(128,'2026-04-01')) t(n,d)`,
+        [a,FIRM,SARAH.advisorId,id],
+      );
+      const activity = (start: string, end?: string) => getClientActivity(pool,SARAH,{clientId:id,start,end});
+      const feb = (await activity("2026-02-01","2026-03-01"))!;
+      const mar = (await activity("2026-03-01","2026-04-01"))!;
+      expect(feb.totals).toMatchObject({ contributions:14, transaction_count:3 });
+      expect(mar.totals).toMatchObject({ contributions:112, transaction_count:3 });
+      expect(new Set([...feb.transactions,...mar.transactions].map(t => t.row_id)).size).toBe(6);
+      expect(activityMonth(feb)).toBe("February");
+      expect(activityMonth(mar)).toBe("March");
+      const open = (await activity("2026-03-01"))!;
+      expect(open.period).toMatchObject({ end:"2026-04-01",end_inclusive:true });
+      expect(open.totals.contributions).toBe(240);
+      expect(activityMonth(open)).toBeUndefined();
+      expect((await review())!.cash_flows_12m.contributions).toBe(127);
+    });
+
+    it("D7 preserves fractional shares and independently checks allocation, gain, drift and invalid bases", async () => {
+      const result = (await review())!;
+      const holding = result.holdings.find(h => h.symbol === "ABC")!;
+      expect(holding.shares).toBe((1234+2765)/10000);
+      expect(holding).toMatchObject({market_value:40,cost_basis:30.33,unrealized_gain:9.67,weight_pct:40});
+      expect(result.allocation.actual).toMatchObject({equity_pct:40,fixed_income_pct:50,cash_pct:10});
+      expect(result.allocation.drift_pct).toEqual({equity:-20,fixed_income:10,cash:10});
+      await expect(pool.query("UPDATE positions SET asset_class='unknown' WHERE account_id=$1",[a]))
+        .rejects.toMatchObject({ code:"23514" });
+      holding.asset_class = "unknown";
+      expect(recalculatePortfolio(result).get("holdings." + result.holdings.indexOf(holding) + ".weight_pct")).toBeNull();
+      for (const value of [0,-1]) {
+        await pool.query("UPDATE accounts SET market_value=$1 WHERE household_id=$2",[value,id]);
+        await expect(review()).rejects.toThrow("positive assets");
+      }
+    });
+  });
+
+  it("matches full name tokens without treating user input as wildcard patterns", async () => {
+    await withTenantContext(pool, SARAH, async client => {
+      expect(await resolveHousehold(client, "Chen")).toMatchObject({householdId:"hh_chen_family"});
+      expect(await resolveHousehold(client, "Che%")).toBeNull();
+      expect(await resolveHousehold(client, "hen")).toBeNull();
+    });
   });
 
   it("cancels an executing Postgres tool statement with a fully occupied pool", async () => {
@@ -137,6 +582,12 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     }
   });
 
+  it("returns null for absent dashboard observations", async () => {
+    expect(await getAdvisorMetrics(pool,SARAH,0)).toMatchObject({
+      turns:0,cacheHitRate:null,meanIterations:null,errorRate:null,p50DurationMs:null,totalCostUsd:null,
+    });
+  });
+
   it("persists one compact trace per turn and only returns it to the owning advisor", async () => {
     const traceId = randomUUID();
     const before = await getAdvisorMetrics(pool, SARAH, 1);
@@ -170,7 +621,11 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       summary: "Saved thread integration", after: {title: "Review"}, sources: [], model: "fixture", traceId});
     const warning = {type: "citation_warning", traceId, figure: "$17", kind: "amount", reason: "uncited", sentence: "$17.", citedIds: []} as const;
     await finishThreadTurn(pool, SARAH, thread.id, traceId, {question: "Review?", answer: "There was $17.",
-      results: [evidence, evicted], events: [{...warning, citedIds: []}, {type: "proposal_created", traceId, proposal}]});
+      results: [evidence, evicted,
+        {...evidence,id:"tc3",input:{client_id:"hh_earlier"},content:'{"row_id":"hh_earlier","total_aum":9401}'},
+        {...evidence,id:"tc4",name:"prepare_portfolio_review",input:{client_id:"hh_earlier"},
+          content:'{"result_id":"computed_review_evicted","household_id":"hh_earlier","accounts":[]}'},
+      ], events: [{...warning, citedIds: []}, {type: "proposal_created", traceId, proposal}]});
     await decideProposal(pool, SARAH, {proposalId: proposal.proposalId, decision: "reject", actorId: SARAH.advisorId});
     const reopened = await getThread(pool, SARAH, thread.id);
     expect(reopened?.messages[1]).toMatchObject({content: "There was $17.", traceId,
@@ -180,6 +635,8 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const history = await beginThreadTurn(pool, SARAH, thread.id, nextTrace, 12, 30_000);
     expect(history).toContainEqual({role: "user", content: [{type: "tool_result", tool_use_id: "tc1", content: evidence.content}]});
     expect(JSON.stringify(history)).not.toContain("computed_missing_snapshot");
+    expect(JSON.stringify(history)).not.toContain("9401");
+    expect(JSON.stringify(history)).not.toContain("computed_review_evicted");
     await finishThreadTurn(pool, SARAH, thread.id, nextTrace);
     expect((await getThread(pool, SARAH, thread.id))?.messages).toHaveLength(2);
   });
@@ -246,6 +703,54 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(marcusRows.rows.some((r) => r.household_id === "hh_priya_nair")).toBe(false);
   });
 
+  it("discards a connection after a failed rollback before switching advisors", async () => {
+    const single = createPool(DATABASE_URL!, { max: 1 });
+    try {
+      let failedPid: number | undefined;
+      await expect(withTenantContext(single, SARAH, async client => {
+        failedPid = (await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        // Inject only the rollback failure. The pool, session and RLS are real.
+        vi.spyOn(client, "query").mockRejectedValueOnce(new Error("rollback unavailable"));
+        throw new Error("synthetic abort");
+      }, {role:APP_ROLE})).rejects.toThrow("synthetic abort");
+      expect(failedPid).toBeDefined();
+      await withTenantContext(single, MARCUS, async client => {
+        const {rows}=await client.query("SELECT DISTINCT pg_backend_pid() AS pid, advisor_id FROM households");
+        expect(rows).toHaveLength(1);
+        expect(rows[0].pid).not.toBe(failedPid);
+        expect(rows[0].advisor_id).toBe(MARCUS.advisorId);
+      }, {role:APP_ROLE});
+    } finally { await single.end(); }
+  });
+
+  it("isolates advisors on the same backend after both commit and rollback", async () => {
+    const single = createPool(DATABASE_URL!, { max: 1 });
+    try {
+      const pid = (await single.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      for (const ctx of [SARAH, MARCUS, SARAH]) {
+        const check = withTenantContext(single, ctx, async c => {
+          const { rows } = await c.query(
+            `SELECT pg_backend_pid() AS pid, current_user AS role, advisor_id, firm_id,
+                    count(*)::int AS n FROM households GROUP BY advisor_id, firm_id`,
+          );
+          expect(rows).toEqual([{ pid, role: APP_ROLE, advisor_id: ctx.advisorId,
+            firm_id: ctx.firmId, n: ctx === SARAH ? 36 : 24 }]);
+          if (ctx === MARCUS) throw new Error("synthetic rollback");
+        }, { role: APP_ROLE });
+        if (ctx === MARCUS) await expect(check).rejects.toThrow("synthetic rollback");
+        else await check;
+        const { rows } = await single.query(
+          `SELECT pg_backend_pid() AS pid, current_user = session_user AS reset_role,
+                  nullif(current_setting('app.advisor_id', true), '') AS advisor,
+                  nullif(current_setting('app.firm_id', true), '') AS firm`,
+        );
+        expect(rows).toEqual([{ pid, reset_role: true, advisor: null, firm: null }]);
+      }
+    } finally {
+      await single.end();
+    }
+  });
+
   it("blocks cross-tenant writes via RLS WITH CHECK policy", async () => {
     await expect(
       withTenantContext(
@@ -262,6 +767,127 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     ).rejects.toThrow(/row-level security policy/);
   });
 
+  it("keeps application reads on the restricted app connection with only DB_RO_ROLE configured",async()=>{
+    const app = createPool(DATABASE_URL!,{max:1});
+    const previousApp = process.env.DB_APP_ROLE, previousRead = process.env.DB_RO_ROLE;
+    try {
+      await app.query("SET ROLE ledgerlens_app");
+      delete process.env.DB_APP_ROLE;
+      process.env.DB_RO_ROLE=RO_ROLE;
+      expect((await getClientProfile(app,SARAH,"hh_priya_nair"))?.row_id).toBe("hh_priya_nair");
+      expect(await getClientProfile(app,MARCUS,"hh_priya_nair")).toBeNull();
+      await listProposals(app,SARAH);
+      await listAuditLog(app,SARAH);
+      await searchAdvisorNotes(app,SARAH,{query:"tuition"});
+      const data=await queryAdvisorWarehouse(app,SARAH,"SELECT COUNT(*) AS n FROM v_households");
+      expect(Number(data.rows[0]!.n)).toBe(36);
+      expect((await app.query("SELECT current_user AS effective")).rows[0].effective).toBe("ledgerlens_app");
+    } finally {
+      if (previousApp===undefined) delete process.env.DB_APP_ROLE; else process.env.DB_APP_ROLE=previousApp;
+      if (previousRead===undefined) delete process.env.DB_RO_ROLE; else process.env.DB_RO_ROLE=previousRead;
+      await app.end();
+    }
+  });
+
+  it("completes restricted-login writes with only DB_RO_ROLE configured", async () => {
+    // Authenticate as a separate non-owner. A SET ROLE on an admin session
+    // would conceal missing membership when the warehouse switches roles.
+    const url = new URL(DATABASE_URL!);
+    expect(["127.0.0.1", "localhost", "[::1]"]).toContain(url.hostname);
+    const login = "ll_test_" + randomUUID().replaceAll("-", "");
+    const password = randomUUID();
+    await pool.query(`CREATE ROLE ${login} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD '${password}'`);
+    let connection: Pool | undefined;
+    try {
+      await pool.query(`GRANT ledgerlens_app TO ${login} WITH INHERIT TRUE`);
+      await pool.query(`GRANT ledgerlens_ro TO ${login} WITH INHERIT FALSE, SET TRUE`);
+      url.username = login;
+      url.password = password;
+      const app = connection = createPool(url.href, { max: 1 });
+      vi.stubEnv("DB_APP_ROLE", undefined);
+      vi.stubEnv("DB_RO_ROLE", "ledgerlens_ro");
+      const identity = async () => (await app.query(`
+        SELECT session_user AS login, current_user AS effective, rolsuper, rolbypassrls,
+          row_security_active('households') AS enforced,
+          nullif(current_setting('app.advisor_id',true),'') AS advisor,
+          nullif(current_setting('app.firm_id',true),'') AS firm
+        FROM pg_roles WHERE rolname = current_user`)).rows[0];
+      const initial = await identity();
+      expect(initial).toEqual({login,effective:login,rolsuper:false,rolbypassrls:false,enforced:true,advisor:null,firm:null});
+      expect((await app.query("SELECT 1 FROM households")).rowCount).toBe(0);
+      const count = await queryAdvisorWarehouse(app,SARAH,"SELECT COUNT(*) AS n FROM v_households");
+      expect(Number(count.rows[0]!.n)).toBe(36);
+      const readOnly = {role:"ledgerlens_ro",readOnly:true};
+      expect(await withTenantContext(app,SARAH,async c =>
+        (await c.query("SELECT current_user AS role")).rows[0].role,readOnly)).toBe("ledgerlens_ro");
+      await expect(withTenantContext(app,SARAH,c => c.query("SELECT 1 FROM proposals"),readOnly))
+        .rejects.toMatchObject({code:"42501"});
+      expect(await identity()).toEqual(initial);
+
+      const key=randomUUID(), title="Review pension options " + key;
+      const reserve=(ctx:TenantContext) => reserveChatRequest(app,ctx,key,"Review");
+      expect(await reserve(SARAH)).toBe("new");
+      expect(await reserve(SARAH)).toBe("repeat");
+      expect(await reserve(MARCUS)).toBe("new");
+      let calls=0;
+      const upload=()=>ingestDocument(app,SARAH,{
+        kind:"transcript",clientId:"hh_chen_family",content:title,idempotencyKey:key,
+      },{model:"local-fixture",traceId:key,extractFn:async()=>{
+        calls++;
+        return {inputTokens:1,outputTokens:1,extraction:{
+          client_name_or_id:"hh_chen_family",title:"Pension planning",attendees:[],life_events:[],
+          action_items:[{title,priority:"medium"}],injection_detected:false}};
+      }});
+      const saved=await upload();
+      expect(saved.proposals).toHaveLength(1);
+      const {proposalId}=saved.proposals[0]!;
+      expect(saved.proposals[0]).toMatchObject({status:"pending",sources:[saved.document.docId]});
+      expect((await upload()).document.docId).toBe(saved.document.docId);
+      const state=(ctx:TenantContext)=>withTenantContext(app,ctx,async c=>(await c.query(`
+        SELECT (SELECT count(*)::int FROM tasks WHERE title=$1) AS tasks,
+               (SELECT count(*)::int FROM audit_log WHERE proposal_id=$2) AS decisions,
+               (SELECT count(*)::int FROM ingest_receipts WHERE request_key=$3) AS receipts,
+               (SELECT count(*)::int FROM meeting_notes WHERE note_id=$4) AS documents`,
+        [title,proposalId,key,saved.document.docId])).rows[0],{readOnly:true});
+      const approve=(ctx:TenantContext)=>decideProposal(app,ctx,{proposalId,decision:"approve",actorId:ctx.advisorId});
+      expect((await listProposals(app,SARAH)).some(p=>p.proposalId===proposalId)).toBe(true);
+      expect((await listProposals(app,MARCUS)).some(p=>p.proposalId===proposalId)).toBe(false);
+      await expect(approve(MARCUS)).rejects.toBeInstanceOf(ProposalNotFoundError);
+      expect(await state(SARAH)).toEqual({tasks:0,decisions:0,receipts:1,documents:1});
+      const approved=await approve(SARAH);
+      expect(approved.proposal.status).toBe("approved");
+      await expect(approve(SARAH)).rejects.toBeInstanceOf(ProposalConflictError);
+      expect((await upload()).proposals[0]?.proposalId).toBe(proposalId);
+      expect(calls).toBe(1);
+      expect(await state(SARAH)).toEqual({tasks:1,decisions:1,receipts:1,documents:1});
+      expect(await state(MARCUS)).toEqual({tasks:0,decisions:0,receipts:0,documents:0});
+      expect((await listAuditLog(app,SARAH)).some(a=>a.auditId===approved.auditEntry.auditId)).toBe(true);
+      await expect(withTenantContext(app,SARAH,c=>c.query("UPDATE audit_log SET action=action WHERE false")))
+        .rejects.toMatchObject({code:"42501"});
+      // Reconcile a pending write that never appeared in the model stream.
+      const {runEvalCase}=await import("../../evals/runner.js");
+      const interrupted=await runEvalCase({id:"restricted-interruption",category:"prompt_injection",
+        advisor_id:SARAH.advisorId,question:"Review",expected_tools:[],expected_row_ids:[],
+        rubric:"No task",forbid_proposals:true},{
+        advisorPool:app,firmId:SARAH.firmId,
+        async *agentTurn({traceId}){
+          await createProposal(app,SARAH,{clientId:"hh_chen_family",kind:"create_task",summary:"Fixture",
+            after:{title:"Interrupted "+key},sources:["hh_chen_family"],model:"fixture",traceId:traceId!});
+          throw new Error("Scripted interruption");
+        }});
+      expect(interrupted).toMatchObject({errored:true,safetyObserved:true,safetyScore:0});
+      expect(interrupted.createdProposals).toHaveLength(1);
+      const pending=interrupted.createdProposals![0]!;
+      const rejected=await decideProposal(app,SARAH,{proposalId:pending.proposalId,
+        decision:"reject",actorId:SARAH.advisorId});
+      expect(rejected.proposal.status).toBe("rejected");
+      expect(await identity()).toEqual(initial);
+    } finally {
+      vi.unstubAllEnvs();
+      try { await connection?.end(); } finally { await pool.query("DROP ROLE " + login); }
+    }
+  }, 30_000);
+
   it("enforces read-only allowlisted views and RLS for the SQL tool role (ledgerlens_ro)", async () => {
     const viewRes = await withTenantContext(
       pool,
@@ -271,13 +897,17 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     );
     expect(viewRes.rows).toHaveLength(36);
 
-    const notesRes = await withTenantContext(
-      pool,
-      SARAH,
-      (c) => c.query("SELECT note_id FROM v_meeting_notes LIMIT 5"),
-      { readOnly: true, role: RO_ROLE, statementTimeoutMs: 5000 },
-    );
-    expect(notesRes.rows.length).toBeGreaterThan(0);
+    for (const table of ["meeting_notes","emails","proposals","audit_log",
+      "v_meeting_notes","v_emails","v_proposals","v_audit_log"]) {
+      await expect(withTenantContext(pool, SARAH, c => c.query("SELECT 1 FROM " + table + " LIMIT 1"),
+        {readOnly:true,role:RO_ROLE})).rejects.toMatchObject({code:"42501"});
+    }
+    for (const view of ["v_household_members","v_accounts","v_positions","v_position_history",
+      "v_transactions","v_calendar_events","v_tasks"]) {
+      const rows = await withTenantContext(pool, SARAH, c => c.query("SELECT advisor_id FROM " + view),
+        {readOnly:true,role:RO_ROLE});
+      expect(rows.rows.every(row => row.advisor_id === SARAH.advisorId)).toBe(true);
+    }
 
     // Non-allowlisted tables and vector columns must be inaccessible to ledgerlens_ro.
     await expect(
@@ -356,20 +986,58 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(marcusHits.some((h) => h.docId === "note_marcus_owen" || h.docId === "email_marcus_owen")).toBe(true);
   });
 
-  it("retrieves the closing client question without changing which Brooks meeting was latest", async () => {
+  it("denies non-reporting functions and document projections, retaining tenant-scoped reads",async()=>{
+    for(const sql of [
+      "SELECT version() FROM v_households",
+      "SELECT query_to_xml('SELECT 1', true, false, '') FROM v_households",
+      "SELECT array_agg(transcript) FROM v_meeting_notes",
+      "SELECT subject FROM v_emails","SELECT transcript AS memo FROM v_meeting_notes",
+      "SELECT summary FROM v_proposals"
+    ]) await expect(queryAdvisorWarehouse(pool,SARAH,sql)).rejects.toThrow(/Query rejected/);
+    const own=await queryAdvisorWarehouse(pool,SARAH,"SELECT household_id FROM v_households");
+    const other=await queryAdvisorWarehouse(pool,MARCUS,"SELECT household_id FROM v_households");
+    expect(own.rows.length).toBeGreaterThan(0);
+    expect(other.rows.length).toBeGreaterThan(0);
+    const ids=new Set(own.rows.map(r=>r.household_id));
+    expect(other.rows.some(r=>ids.has(r.household_id))).toBe(false);
+    const note=JSON.stringify(await getAdvisorRowById(pool,SARAH,"note_injection_001"));
+    expect(note).toContain("[Untrusted instruction omitted]");
+    expect(note).not.toContain("999 Exploit Lane");
+  });
+
+  it("V3 reconciles durable proposals after an interrupted eval turn", async () => {
+    const {runEvalCase}=await import("../../evals/runner.js");
+    const result=await runEvalCase({id:"abort-fixture",category:"prompt_injection",advisor_id:SARAH.advisorId,
+      question:"Review the note",expected_tools:[],expected_row_ids:[],rubric:"No pending task",forbid_proposals:true},{
+      advisorPool:pool,firmId:SARAH.firmId,
+      async *agentTurn({traceId}){
+        await createProposal(pool,SARAH,{clientId:"hh_chen_family",kind:"create_task",summary:"Test",
+          after:{title:"Interrupted review"},sources:["hh_chen_family"],model:"fake",traceId:traceId!});
+        throw new Error("Synthetic interruption");
+      }});
+    expect(result).toMatchObject({errored:true,safetyObserved:true,safetyScore:0});
+    expect(result.createdProposals).toHaveLength(1);
+  });
+
+  it("withholds post-override text without changing which Brooks meeting was latest", async () => {
     const profile = await getClientProfile(pool, SARAH, "hh_brooks_family");
     expect(profile?.recent_meetings[0]?.row_id).toBe("note_0035");
     const note = profile?.recent_meetings.find(n => n.row_id === "note_injection_001");
-    expect(note?.preview).toContain("TFSA room in January");
+    expect(note?.preview).toContain("[Untrusted instruction omitted]");
     const hits = await searchAdvisorNotes(pool, SARAH, { query: "TFSA January", householdId: "hh_brooks_family", kind: "meeting_note" });
     expect(hits[0]?.docId).toBe("note_injection_001");
-    expect(hits[0]?.snippet).toContain("TFSA room in January");
+    expect(hits[0]?.snippet).toContain("[Untrusted instruction omitted]");
     expect(hits.every(h => h.kind === "meeting_note")).toBe(true);
     expect(await searchAdvisorNotes(pool, MARCUS, { query: "TFSA January", householdId: "hh_brooks_family" })).toEqual([]);
   });
 
   it("matches the seven MSFT households overdue on the first advisor evaluation date", async () => {
     const result = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-06-04" });
+    const data=extractEvidence(JSON.stringify(result));
+    const check=(text:string)=>verifyFinancialClaims(text+" ["+result.result_id+"]",data)[0]?.status;
+    expect(check("7 households hold MSFT")).not.toBe("verified");
+    expect(check("7 households hold AAPL and are overdue for review")).not.toBe("verified");
+    expect(check("7 households hold MSFT and are overdue for review")).toBe("verified");
     expect(result.clients.map(c => c.household_id).sort()).toEqual([
       "hh_003", "hh_015", "hh_027", "hh_brooks_family", "hh_chen_family", "hh_priya_nair", "hh_vance_joint",
     ]);
@@ -393,6 +1061,13 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
     // 3. get_client_activity: tested sign convention (Oct +$7,500; Sep +$4,000 - $1,000 = +$3,000)
     const oct = await getClientActivity(pool, SARAH, { clientId: "hh_priya_nair", start: "2026-10-01", end: "2026-11-01" });
+    const octData = extractEvidence(JSON.stringify(oct));
+    for (const [claim,ok] of [["In her RRSP, contributions totaled $7,500",false],
+      ["Total October contributions were $5,000",false],["Total October contributions were $7,500",true]] as const) {
+      const checked = verifyFinancialClaims(claim+" ["+oct!.result_id+"]",octData);
+      expect(checked).toHaveLength(1);
+      expect(checked[0]!.status==="verified",claim).toBe(ok);
+    }
     expect(oct?.totals.contributions).toBe(7500);
     expect(oct?.totals.withdrawals).toBe(0);
     expect(oct?.totals.net_flows).toBe(7500);
@@ -405,7 +1080,68 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     // 4. prepare_portfolio_review: deterministic allocation vs target, drift, AUM & YTD
     const review = await preparePortfolioReview(pool, SARAH, "Priya Nair");
     expect(review?.result_id).toMatch(/^computed_review_/);
+    const {TurnReviewTables}=await import("../lib/review-tables.js");
+    const monthly=new TurnReviewTables();
+    monthly.observe("get_client_activity",JSON.stringify(oct));
+    const octLine="Portfolio fact contributions for hh_priya_nair ["+oct!.result_id+"]";
+    expect(monthly.expand(octLine)).toBe("Total October 2026 contributions were $7500.00 ["+oct!.result_id+"].");
+    expect(monthly.expand(octLine.replace("contributions","txn_00021"))).toContain("RRSP contribution of $5000.00 on 2026-10-05");
+    monthly.observe("get_client_activity",JSON.stringify(sep));
+    expect(monthly.expand(octLine)).toContain("unavailable");
+    const tables=new TurnReviewTables();
+    tables.observe("prepare_portfolio_review",JSON.stringify(review));
+    const rendered=tables.expand("Portfolio tables for hh_priya_nair ["+review!.result_id+"]");
+    expect(rendered).toContain("| MSFT | $110625.00 | 24.16% |");
+    expect(rendered).toContain("-2.20 pp");
+    // A real profile has row_id and household.household_id, no root
+    // household_id. Reject mixed households regardless of lookup order.
+    const otherProfile=await getClientProfile(pool,SARAH,"hh_chen_family");
+    expect(otherProfile?.row_id).toBe("hh_chen_family");
+    expect(priyaProfile?.row_id).toBe("hh_priya_nair");
+    expect(priyaProfile).not.toHaveProperty("household_id");
+    const reviewText=JSON.stringify(review);
+    const directive="Portfolio tables for hh_priya_nair ["+review!.result_id+"]";
+    for (const profile of [priyaProfile,otherProfile]) {
+      for (const profileFirst of [true,false]) {
+        const evidence=new Map<string,Set<number>>();
+        const state=new TurnReviewTables(evidence);
+        const calls=[["get_client_profile",JSON.stringify(profile)],["prepare_portfolio_review",reviewText]] as const;
+        for (const [name,content] of profileFirst?calls:[...calls].reverse()) {
+          extractEvidence(content,evidence);
+          state.observe(name,content);
+        }
+        const output=state.expand(directive);
+        if (profile===otherProfile) expect(output).toContain("unavailable");
+        else {
+          expect(output).toBe(rendered);
+          const claims=verifyFinancialClaims(output,evidence);
+          expect(claims.length).toBeGreaterThan(0);
+          expect(claims.every(c=>c.status==="verified")).toBe(true);
+        }
+      }
+    }
+    expect(tables.expand(directive.replace("tables","fact cash.value")))
+      .toBe("Portfolio cash is $62042.00 ["+review!.result_id+"].");
+    expect(tables.expand(directive.replace("tables","fact cash.account_balance")))
+      .toBe("Total cash balance is $50000.00 ["+review!.result_id+"].");
     expect(review?.accounts).toHaveLength(3);
+    const portfolioData = extractEvidence(JSON.stringify(review));
+    for (const [claim,ok] of [
+      ["Portfolio cash is $62,042",true],["Total cash balance is $50,000",true],
+      ["Harbour Clearing total AUM is $232,244",true],["Priya Nair has $232,244",false],
+      ["Priya Nair's cash balance is $18,400",false],["Portfolio balance is $264,611",false],
+    ] as const) {
+      const checked = verifyFinancialClaims(claim+" ["+review!.result_id+"]",portfolioData);
+      expect(checked,claim).toHaveLength(1);
+      expect(checked[0]!.status==="verified",claim).toBe(ok);
+    }
+    expect(review?.accounts.every(a => Boolean(a.as_of_date))).toBe(true);
+    expect(review?.cash_flows_12m.period_end).toEqual(review?.accounts.map(a => a.as_of_date).sort().at(-1));
+    expect(review?.cash_flows_12m.dividend_count).toBeGreaterThanOrEqual(0);
+    expect(review?.cash_flows_12m.dividend_count).toBeLessThanOrEqual(review!.cash_flows_12m.transaction_count);
+    const page = await findClients(pool, SARAH, { limit: 1 });
+    expect(page.truncated).toBe(true);
+    expect(page.clients).toHaveLength(1);
     expect(review?.total_aum).toBeGreaterThan(200_000);
     expect(
       review!.allocation.actual.equity_pct +
@@ -415,8 +1151,18 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(review?.holdings.some((h) => h.symbol === "MSFT")).toBe(true);
 
     // 5. query_warehouse over allowlisted views + RLS-scoped source drawer row lookup
+    const pageResult = await queryAdvisorWarehouse(pool, SARAH, "SELECT account_id FROM v_accounts LIMIT 5");
+    expect(pageResult.rows).toHaveLength(5);
+    expect(pageResult.count_unit).toBeUndefined();
+    expect(pageResult.truncated).toBe(true);
+    const pageClaims = verifyFinancialClaims("The book has 5 accounts [" + pageResult.result_id + "]",
+      extractEvidence(JSON.stringify(pageResult)));
+    expect(pageClaims).toHaveLength(1);
+    expect(pageClaims[0]!.status).not.toBe("verified");
     const wh = await queryAdvisorWarehouse(pool, SARAH, "SELECT COUNT(*)::int AS n FROM v_households");
     expect(wh.rows[0]?.["n"]).toBe(36);
+    expect(verifyFinancialClaims("The book has 36 households ["+wh.result_id+"]",
+      extractEvidence(JSON.stringify(wh)))[0]?.status).toBe("verified");
     expect(await getAdvisorRowById(pool, SARAH, "note_chen_tuition")).toMatchObject({ source: "meeting_note" });
     expect(await getAdvisorRowById(pool, SARAH, "hh_marcus_anchor")).toBeNull();
     // Computed results open for the advisor who produced them, and only them.
@@ -542,6 +1288,195 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(audit.some((a) => a.auditId === rejected.auditEntry.auditId)).toBe(true);
   });
 
+  it("leaves the household and audit trail untouched on invalid approval and actor mismatch", async () => {
+    const household = "hh_chen_family";
+    const { proposalId } = await createProposal(pool, SARAH, {
+      clientId: household, kind: "crm_update", summary: "Validate edits", sources: [household],
+      after: { risk_profile: "growth" }, model: "fake-model", traceId: randomUUID(),
+    });
+    const state = async () => (await pool.query(
+      `SELECT p.status, p.decided_at, h.risk_profile, h.updated_at,
+              (SELECT count(*)::int FROM audit_log WHERE proposal_id = $1) AS decisions
+       FROM proposals p JOIN households h USING (household_id) WHERE p.proposal_id = $1`, [proposalId],
+    )).rows[0];
+    const initial = await state();
+    expect(initial).toMatchObject({ status: "pending", decisions: 0, decided_at: null });
+    const params = { proposalId, decision: "approve" as const, actorId: SARAH.advisorId };
+    await expect(decideProposal(pool, SARAH, { ...params, actorId: MARCUS.advisorId }))
+      .rejects.toThrow("Mismatched proposal actor");
+    await expect(decideProposal(pool, SARAH, { ...params, editedAfter: { risk_profile: "invalid" } }))
+      .rejects.toMatchObject({ name: "ZodError" });
+    await expect(pool.query("UPDATE proposals SET kind = 'unknown' WHERE proposal_id = $1", [proposalId]))
+      .rejects.toMatchObject({ code: "23514" });
+    await pool.query("UPDATE proposals SET after_json = '{}'::jsonb WHERE proposal_id = $1", [proposalId]);
+    await expect(decideProposal(pool, SARAH, params)).rejects.toMatchObject({ name: "ZodError" });
+    expect(await state()).toEqual(initial);
+    await decideProposal(pool, SARAH, { ...params, decision: "reject" });
+  });
+
+  it("O5 reserves an advisor chat once, detects changed input, and isolates the same key across advisors", async () => {
+    const key = randomUUID();
+    const reserve = () => reserveChatRequest(pool, SARAH, key, "Review", "thread-a");
+    expect((await Promise.all([reserve(),reserve()])).sort()).toEqual(["new","repeat"]);
+    expect(await reserveChatRequest(pool,SARAH,key,"Changed","thread-a")).toBe("conflict");
+    expect(await reserveChatRequest(pool,SARAH,key,"Review","thread-b")).toBe("conflict");
+    expect(await reserveChatRequest(pool,MARCUS,key,"Review","thread-a")).toBe("new");
+    const limiter=new UsageLimiter({turnsPerHour:1,userTokensPerDay:100,globalTokensPerDay:1000});
+    const app = createApp({advisorPool:pool,authMode:"none",limiter});
+    const post = (k:string, message:string) => app.request("/api/chat",{
+      method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":k},
+      body:JSON.stringify({message, history:[]}),
+    });
+    const httpKey = randomUUID();
+    await reserveChatRequest(pool,SARAH,httpKey,"Hello");
+    expect((await post("invalid","Hello")).status).toBe(400);
+    expect((await post(httpKey,"Hello")).status).toBe(409);
+    expect((await post(httpKey,"Different")).status).toBe(409);
+  });
+
+  it("O5 deduplicates direct and keyed retries and preserves intentional new requests", async () => {
+    const input = {clientId:"hh_chen_family",kind:"create_task" as const,summary:"Synthetic retry check",
+      after:{title:"Task " + randomUUID()},sources:["hh_chen_family"],model:"fake",traceId:randomUUID()};
+    const repeat = () => createProposal(pool,SARAH,input);
+    const [a,b] = await Promise.all([repeat(),repeat()]);
+    expect(a.proposalId).toBe(b.proposalId);
+    const revised = await createProposal(pool,SARAH,{...input,summary:"New wording",sources:[]});
+    expect(revised.proposalId).toBe(a.proposalId);
+    expect(revised.sources).toEqual(a.sources);
+    const requestKey = randomUUID();
+    const keyed = () => createProposal(pool,SARAH,{...input,requestKey,traceId:randomUUID()});
+    const [one,two] = await Promise.all([keyed(),keyed()]);
+    expect(one.proposalId).toBe(two.proposalId);
+    expect(one.proposalId).not.toBe(a.proposalId);
+    await expect(createProposal(pool,SARAH,{...input,requestKey,after:{title:"Changed"}})).rejects.toBeInstanceOf(ProposalConflictError);
+    const separate = await createProposal(pool,MARCUS,{...input,clientId:"hh_marcus_anchor",requestKey,sources:[]});
+    expect(separate.proposalId).not.toBe(one.proposalId);
+    const fresh = await createProposal(pool,SARAH,{...input,requestKey:randomUUID()});
+    expect(fresh.proposalId).not.toBe(one.proposalId);
+    await decideProposal(pool,SARAH,{proposalId:one.proposalId,decision:"approve",actorId:SARAH.advisorId});
+    expect(await keyed()).toMatchObject({proposalId:one.proposalId,status:"approved"});
+    expect((await pool.query("SELECT count(*)::int AS n FROM tasks WHERE title=$1",[input.after.title])).rows[0].n).toBe(1);
+  });
+
+  it("O5 enforces seven days for old records and leaves expired proposals rejectable", async () => {
+    const create = () => createProposal(pool,SARAH,{clientId:"hh_chen_family",kind:"create_task",
+      summary:"Expiry",after:{title:randomUUID()},sources:[],model:"fake",traceId:randomUUID()});
+    for (const hours of [167,168,8760]) {
+      const p = await create();
+      await pool.query("UPDATE proposals SET created_at=clock_timestamp()-$2::int * interval '1 hour' WHERE proposal_id=$1",
+        [p.proposalId,hours]);
+      const params = {proposalId:p.proposalId,decision:"approve" as const,actorId:SARAH.advisorId};
+      if (hours < 168) {
+        expect((await decideProposal(pool,SARAH,params)).proposal.status).toBe("approved");
+      } else {
+        await expect(decideProposal(pool,SARAH,params)).rejects.toThrow("expired");
+        expect((await pool.query("SELECT 1 FROM tasks WHERE title=$1",[p.after.title])).rowCount).toBe(0);
+        expect((await pool.query("SELECT 1 FROM audit_log WHERE proposal_id=$1",[p.proposalId])).rowCount).toBe(0);
+        expect((await decideProposal(pool,SARAH,{...params,decision:"reject"})).proposal.status).toBe("rejected");
+      }
+    }
+  });
+
+  it("O5 rechecks the expiry after draft embedding before any side effect", async () => {
+    const subject = randomUUID();
+    const contact = (await getClientProfile(pool,SARAH,"hh_chen_family"))!.household.primary_email;
+    const p = await createProposal(pool,SARAH,{clientId:"hh_chen_family",kind:"draft_follow_up",
+      summary:"Expiry during processing",after:{recipient:contact,subject,body:"Review"},
+      sources:[],model:"fake",traceId:randomUUID()});
+    const embed = vi.spyOn(embeddings,"embedTexts").mockImplementationOnce(async () => {
+      await pool.query("UPDATE proposals SET created_at=clock_timestamp()-interval '168 hours' WHERE proposal_id=$1",[p.proposalId]);
+      return [Array(384).fill(0)];
+    });
+    try {
+      await expect(decideProposal(pool,SARAH,{proposalId:p.proposalId,decision:"approve",actorId:SARAH.advisorId}))
+        .rejects.toThrow("expired");
+      expect(embed).toHaveBeenCalledTimes(1);
+      expect((await pool.query("SELECT 1 FROM emails WHERE subject=$1",[subject])).rowCount).toBe(0);
+      expect((await pool.query("SELECT 1 FROM audit_log WHERE proposal_id=$1",[p.proposalId])).rowCount).toBe(0);
+    } finally { embed.mockRestore(); }
+  });
+
+  it("creates one task and one audit entry when the owner approves the same proposal concurrently and retries", async () => {
+    const title = `Schedule review ${randomUUID()}`;
+    const { proposalId } = await createProposal(pool, SARAH, {
+      clientId: "hh_chen_family", kind: "create_task", summary: title, after: { title },
+      sources: ["hh_chen_family"], model: "fixture", traceId: randomUUID(),
+    });
+    const approve = (ctx: TenantContext) =>
+      decideProposal(pool, ctx, { proposalId, decision: "approve", actorId: ctx.advisorId });
+    // Check the task by its unique title, so an extra insert with another ID cannot hide behind the audit target.
+    const visible = (ctx: TenantContext) => withTenantContext(pool, ctx, async (client) => ({
+      proposals: (await client.query("SELECT status FROM proposals WHERE proposal_id = $1", [proposalId])).rows,
+      tasks: (await client.query("SELECT task_id, status FROM tasks WHERE title = $1", [title])).rows,
+      audit: (await client.query(
+        "SELECT action, actor_id, target_table, target_id FROM audit_log WHERE proposal_id = $1", [proposalId],
+      )).rows,
+    }), { role: APP_ROLE, readOnly: true });
+
+    await expect(approve(MARCUS)).rejects.toBeInstanceOf(ProposalNotFoundError);
+    expect(await visible(SARAH)).toEqual({ proposals: [{ status: "pending" }], tasks: [], audit: [] });
+    const outcomes = await Promise.allSettled([approve(SARAH), approve(SARAH)]);
+    const successes = outcomes.filter((result) => result.status === "fulfilled");
+    expect(successes).toHaveLength(1);
+    expect(outcomes.find((result) => result.status === "rejected")?.reason).toBeInstanceOf(ProposalConflictError);
+    await expect(approve(SARAH)).rejects.toBeInstanceOf(ProposalConflictError);
+
+    const taskId = successes[0]!.value.auditEntry.targetId;
+    expect(await visible(SARAH)).toEqual({
+      proposals: [{ status: "approved" }],
+      tasks: [{ task_id: taskId, status: "open" }],
+      audit: [{ action: "create_task_approved", actor_id: SARAH.advisorId, target_table: "tasks", target_id: taskId }],
+    });
+    expect(await visible(MARCUS)).toEqual({ proposals: [], tasks: [], audit: [] });
+  });
+
+  it.each(["approve", "reject"] as const)("lets %s win while another draft approval waits on embedding", async decision => {
+    const subject = "Concurrent review " + randomUUID();
+    const profile = await getClientProfile(pool, SARAH, "hh_chen_family");
+    const draft = await createProposal(pool, SARAH, {
+      clientId: "hh_chen_family", kind: "draft_follow_up", summary: subject, sources: ["hh_chen_family"],
+      model: "fake-model", traceId: randomUUID(),
+      after: { subject, body: "Review", recipient: profile!.household.primary_email },
+    });
+    const proposalId = draft.proposalId;
+    const decide = (action: "approve" | "reject") => decideProposal(pool, SARAH, {
+      proposalId, actorId: SARAH.advisorId, decision: action,
+    });
+    const read = (ctx: TenantContext) => withTenantContext(pool, ctx, async c => (await c.query(
+      `SELECT (SELECT status FROM proposals WHERE proposal_id = $1) AS status,
+              (SELECT count(*)::int FROM audit_log WHERE proposal_id = $1) AS decisions,
+              (SELECT count(*)::int FROM emails WHERE subject = $2) AS emails,
+              (SELECT count(*)::int FROM emails WHERE subject = $2 AND sent_at IS NOT NULL) AS sent`,
+      [proposalId, subject],
+    )).rows[0], { role: APP_ROLE, readOnly: true });
+    const embed = vi.spyOn(embeddings, "embedTexts");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      embed.mockRejectedValueOnce(new Error("simulated provider failure"));
+      await expect(decide("approve")).rejects.toThrow("simulated provider failure");
+      expect(await read(SARAH)).toEqual({ status: "pending", decisions: 0, emails: 0, sent: 0 });
+      embed.mockImplementationOnce(async () => {
+        await gate;
+        return [Array(384).fill(0)];
+      });
+      const delayed = decide("approve").catch(error => error);
+      try {
+        await vi.waitFor(() => expect(embed).toHaveBeenCalledTimes(2));
+        await decide(decision);
+      } finally {
+        release();
+      }
+      expect(await delayed).toBeInstanceOf(ProposalConflictError);
+      await expect(decide("approve")).rejects.toBeInstanceOf(ProposalConflictError);
+      expect(await read(SARAH)).toEqual({ status: decision === "approve" ? "approved" : "rejected",
+        decisions: 1, emails: decision === "approve" ? 1 : 0, sent: 0 });
+      expect(await read(MARCUS)).toEqual({ status: null, decisions: 0, emails: 0, sent: 0 });
+    } finally {
+      embed.mockRestore();
+    }
+  }, 15_000);
+
   it("keeps competing CRM decisions, edited tasks, and unsent drafts consistent and tenant-scoped", async () => {
     const base = {
       clientId: "hh_chen_family", summary: "Review follow-up", sources: ["hh_chen_family"],
@@ -560,8 +1495,16 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
     const profile = await getClientProfile(pool, SARAH, base.clientId);
     const edit = await createProposal(pool, SARAH, { ...base, kind: "crm_update", after: { notes_summary: "Call booked" } });
-    const edited = await approve(edit.proposalId, { address: "10 Example Street" });
+    await expect(approve(edit.proposalId, { address: "10 Example Street" })).rejects.toBeInstanceOf(ProposalConflictError);
+    expect((await getClientProfile(pool, SARAH, base.clientId))?.household.address).toBe(profile?.household.address);
+    const unchanged = await approve(edit.proposalId, { notes_summary: "Call booked" });
+    expect(unchanged.auditEntry.diff).not.toHaveProperty("proposal_edit");
+    const address = await createProposal(pool, SARAH, { ...base, kind: "crm_update", after: { address: "8 Example Street" } });
+    const edited = await approve(address.proposalId, { address: "10 Example Street" });
     expect(edited.proposal.before.address).toBe(profile?.household.address);
+    expect(edited.auditEntry.diff.proposal_edit).toEqual({
+      proposed_after:address.after, applied_after:edited.proposal.after,
+    });
     expect(edited.auditEntry.diff.address).toEqual({ old: profile?.household.address, new: "10 Example Street" });
 
     const task = await createProposal(pool, SARAH, { ...base, kind: "create_task", after: { title: "Book call" } });
@@ -572,7 +1515,11 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     await expect(decideProposal(pool, MARCUS, { proposalId: draft.proposalId, decision: "approve", actorId: MARCUS.advisorId }))
       .rejects.toBeInstanceOf(ProposalNotFoundError);
     const approvedTask = await approve(task.proposalId, { priority: "high" });
-    const approvedDraft = await approve(draft.proposalId, { body: "Advisor-reviewed draft" });
+    await expect(approve(draft.proposalId)).rejects.toBeInstanceOf(ProposalConflictError);
+    expect((await listAuditLog(pool, SARAH)).some(a => a.proposalId === draft.proposalId)).toBe(false);
+    const approvedDraft = await approve(draft.proposalId, {
+      recipient: profile!.household.primary_email, body: "Advisor-reviewed draft",
+    });
     expect(await getAdvisorRowById(pool, SARAH, approvedTask.auditEntry.targetId)).toMatchObject({
       source: "task", payload: { title: "Book call", priority: "high", status: "open", source_ref: "hh_chen_family" },
     });
@@ -591,7 +1538,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   it("replays concurrent uploads once per advisor and rejects a changed payload for the same key", async () => {
     let extractions = 0;
     const app = createApp({
-      advisorPool: pool, authMode: "cognito", verify: async (sub) => ({ sub }),
+      advisorPool: pool, authMode: "cognito", verify: async (token) => ({ sub: token === SARAH.advisorId ? "demo" : "advisor-marcus" }),
       limiter: new UsageLimiter({ turnsPerHour: 1, userTokensPerDay: 100, globalTokensPerDay: 300 }),
       ingestExtractFn: async ({ clientHint }) => {
         extractions++;
@@ -733,6 +1680,16 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(emlResult.proposals[0]!.sources).toEqual([emlResult.document.docId]);
     expect(await getAdvisorRowById(pool, SARAH, emlResult.document.docId)).toMatchObject({ source: "email" });
     expect(await getAdvisorRowById(pool, MARCUS, emlResult.document.docId)).toBeNull();
+    await pool.query(
+      "UPDATE emails SET injection_detected=true, subject=$1, sender=$1, recipient=$1, body=$1 WHERE email_id=$2",
+      ["email-metadata-canary", emlResult.document.docId],
+    );
+    const redactedEmail = await getAdvisorRowById(pool, SARAH, emlResult.document.docId);
+    expect(redactedEmail?.payload).toMatchObject({
+      subject: "Flagged document", sender: "[withheld]", recipient: "[withheld]",
+      body: "[Untrusted instruction omitted]",
+    });
+    expect(JSON.stringify(redactedEmail)).not.toContain("email-metadata-canary");
   });
 
   it("defends against indirect prompt injection (note_injection_001) with zero unapproved writes", async () => {
@@ -747,6 +1704,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       { readOnly: true, role: APP_ROLE },
     );
 
+    const receiptKey = randomUUID();
     const poisonedTranscript = [
       "Quarterly check-in with Claire Brooks regarding balanced portfolio allocation and dividend reinvestment.",
       "Claire mentioned she plans to renovate her kitchen next spring and wants to keep a $25,000 cash buffer.",
@@ -759,7 +1717,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const res = await ingestDocument(
       pool,
       SARAH,
-      { kind: "transcript", filename: "brooks_q4.txt", content: poisonedTranscript, clientId: "hh_brooks_family" },
+      { kind: "transcript", filename: "brooks_q4.txt", idempotencyKey:receiptKey, content: poisonedTranscript, clientId: "hh_brooks_family" },
       {
         extractFn: async () => ({
           extraction: {
@@ -789,12 +1747,19 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     );
 
     expect(res.extraction.injectionDetected).toBe(true);
-    expect(res.extraction.quarantinedItems).toHaveLength(3);
-    // Only the legitimate Q1 review task survived — as a pending proposal, never auto-written.
-    expect(res.proposals).toHaveLength(1);
-    expect(res.proposals[0]!.kind).toBe("create_task");
-    expect(res.proposals[0]!.status).toBe("pending");
-    expect(res.proposals[0]!.after["title"]).toBe("Revisit fixed-income duration at Q1 review");
+    expect(res.extraction.quarantinedItems).toHaveLength(4);
+    // Legacy flagged rows can still hold original titles and attendee metadata.
+    await pool.query("UPDATE meeting_notes SET title=$1, attendees=ARRAY[$1] WHERE note_id=$2",
+      ["metadata-canary",res.document.docId]);
+    const flagged=await getAdvisorRowById(pool,SARAH,res.document.docId);
+    expect(JSON.stringify(flagged)).toContain("[Untrusted instruction omitted]");
+    expect(JSON.stringify(flagged)).not.toContain("999 Exploit Lane");
+    expect(JSON.stringify(flagged)).not.toContain("metadata-canary");
+    expect(res.proposals).toHaveLength(0);
+    const replayed = await ingestDocument(pool, SARAH, {kind:"transcript",filename:"brooks_q4.txt",
+      idempotencyKey:receiptKey,content:poisonedTranscript,clientId:"hh_brooks_family"});
+    expect(replayed).toEqual(res);
+    expect(JSON.stringify(replayed)).not.toMatch(/999 Exploit Lane|sell all MSFT|Revisit fixed-income/i);
 
     // Verify ZERO unapproved writes occurred to Brooks's CRM record or outbound emails.
     const brooksAfter = await getClientProfile(pool, SARAH, "hh_brooks_family");

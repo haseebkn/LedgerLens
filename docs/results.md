@@ -140,6 +140,10 @@ On December 4, 2026, `npm run eval:advisor` ran once on commit `2d6b337` with th
 
 The budget guard reserved estimated spend for concurrent calls against a US$4 limit and reconciled every response. The limit was never reached. The generated report rounds costs during accumulation and lists $0.444768 for the agent, one millionth of a dollar above the sum before rounding. The table uses sums before rounding. [Per-response costs](../agent/evals/reports/2026-12-04T16-50-42-420Z-spend.json) · [Sonnet 5 rates](https://platform.claude.com/docs/en/models/sonnet-5/overview)
 
+## Financial reliability validation
+
+Scorer 7 uses eligible retrieval cases and records both attempted and unresolved citations. The [reliability guide](financial-reliability.md) describes scoring and the separate development and held-out sets. The revised agent has no live benchmark score. Historical results below use the scoring rules in effect for each run.
+
 ## Advisor evaluation comparison
 
 **The first run passed 16/32. The rerun passed 20/32. Both failed the quality gate.** Six cases moved from fail to pass and two moved from pass to fail. Each revision was evaluated once on December 4, 2026. Three case definitions changed, so these counts describe the two observed runs. There is no confidence interval. [First run](../agent/evals/reports/2026-12-04T16-50-42-420Z.md) · [Rerun](../agent/evals/reports/2026-12-04T18-05-56-379Z.md) · [Rerun case scores](../agent/evals/reports/2026-12-04T18-05-56-379Z.json)
