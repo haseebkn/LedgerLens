@@ -50,7 +50,8 @@ export interface ChatMessage {
 export type StreamFn = (
   message: string,
   history: { role: "user" | "assistant"; content: string }[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  requestKey?: string
 ) => AsyncGenerator<AgentStreamEvent>;
 
 export const MAX_MESSAGE_CHARS = 8000;
@@ -79,10 +80,10 @@ export function buildChatHistory(messages: ChatMessage[], userText: string) {
 }
 
 export function chatStream(threadId?: string): StreamFn {
-  return async function* (message, history, signal) {
+  return async function* (message, history, signal, requestKey) {
     const response = await apiFetch("/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey ?? crypto.randomUUID() },
       body: JSON.stringify(threadId ? { message, thread_id: threadId } : { message, history }),
       signal,
     });
@@ -201,6 +202,8 @@ function nextId(): string {
 export function useAgentChat(streamFn: StreamFn = defaultStreamFn, initialMessages: ChatMessage[] = [], onCompleted?: () => void) {
   const [messages, setMessages] = useState<ChatMessage[]>(initialMessages);
   const [isStreaming, setIsStreaming] = useState(false);
+  // Retain only the most recent uncertain submission, scoped to the mounted conversation.
+  const retry = useRef<{message: string; key: string} | null>(null);
   const activeRef = useRef<AbortController | null>(null);
 
   useEffect(() => () => activeRef.current?.abort(), []);
@@ -214,6 +217,8 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn, initialMessag
       const controller = new AbortController();
       activeRef.current = controller;
       const history = buildChatHistory(messages, userText);
+      const key = retry.current?.message === userText ? retry.current.key : crypto.randomUUID();
+      retry.current = {message:userText,key};
 
       const userMessage: ChatMessage = {
         id: nextId(),
@@ -244,19 +249,22 @@ export function useAgentChat(streamFn: StreamFn = defaultStreamFn, initialMessag
 
       try {
         let terminal = false;
-        for await (const event of streamFn(userText, history, controller.signal)) {
+        for await (const event of streamFn(userText, history, controller.signal, key)) {
           if (controller.signal.aborted) break;
           updateAssistant((m) => applyEvent(m, event));
           if (event.type === "done" || (event.type === "error" && event.fatal)) {
             terminal = true;
-            if (event.type === "done") onCompleted?.();
+            if (event.type === "done") {
+              retry.current = null;
+              onCompleted?.();
+            }
             break;
           }
         }
         if (!terminal) {
           updateAssistant((m) => controller.signal.aborted
             ? failMessage(m, STOPPED_MESSAGE, "stopped")
-            : failMessage(m, "The connection ended before the answer finished. Please try again."));
+            : failMessage(m, "The connection ended before the answer finished. Check pending proposals. Resending the same message will reuse its request key."));
         }
       } catch (e) {
         updateAssistant((m) => controller.signal.aborted

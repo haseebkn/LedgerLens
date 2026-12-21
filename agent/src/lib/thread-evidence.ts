@@ -9,7 +9,7 @@ export interface SavedToolResult {
   content: string;
 }
 
-import { recalculatePortfolio, currencyOf } from "./portfolio-arithmetic.js";
+import { activeAccounts, recalculatePortfolio, currencyOf } from "./portfolio-arithmetic.js";
 
 const READ_TOOLS = new Set(["find_clients", "get_client_profile", "get_client_activity",
   "prepare_portfolio_review", "search_notes", "query_warehouse"]);
@@ -29,8 +29,26 @@ function projectResult(result: SavedToolResult, cited: ReadonlySet<string>, budg
   };
   const candidates: Record<string, unknown>[] = [];
   const fields: Record<string, unknown> = Array.isArray(value) ? {rows: value} : value as Record<string, unknown>;
+  if (Array.isArray(fields.accounts)) {
+    const accounts = activeAccounts(fields.accounts) as Record<string,unknown>[];
+    fields.accounts = accounts;
+    projection.portfolio_projection = true;
+    const dates = new Set(accounts.map(a => a?.as_of_date));
+    const date = [...dates][0];
+    if (dates.size === 1 && typeof date === "string") fields.as_of_date ??= date;
+    if (fields.household && typeof fields.household === "object") {
+      delete (fields.household as Record<string, unknown>).total_aum;
+    }
+  }
+  const custody = new Map<string, Record<string, unknown>>();
   // Resolve all aggregate overrides while the complete inputs still exist.
   for (const [path, calculated] of recalculatePortfolio(fields, currencyOf(fields))) {
+    if (calculated?.custodian && path.startsWith("custodians.")) {
+      const record = custody.get(calculated.custodian) ?? {custodian:calculated.custodian};
+      record[path.split(".").at(-1)!] = calculated.value;
+      custody.set(calculated.custodian,record);
+      continue;
+    }
     const parts = path.split(".");
     const key = parts.pop()!;
     let target: unknown = fields;
@@ -41,7 +59,9 @@ function projectResult(result: SavedToolResult, cited: ReadonlySet<string>, budg
     else delete record[key];
   }
   for (const [key, field] of Object.entries(fields)) {
-    if (Array.isArray(field)) {
+    if (key === "custodians" && Array.isArray(field) && field.every(v => typeof v === "string")) {
+      projection.custodian_count = new Set(field).size;
+    } else if (Array.isArray(field)) {
       for (const row of field) {
         if (row && typeof row === "object" && !Array.isArray(row)) candidates.push(row);
       }
@@ -49,6 +69,8 @@ function projectResult(result: SavedToolResult, cited: ReadonlySet<string>, budg
       projection[key] = field;
     }
   }
+  if (custody.size && JSON.stringify([...custody.values()]).length <= 2048)
+    projection.custodians = [...custody.values()];
   const selected: Record<string, unknown>[] = [];
   projection.rows = selected;
   let used = JSON.stringify({...result, content: JSON.stringify(projection)}).length;
@@ -138,4 +160,10 @@ export function threadDisplayEvents(events: AgentStreamEvent[]) {
     if (e.type === "citation_warning") return {...e, sentence: e.sentence.slice(0, 500)};
     return e;
   });
+}
+
+/** This exact text is saved on a successful done event. */
+export function advanceThreadAnswer(answer: string, event: AgentStreamEvent): string {
+  if (event.type === "text_delta") return answer + event.text;
+  return event.type === "text_correction" ? event.text : answer;
 }

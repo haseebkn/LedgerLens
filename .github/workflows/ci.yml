@@ -90,6 +90,11 @@ jobs:
           RETRIEVAL_SERVICE_TOKEN: ci-placeholder-token
         run: npm test
 
+      - name: Check financial controls and reject incorrect prose mappings
+        run: |
+          node --test scripts/phase4d/prose-integrity.test.mjs
+          node --import tsx scripts/check-claim-controls.mjs > "$RUNNER_TEMP/claim-controls.json"
+
       - name: Agent production build
         working-directory: agent
         run: npm run build
@@ -169,7 +174,37 @@ jobs:
           DB_APP_ROLE: ledgerlens_app
           DB_RO_ROLE: ledgerlens_ro
           ADVISOR_BOOK_PATH: ../.demo/advisor_book/book.json
-        run: npx vitest run --no-file-parallelism .integration.test.ts evals/advisor-golden.test.ts
+        run: |
+          npx vitest run --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/integration.json" .integration.test.ts evals/advisor-golden.test.ts
+          node ../scripts/verify-integration.mjs "$RUNNER_TEMP/integration.json" "$RUNNER_TEMP/integration-summary.json"
+          test -s "$RUNNER_TEMP/integration-summary.json"
+          node ../scripts/check-cluster-cleanup.mjs
+          node ../scripts/check-integration-report.mjs "$RUNNER_TEMP/integration.json"
+      - name: Rehearse populated upgrades in a second disposable database
+        working-directory: agent
+        env:
+          DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/ledgerlens_upgrade
+          PGPASSWORD: ci_postgres_password
+          RETRIEVAL_MODE: local
+          ANTHROPIC_API_KEY: sk-ant-ci-placeholder-not-a-real-key
+        run: |
+          createdb -h 127.0.0.1 -U postgres ledgerlens_upgrade
+          export LEDGERLENS_UPGRADE_TEMP="$(mktemp -d)"
+          export ADVISOR_BOOK_PATH="$LEDGERLENS_UPGRADE_TEMP/book.json"
+          cp ../.demo/advisor_book/book.json "$ADVISOR_BOOK_PATH"
+          export UPGRADE_REPORT="$RUNNER_TEMP/upgrade-summary.json"
+          node --import tsx ../scripts/check-owner-upgrade.mjs
+          test -s "$UPGRADE_REPORT"
+
+      - name: Retain verified PostgreSQL check summaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-verification
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/integration-summary.json
+            ${{ runner.temp }}/upgrade-summary.json
 
   advisor-workflows:
     name: Advisor workflows (Chromium, Postgres, demo images)

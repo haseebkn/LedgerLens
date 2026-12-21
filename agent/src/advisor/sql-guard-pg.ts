@@ -18,12 +18,8 @@ export const ALLOWED_ADVISOR_VIEWS = new Set([
   "v_positions",
   "v_position_history",
   "v_transactions",
-  "v_meeting_notes",
-  "v_emails",
   "v_calendar_events",
   "v_tasks",
-  "v_proposals",
-  "v_audit_log",
 ]);
 
 const BANNED_PG_PATTERN =
@@ -113,7 +109,7 @@ function hasExplicitLimit(stmt: AstNode): boolean {
   return !(limit.seperator === "offset" && limit.value.length === 1);
 }
 
-export function guardPgSql(sqlInput: string): PgGuardResult {
+export function guardPgSql(sqlInput: string, probeNextRow = false): PgGuardResult {
   const sql = sqlInput.trim().replace(/;+\s*$/g, "");
   if (!sql) return { ok: false, reason: "SQL query cannot be empty." };
 
@@ -123,6 +119,26 @@ export function guardPgSql(sqlInput: string): PgGuardResult {
       reason: "Query references a disallowed Postgres function or system catalog. Query allowlisted views only.",
     };
   }
+
+  // Limit warehouse SQL to plain reporting expressions. Free-text documents
+  // are available only through dedicated tools that apply quarantine first.
+  const code = blankStringLiterals(sql);
+  if (/["$\\;]|--|\/\*|\*\/|\b(?:insert|update|delete|merge|into|call|do|execute|recursive|operator)\b/i.test(code)
+      || /[^\x20-\x7e\t\n\r]/.test(code) || /\w\s*\.\s*\w+\s*\(/.test(code)) {
+    return {ok:false,reason:"Use plain, unqualified reporting expressions in a single read-only SELECT."};
+  }
+  const allowedCalls = new Set([
+    "count","sum","avg","min","max","round","abs","floor","ceil","ceiling","coalesce","nullif",
+    "date_trunc","date_part","extract","now","lower","upper","length","trim","cast","numeric","decimal",
+    "row_number","rank","dense_rank","lag","lead","greatest","least",
+    "as","in","exists","from","using","filter","over","select","where","on","and","or","not","when","by","distinct"
+  ]);
+  for (const match of code.matchAll(/\b([a-z_]\w*)\s*\(/gi)) {
+    if (!allowedCalls.has(match[1]!.toLowerCase()))
+      return {ok:false,reason:"Only approved reporting functions are permitted."};
+  }
+  if (/\bv_(?:meeting_notes|emails|proposals|audit_log)\b/i.test(code))
+    return {ok:false,reason:"Use dedicated document or workflow tools for untrusted text."};
 
   let statements;
   try {
@@ -154,7 +170,7 @@ export function guardPgSql(sqlInput: string): PgGuardResult {
     };
   }
 
-  const finalSql = hasExplicitLimit(stmt as unknown as AstNode) ? sql : `${sql}\nLIMIT ${DEFAULT_ROW_LIMIT}`;
+  const finalSql = hasExplicitLimit(stmt as unknown as AstNode) ? sql : `${sql}\nLIMIT ${DEFAULT_ROW_LIMIT + Number(probeNextRow)}`;
   return { ok: true, sql: finalSql };
 }
 
@@ -204,4 +220,34 @@ export function countsOneSnapshot(sql: string, column = "as_of_date"): boolean {
     }
     return false;
   });
+}
+
+/** Only prove active scope for a direct account read or a position-to-account
+ * inner join. Other account shapes are useful history, never current proof. */
+export function warehouseAccountScope(sql: string) {
+  if (/\bv_position_history\b/i.test(sql)) return "unproven";
+  if (!/\bv_(?:accounts|positions)\b/i.test(sql)) return undefined;
+  if ((sql.match(/\bselect\b/gi) ?? []).length !== 1) return "unproven";
+  const parsed = parser.astify(sql, PARSE_OPTS);
+  const stmt: unknown = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!isNode(stmt) || !Array.isArray(stmt.from) || stmt.with || stmt._next) return "unproven";
+  const from = stmt.from as AstNode[];
+  const account = from.find(x => String(x.table).toLowerCase() === "v_accounts");
+  if (!account) return "unproven";
+  const alias = account.as ?? account.table;
+  function required(expr: unknown, predicate:(a:AstNode,b:AstNode)=>boolean): boolean {
+    if (!isNode(expr) || expr.type !== "binary_expr") return false;
+    if (expr.operator === "AND") return required(expr.left,predicate) || required(expr.right,predicate);
+    return expr.operator === "=" && isNode(expr.left) && isNode(expr.right) &&
+      (predicate(expr.left,expr.right) || predicate(expr.right,expr.left));
+  }
+  if (!required(stmt.where,(col,value)=>columnName(col)==="status" &&
+      (col.table===alias || (from.length===1 && !col.table)) &&
+      value.type==="single_quote_string" && value.value==="active")) return "unproven";
+  if (from.length===1) return "active";
+  const positions=from.find(x=>String(x.table).toLowerCase()==="v_positions");
+  if (positions && from.length===2 && from[1]!.join==="INNER JOIN" &&
+      required(from[1]!.on,(a,b)=>columnName(a)==="account_id" && columnName(b)==="account_id" &&
+        a.table===alias && b.table===(positions.as ?? positions.table))) return "active";
+  return "unproven";
 }

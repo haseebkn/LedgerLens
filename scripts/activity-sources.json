@@ -1,0 +1,12 @@
+{
+  "baseline": {
+    "agent/src/lib/grounding.ts": "a51eb9221d1802f64ff9d66375260a0b6d9251514808bfad6b1332ee7c24c750",
+    "agent/src/lib/citations.ts": "bdbff9f8f77a2a1fe14674ca36fb0ec6ba8fedf2df4035c3c34c575c0ce8045a",
+    "agent/src/lib/portfolio-arithmetic.ts": "91adb42074d5f5c0a8094496aa4857cff969680108902607807ef8de44051a73"
+  },
+  "candidate": {
+    "agent/src/lib/grounding.ts": "4205262d79acb72aec0693f15b70d5de65ae39c20214a30c5564963ce0070925",
+    "agent/src/lib/citations.ts": "bdbff9f8f77a2a1fe14674ca36fb0ec6ba8fedf2df4035c3c34c575c0ce8045a",
+    "agent/src/lib/portfolio-arithmetic.ts": "91adb42074d5f5c0a8094496aa4857cff969680108902607807ef8de44051a73"
+  }
+}

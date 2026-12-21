@@ -23,6 +23,7 @@ export interface AdvisorToolContext {
   tenant: TenantContext;
   traceId: string;
   model: string;
+  visibleSources?: ReadonlySet<string>;
   onProposalCreated?: (proposal: ProposalRecord) => void;
 }
 
@@ -48,7 +49,7 @@ const findClientsTool = advisorTool({
   inputSchema: z
     .object({
       holding: z.string().trim().min(1).max(15).optional().describe("Ticker symbol held by the household, e.g. 'MSFT'."),
-      min_aum: z.number().nonnegative().optional().describe("Minimum total household AUM in USD."),
+      min_aum: z.number().nonnegative().optional().describe("Minimum active household AUM in recorded units. Currency is unspecified."),
       last_review_before: z
         .string()
         .regex(DATE_RE, "must be YYYY-MM-DD")
@@ -188,6 +189,9 @@ const proposeCrmUpdateTool = advisorTool({
     })
     .strict(),
   async run(args) {
+    if (args.sources.some(id => !this.visibleSources?.has(id))) {
+      throw new Error("Proposal sources must be visible in this conversation.");
+    }
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
       kind: "crm_update",
@@ -217,6 +221,9 @@ const draftFollowUpTool = advisorTool({
     })
     .strict(),
   async run(args) {
+    if (args.sources.some(id => !this.visibleSources?.has(id))) {
+      throw new Error("Proposal sources must be visible in this conversation.");
+    }
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
       kind: "draft_follow_up",
@@ -246,6 +253,9 @@ const createTaskTool = advisorTool({
     })
     .strict(),
   async run(args) {
+    if (args.sources.some(id => !this.visibleSources?.has(id))) {
+      throw new Error("Proposal sources must be visible in this conversation.");
+    }
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
       kind: "create_task",

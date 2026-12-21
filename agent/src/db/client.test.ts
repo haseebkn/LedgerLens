@@ -78,3 +78,12 @@ describe("withTenantContext", () => {
     ).rejects.toThrow(/Invalid Postgres role name/);
   });
 });
+
+it("discards exactly once when rollback fails and propagates the original error", async () => {
+  const {pool,client,release}=makeFakePool();
+  await expect(withTenantContext(pool,{firmId:"f",advisorId:"a"},async()=>{
+    vi.mocked(client.query).mockRejectedValueOnce(new Error("rollback failed"));
+    throw new Error("original failure");
+  })).rejects.toThrow("original failure");
+  expect(release).toHaveBeenCalledExactlyOnceWith(true);
+});

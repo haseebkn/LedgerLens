@@ -85,6 +85,7 @@ export interface ProposalPayload {
   model: string;
   traceId: string;
   createdAt: string;
+  expiresAt?: string;
   decidedAt: string | null;
   decidedBy: string | null;
 }
@@ -110,7 +111,8 @@ export interface CitationWarningEvent extends TraceMeta {
 
 export interface TextCorrectionEvent extends TraceMeta {
   type: "text_correction";
-  /** Replaces the text streamed so far — issued when citation repair rewrites the answer. */
+  /** Older events without a discriminator were always citation repairs. */
+  correctionType?: "portfolio_render" | "citation_repair" | "repair_and_render";
   text: string;
   reason: string;
 }

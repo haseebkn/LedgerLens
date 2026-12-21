@@ -135,7 +135,7 @@ export async function judgeSingle(
 type Sample = JudgeResult | {error:string;costUsd?:number};
 
 export class JudgeSampleError extends Error {
-  constructor(readonly samples:Sample[], readonly costUsd:number) {
+  constructor(readonly samples:Sample[], readonly costUsd:number | undefined) {
     super("One or more judge samples failed.");
   }
 }
@@ -157,7 +157,8 @@ export async function judgeWithSpread(
   const responses = await Promise.allSettled(Array.from({ length:n }, () => judgeSingle(goldenCase, answerText, evidence)));
   const samples:Sample[] = responses.map(r => r.status === "fulfilled" ? r.value :
     {error:"Judge sample failed",costUsd:typeof r.reason?.costUsd === "number" ? r.reason.costUsd : undefined});
-  const judgeCostUsd = samples.reduce((sum,r) => sum+(r.costUsd ?? 0),0);
+  const judgeCostUsd = samples.every(r=>Number.isFinite(r.costUsd))
+    ? samples.reduce((sum,r) => sum+r.costUsd!,0) : undefined;
   const runs = samples.filter((r):r is JudgeResult => "score" in r);
   if (runs.length !== n) throw new JudgeSampleError(samples,judgeCostUsd);
   const scores = runs.map((r) => r.score);

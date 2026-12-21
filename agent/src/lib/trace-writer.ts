@@ -16,6 +16,7 @@ export interface TraceRecord {
   stop_reason: string;
   iterations: number;
   repaired: boolean;
+  portfolio_rendered?: boolean;
   errored: boolean;
   error_message: string | null;
   citations_valid: boolean;

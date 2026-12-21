@@ -21,13 +21,14 @@ const sheetSchema = z.strictObject({
 });
 
 function blindEvidence(row: CaseResult) {
-  if (!row.answerText?.trim() || !row.question?.trim() || !row.rubric?.trim() ||
+  if (typeof row.answerText !== "string" || !row.question?.trim() || !row.rubric?.trim() ||
       typeof row.judgeCitationsValid !== "boolean" || !Array.isArray(row.toolEvidence)) {
     throw new Error("Calibration requires modern private reports with evidence, rubrics and raw judge decisions.");
   }
   // Explicit allowlist. Never copy a judge verdict, scorer flags or model metadata.
   return {
     question: row.question,
+    signedInAdvisorId: row.signedInAdvisorId ?? null, asOf: row.evaluationTime ?? null,
     rubric: row.rubric,
     priorTurns: row.priorTurns ?? [],
     answer: row.answerText,
@@ -42,12 +43,13 @@ function selectAnswers(reports: EvalReport[], requested: number) {
   if (!sampleSize.safeParse(requested).success) throw new Error("Request 30 to 50 answers.");
   const pool = groupByCase(reports).flatMap(group => group.flatMap((row, i) => {
     if (row.errored) return [];
-    const evidence = blindEvidence(row);
+    // Compare the same JSON representation a reviewer actually receives.
+    const evidence = JSON.parse(JSON.stringify(blindEvidence(row))) as ReturnType<typeof blindEvidence>;
     const report = reports[i]!;
     const id = createHash("sha256")
-      .update(JSON.stringify([report.runAt, report.metadata, row.id, evidence]))
+      .update(JSON.stringify([requested, report.runAt, report.metadata, row.id, evidence]))
       .digest("hex");
-    return [{ id, row, evidence }];
+    return [{ id, row, evidence, judgeN: report.metadata!.judgeN }];
   }));
   // Stable shuffle independent of grades. Prefer coverage of distinct cases, then
   // allow a different answer to an already sampled case from another repetition.
@@ -56,7 +58,7 @@ function selectAnswers(reports: EvalReport[], requested: number) {
   const usedCases = new Set<string>();
   const primary: typeof pool = [], additional: typeof pool = [];
   for (const item of pool) {
-    const answer = item.row.answerText.trim();
+    const answer = JSON.stringify([item.row.id, item.evidence]);
     if (usedAnswers.has(answer)) continue;
     usedAnswers.add(answer);
     (usedCases.has(item.row.id) ? additional : primary).push(item);
@@ -100,9 +102,14 @@ export function calibrate(reports: EvalReport[], labels: unknown) {
   if (!parsed.success) throw new Error("Invalid review sheet or labels.");
   const sample = selectAnswers(reports, parsed.data.requested);
   const remaining = new Map(sample.map(item => [item.id, item]));
+  const gradedCases = new Set<string>();
   const decisions: Pair[] = [];
   const citations: Pair[] = [];
   const ordinal: Pair[] = [];
+  let excludedFractional = 0;
+  let excludedPanel = 0;
+  let aggregateOnly = 0;
+  const absoluteErrors: number[] = [];
   const disagreements: { id: string; decision: boolean; citation: boolean; score: boolean }[] = [];
   let abstained = 0;
   for (const { id, evidence, score, citationsValid, abstain } of parsed.data.reviews) {
@@ -116,18 +123,25 @@ export function calibrate(reports: EvalReport[], labels: unknown) {
       abstained++;
       continue;
     }
+    if ((score === null) !== (citationsValid === null)) throw new Error("Grade both axes or leave both blank.");
     if (score === null || citationsValid === null) continue;
     const row = item.row;
+    gradedCases.add(row.id);
     const judgePass = row.judgeScore >= 4 && row.judgeCitationsValid;
     const humanPass = score >= 4 && citationsValid;
     decisions.push([Number(judgePass), Number(humanPass)]);
     citations.push([Number(row.judgeCitationsValid), Number(citationsValid)]);
-    // An averaged, non-integer judge score is not an observed 1–5 category.
-    const integerScore = Number.isInteger(row.judgeScore);
-    if (integerScore) ordinal.push([row.judgeScore, score]);
+    // A panel of 3 and 5 did not assign category 4. Preserve full-sample
+    // decisions and score errors even when ordinal comparisons are unavailable.
+    if (!row.judgeSamples) aggregateOnly++;
+    if (!Number.isInteger(row.judgeScore)) excludedFractional++;
+    else if (row.judgeSpread > 0 || !row.judgeSamples || row.judgeSamples.length !== item.judgeN ||
+      row.judgeSamples.some(sample => !("score" in sample) || sample.score !== row.judgeScore)) excludedPanel++;
+    else ordinal.push([row.judgeScore, score]);
     const decision = judgePass !== humanPass;
     const citation = row.judgeCitationsValid !== citationsValid;
-    const scoreDiffers = integerScore && row.judgeScore !== score;
+    absoluteErrors.push(Math.abs(row.judgeScore - score));
+    const scoreDiffers = row.judgeScore !== score;
     if (decision || citation || scoreDiffers) {
       disagreements.push({ id, decision, citation, score: scoreDiffers });
     }
@@ -138,10 +152,24 @@ export function calibrate(reports: EvalReport[], labels: unknown) {
     graded: decisions.length,
     abstained,
     missing: sample.length - decisions.length - abstained,
-    minimumGraded: decisions.length >= 30,
-    decision: agreement(decisions),
+    distinctGradedCases: gradedCases.size,
+    minimumGraded: gradedCases.size >= 30,
+    decision: {
+      ...agreement(decisions),
+      judgeOnlyPass: decisions.filter(([judge,human]) => judge === 1 && human === 0).length,
+      humanOnlyPass: decisions.filter(([judge,human]) => judge === 0 && human === 1).length,
+    },
     citation: agreement(citations),
-    ordinal: { ...agreement(ordinal), weighting: "quadratic", excludedFractional: decisions.length - ordinal.length },
+    scoreError: { n: absoluteErrors.length,
+      meanAbsolute: absoluteErrors.length ? absoluteErrors.reduce((a,b) => a+b,0) / absoluteErrors.length : null,
+      atLeastOnePoint: absoluteErrors.filter(e => e >= 1).length },
+    // A selected subset can look perfect even when the excluded pairs disagree.
+    // Report its denominator but suppress kappa unless all graded pairs are ordinal.
+    ordinal: {
+      population: "complete unanimous integer panels", aggregateOnly, excludedPanel, ...agreement(ordinal),
+      ...(ordinal.length !== decisions.length ? { kappa: null, agreement: null, exact: null, unavailable: excludedPanel ? "discordant or incomplete panel" : "fractional judge means present" } : {}),
+      weighting: "quadratic", excludedFractional,
+    },
     disagreements,
   };
 }

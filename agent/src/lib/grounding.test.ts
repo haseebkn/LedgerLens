@@ -117,8 +117,8 @@ describe("count grounding", () => {
     ]);
   });
 
-  it("ignores zero counts and numbers that aren't record counts", () => {
-    expect(checkNumericGrounding("There were 0 transactions. It took 3 days and 2 calls.", evidence())).toEqual([]);
+  it("checks zero counts and ignores numbers that aren't record counts", () => {
+    expect(checkNumericGrounding("There were 0 transactions. It took 3 days and 2 calls.", evidence())).toHaveLength(1);
   });
 
   it("tags dollar warnings as amounts", () => {
@@ -313,7 +313,7 @@ describe("claims from the first live advisor evaluation", () => {
   const review = extractEvidence(JSON.stringify({
     result_id: "computed_review_878dc4075c3122fd",
     accounts: [
-      { row_id: "acct_0001", market_value: 278734.96, cash_balance: 37401.16, ytd_return_pct: 10.02 },
+      { row_id: "acct_0001", account_type:"RRSP", market_value: 278734.96, cash_balance: 37401.16, ytd_return_pct: 10.02 },
       { row_id: "acct_0002", market_value: 158310 },
     ],
     allocation: { actual: { equity_value: 205499.70 }, target: { equity_pct: 80 }, drift_pct: { equity: -32.98 } },

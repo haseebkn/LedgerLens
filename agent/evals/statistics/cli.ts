@@ -20,14 +20,16 @@ function readReports(paths: string[]) {
 function main([command, ...args]: string[]) {
   switch (command) {
     case "summary":
-      return summarizeRuns(readReports(args));
+      return args[0] === "--legacy" ? summarizeRuns(readReports(args.slice(1)), {legacy:true}) :
+        summarizeRuns(readReports(args));
     case "compare": {
       const split = args.indexOf("--candidate");
       if (args[0] !== "--baseline" || split < 2 || split === args.length - 1) {
         throw new Error("Supply --baseline old.json [...] --candidate new.json [...].");
       }
       const result = compareRuns(readReports(args.slice(1, split)), readReports(args.slice(split + 1)));
-      if (result.regression === true) process.exitCode = 1;
+      // A comparison cannot grant clearance from absence of an alarm.
+      process.exitCode = result.regression === true ? 1 : 3;
       return result;
     }
     case "blind": {

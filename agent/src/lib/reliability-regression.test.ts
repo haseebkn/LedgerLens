@@ -16,6 +16,22 @@ const verify = (s: string, result: unknown = portfolio) =>
   verifyFinancialClaims(s + " [computed_r]", extractEvidence(JSON.stringify(result)));
 
 describe("financial review regressions", () => {
+  it.each(["Portfolio market value is $750", "Portfolio value is $750", "Portfolio return is 10%",
+    "Annual tuition is $200", "Cash balance is $200"])("rejects mismatched evidence for %s", line => {
+    const result = { ...portfolio, cash_flows_12m: { cash_inflow: 200 }, cash_value: 99 };
+    expect(verify(line, result).map(c => c.status)).toEqual([expect.stringMatching(/^(unsupported|insufficient_evidence)$/)]);
+  });
+
+  it("distinguishes cash balances from flows and accepts recomputed portfolio totals", () => {
+    const result = { ...portfolio, cash_balance: 99, cash_flows_12m: { cash_inflow: 200 } };
+    for (const line of ["Cash balance is $99", "Inflows were $200", "Portfolio value is $1,000", "Portfolio return is 7%"]) {
+      expect(verify(line, result)[0]?.status, line).toBe("verified");
+    }
+  });
+
+  it.each(["Annual tuition is $200", "Tuition: $200", "Insurance is $200"])("rejects an unrelated flat cash field for %s", line => {
+    expect(verify(line, { result_id: "computed_r", cash_value: 200 })[0]?.status).toBe("insufficient_evidence");
+  });
   it.each([19, 26])("keeps a %i-transaction period total separate from the dividend count", n => {
     const result = { result_id: "computed_r", cash_flows_12m: {
       contributions: 500, withdrawals: -100, dividends: 1234.56, transaction_count: n,
@@ -87,6 +103,8 @@ describe("financial review regressions", () => {
       expect(verifyFinancialClaims(date+" contributions were $4,000 [computed_10]",data)[0]!.status).not.toBe("verified");
     }
     expect(verifyFinancialClaims("October 2026 contributions were $4,000 [computed_10]",data).map(c=>c.status)).toEqual(["verified"]);
+    expect(verifyFinancialClaims("nov net flows were $4,500 higher than oct [computed_10, computed_11]",data)[0]?.method)
+      .toBe("difference");
     const comparison = "November's net investment was $4,500 higher than October's ($7,500 vs. $3,000) [computed_10, computed_11]";
     expect(verifyFinancialClaims(comparison,data).map(c=>c.status)).toEqual(["verified","verified","verified"]);
     expect(verifyFinancialClaims(comparison.replace("$7,500 vs. $3,000","$3,000 vs. $7,500"),data)
@@ -127,4 +145,61 @@ it("does not promote partial pages to household totals", () => {
   const result = {result_id:"computed_r",client_count:2,clients:[{household_id:"hh_a"},{household_id:"hh_b"}]};
   expect(verify("2 households",result)[0]?.status).toBe("verified");
   expect(verify("2 households",{...result,truncated:true})[0]?.status).toBe("insufficient_evidence");
+});
+
+describe("independent financial review",()=>{
+  it.each(["Monthly spending is $200","Rent is $200","Cost basis is $200","Portfolio cash is $200"])(
+    "does not borrow unrelated amounts for %s",text=>{
+      const result={result_id:"computed_r",accounts:[{account_id:"acct_1",cash_balance:200,market_value:300},{account_id:"acct_2",cash_balance:100,market_value:300}]};
+      expect(verify(text,result)[0]?.status).not.toBe("verified");
+    });
+  it.each(["summary", "body_text", "description", "meeting_summary"])("does not use computed %s as structured evidence", field => {
+    const claims = verify("The amount is $200", { result_id: "computed_r", [field]: "Client discussed $200" });
+    expect(claims).toHaveLength(1);
+    expect(claims[0]?.status).not.toBe("verified");
+  });
+  it("excludes generated proposal text",()=>{
+    const facts=extractEvidence(JSON.stringify({proposal_id:"prop_1",summary:"Estimated $200"}));
+    expect(verifyFinancialClaims("Estimated $200 [prop_1].",facts)[0]?.status).not.toBe("verified");
+  });
+  it("rejects a dividend amount borrowed from unrelated meeting prose",()=>{
+    expect(verify("Dividends were $200",{result_id:"computed_r",recent_meetings:[
+      {row_id:"note_a",excerpt:"Annual tuition was $200"}]})[0]?.status).not.toBe("verified");
+  });
+  it("invalidates weights and drifts when account dates disagree",()=>{
+    const result={...portfolio,accounts:portfolio.accounts.map((a,i)=>({...a,as_of_date:"2026-01-0"+(i+1)})),
+      allocation:{...portfolio.allocation,actual:{equity_value:600,equity_pct:60},drift_pct:{equity:-10}}};
+    for(const s of ["Equity is 60%","ABC weight is 20%","Equity drift -10 pp"])
+      expect(verify(s,result)[0]?.status,s).not.toBe("verified");
+  });
+  it("rejects stale net flows when withdrawal sign is invalid",()=>{
+    expect(verify("Net flows were $400",{result_id:"computed_r",totals:{
+      contributions:500,withdrawals:100,net_flows:400}})[0]?.status).not.toBe("verified");
+  });
+});
+
+it("checks the metric, snapshot date and scope even for matching values", () => {
+  expect(verify("ABC market value is $200")[0]?.status).toBe("verified");
+  expect(verify("Monthly childcare is $200")[0]?.status).not.toBe("verified");
+  expect(verify("Attrition is 7%")[0]?.status).not.toBe("verified");
+  expect(verify("AUM increased 7%")[0]?.status).not.toBe("verified");
+  expect(verify("Weighted YTD return is 7%")[0]?.status).toBe("verified");
+  const profile = {...portfolio, household:{total_aum:900}, as_of_date:"2026-12-04"};
+  expect(verify("AUM was $900",profile)[0]?.status).not.toBe("verified");
+  expect(verify("AUM as of 2026-12-04 was $1,000",profile)[0]?.status).toBe("verified");
+  expect(verify("AUM as of 2026-11-04 was $1,000",profile)[0]?.status).not.toBe("verified");
+  const flows = {result_id:"computed_r",cash_flows_12m:{period_end:"2026-12-04",contributions:500}};
+  expect(verify("Contributions through 2026-12-04 were $500",flows)[0]?.status).toBe("verified");
+  expect(verify("Contributions through 2026-12-05 were $500",flows)[0]?.status).not.toBe("verified");
+});
+
+it("keeps activity subtypes and computed citations separate", () => {
+  const activity = {result_id:"computed_r",household_id:"hh_1",
+    totals:{contribution_count:2,withdrawal_count:1,transaction_count:10,contributions:500}};
+  expect(verify("2 contribution transactions",activity)[0]?.status).toBe("verified");
+  expect(verify("10 contribution transactions",activity)[0]?.status).not.toBe("verified");
+  expect(verify("Contributions: $500 (10 transactions)",activity)[1]?.status).not.toBe("verified");
+  expect(verify("Contributions: $500",activity)[0]?.status).toBe("verified");
+  expect(verifyFinancialClaims("Contributions: $500 [hh_1]",extractEvidence(JSON.stringify(activity)))[0]?.status)
+    .not.toBe("verified");
 });

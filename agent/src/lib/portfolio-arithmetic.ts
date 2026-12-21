@@ -30,20 +30,29 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 /** Activity tool windows are inclusive at the start and exclusive at the end. */
 export function activityMonth(row: Row): string | undefined {
   const { period } = row;
-  if (!isRow(period) || typeof period.start !== "string" || !/^\d{4}-(?:0[1-9]|1[0-2])-01$/.test(period.start)) return;
+  if (!isRow(period) || period.end_inclusive === true || typeof period.start !== "string" || !/^\d{4}-(?:0[1-9]|1[0-2])-01$/.test(period.start)) return;
   const date = new Date(period.start);
   const month = date.toLocaleString("en", { month: "long", timeZone: "UTC" });
   date.setUTCMonth(date.getUTCMonth() + 1);
   if (date.toISOString().slice(0, 10) === period.end) return month;
 }
 
+// Older tool payloads omit status when already filtered by the query.
+export function activeAccounts(value: unknown) {
+  return Array.isArray(value)
+    ? value.filter(row => !isRow(row) || !("status" in row) || row.status === "active")
+    : value;
+}
+
 // Recompute only from complete, compatible inputs. A null entry prevents a
 // displayed aggregate from passing as its own proof when its inputs are invalid.
 export function recalculatePortfolio(record: Row, currency?: string): Map<string, Calculation | null> {
   const results = new Map<string, Calculation | null>();
-  const { accounts, allocation } = record;
+  const { allocation } = record;
+  const accounts = activeAccounts(record.accounts);
   let aum = scalarNumber(record.total_aum);
   if (Array.isArray(accounts)) {
+    results.set("total_cash_balance", null);
     results.set("total_aum", null);
     results.set("weighted_ytd_return_pct", null);
     aum = null;
@@ -71,7 +80,7 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
       if (cash.every(v => v !== null)) {
         results.set("total_cash_balance", { method: "sum", value: round2(cash.reduce((s, v) => s + v, 0)), currency: code });
       }
-      if (markets.every(v => v !== null)) {
+      if (markets.every(v => v !== null) && markets.every(v => v >= 0)) {
         aum = round2(markets.reduce((s, v) => s + v, 0));
         results.set("total_aum", { method: "sum", value: aum, currency: code });
         const groups = new Map<string, { total: number; count: number }>();
@@ -96,11 +105,28 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
     }
   }
 
+  const invalidClassification = Array.isArray(record.holdings) && record.holdings.some(h =>
+    isRow(h) && "asset_class" in h && !["equity","fixed_income","cash"].includes(String(h.asset_class)));
+  const invalidBase = (Array.isArray(accounts) || record.total_aum !== undefined) && (aum === null || aum <= 0);
   if (isRow(allocation) && isRow(allocation.actual)) {
-    for (const asset of ["equity", "fixed_income", "cash"]) {
+    const assets = ["equity", "fixed_income", "cash"];
+    const actualValues = allocation.actual;
+    const amounts = assets.map(asset => scalarNumber(actualValues[asset + "_value"]));
+    const inconsistent = aum !== null && amounts.every(v => v !== null) &&
+      Math.abs(round2(amounts.reduce((sum,n) => sum+n,0)) - aum) > 0.011;
+    for (const asset of assets) {
       const pct = asset + "_pct";
+      if (invalidBase || inconsistent || invalidClassification) {
+        results.set("allocation.actual." + pct, null);
+        results.set("allocation.drift_pct." + asset, null);
+        continue;
+      }
       const amount = scalarNumber(allocation.actual[asset + "_value"]);
       let actual = scalarNumber(allocation.actual[pct]);
+      if (amount === null && aum !== null) {
+        results.set("allocation.actual." + pct, null);
+        actual = null;
+      }
       if (amount !== null && aum !== null && aum > 0) {
         actual = round2(100 * amount / aum);
         results.set("allocation.actual." + pct, { method: "allocation", value: actual });
@@ -108,6 +134,8 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
       const target = isRow(allocation.target) ? scalarNumber(allocation.target[pct]) : null;
       if (actual !== null && target !== null) {
         results.set("allocation.drift_pct." + asset, { method: "difference", value: round2(actual - target) });
+      } else {
+        results.set("allocation.drift_pct." + asset, null);
       }
     }
   }
@@ -118,9 +146,21 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
     record.holdings.forEach((holding, i) => {
       if (!isRow(holding) || typeof holding.symbol !== "string") return;
       const value = scalarNumber(holding.market_value);
-      if (value === null || (currencyOf(holding) ?? currency) !== currency) return;
       const symbol = holding.symbol;
       const prefix = "holdings." + i + ".";
+      const basis = scalarNumber(holding.cost_basis);
+      if ("cost_basis" in holding || "market_value" in holding) {
+        results.set(prefix + "unrealized_gain", value !== null && basis !== null
+          ? {method:"difference", value:round2(value-basis), symbol, currency:currencyOf(holding) ?? currency}
+          : null);
+      }
+      const invalidClass = "asset_class" in holding &&
+        !["equity", "fixed_income", "cash"].includes(String(holding.asset_class));
+      if (invalidClass || invalidBase || (currencyOf(holding) ?? currency) !== currency || value === null) {
+        results.set(prefix + "weight_pct", null);
+        results.set(prefix + "equity_fixed_weight_pct", null);
+        return;
+      }
       if (aum !== null && aum > 0) {
         results.set(prefix + "weight_pct", { method: "allocation", value: round2(100 * value / aum), symbol });
       }
@@ -139,6 +179,7 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
     const { contributions, withdrawals } = flows;
     const incoming = scalarNumber(contributions);
     const outgoing = scalarNumber(withdrawals);
+    if ("contributions" in flows || "withdrawals" in flows) results.set(key + ".net_flows", null);
     if (incoming !== null && outgoing !== null && outgoing <= 0 && incoming >= 0) {
       results.set(key + ".net_flows", { method: "sum", value: round2(incoming + outgoing), currency });
     }

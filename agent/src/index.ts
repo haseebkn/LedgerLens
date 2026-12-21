@@ -29,9 +29,10 @@ import { getAdvisorRowById } from "./advisor/queries.js";
 import {
   beginThreadTurn, createThread, finishThreadTurn, getThread, listThreads, renewThreadTurn, ThreadBusyError, ThreadNotFoundError,
 } from "./db/threads.js";
-import { collectThreadEvidence, threadDisplayEvents } from "./lib/thread-evidence.js";
+import { advanceThreadAnswer, collectThreadEvidence, threadDisplayEvents } from "./lib/thread-evidence.js";
 import {
   decideProposal,
+  reserveChatRequest,
   listAuditLog,
   listProposals,
   ProposalConflictError,
@@ -115,6 +116,11 @@ export function createApp(options: AppOptions) {
     await next();
   });
 
+  app.onError((_error, c) => {
+    logger.error({ trace_id: c.get("requestId"), route: c.req.routePath }, "Unhandled request error");
+    return c.json({ error: "Internal server error" }, 500);
+  });
+
   // nosniff, frame denial, no referrer leakage, etc. on every API response.
   app.use("*", secureHeaders());
 
@@ -170,12 +176,16 @@ export function createApp(options: AppOptions) {
 
   const auth = requireAuth({ mode: options.authMode, verify: options.verify });
   const protect: MiddlewareHandler<{ Variables: AuthVariables }> = (c, next) => (PUBLIC_PATHS.has(c.req.path) ? next() : auth(c, next));
+  app.use("/api/*", async (c, next) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+  });
   app.use("/api/*", protect);
 
   app.get("/api/metrics", async (c) => {
     try {
       if (options.advisorPool) {
-        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
         if (!session) return c.json({ error: "Advisor account not found" }, 403);
         const range = z.coerce.number().int().min(1).max(365).safeParse(c.req.query("days") ?? 30);
         if (!range.success) return c.json({ error: "Choose between 1 and 365 days" }, 400);
@@ -188,7 +198,13 @@ export function createApp(options: AppOptions) {
     }
   });
 
-  app.get("/api/evals/latest", (c) => {
+  app.get("/api/evals/latest", async (c) => {
+    // Local reports describe a shared synthetic benchmark. Never expose the
+    // host's report directory to a real advisor or an unmapped principal.
+    if (options.advisorPool) {
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
+      if (!session?.isSynthetic) return c.json({ error: "Benchmark unavailable for this account" }, 403);
+    }
     const report = getLatestEvalReport();
     if (!report) return c.json({ error: "No eval report yet â€” run `npm run eval` in agent/." }, 404);
     return c.json(report);
@@ -199,7 +215,7 @@ export function createApp(options: AppOptions) {
     try {
       let trace;
       if (options.advisorPool) {
-        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
         if (!session) return c.json({ error: "Advisor account not found" }, 403);
         trace = await getAdvisorTrace(options.advisorPool, session, traceId);
       } else {
@@ -220,7 +236,7 @@ export function createApp(options: AppOptions) {
     try {
       let row;
       if (options.advisorPool) {
-        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+        const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
         if (!session) return c.json({ error: "Advisor account not found" }, 403);
         row = await getAdvisorRowById(options.advisorPool, session, rowId);
       } else {
@@ -245,7 +261,7 @@ export function createApp(options: AppOptions) {
   app.get("/api/advisor/context", async (c) => {
     if (!options.advisorPool) return c.json({ advisorMode: false });
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       return c.json({ advisorMode: true, ...session });
     } catch (e) {
@@ -256,7 +272,7 @@ export function createApp(options: AppOptions) {
 
   app.get("/api/threads", async (c) => {
     if (!options.advisorPool) return c.json({ threads: [] });
-    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
     if (!session) return c.json({ error: "Advisor account not found" }, 403);
     c.header("Cache-Control", "no-store");
     return c.json({ threads: await listThreads(options.advisorPool, session) });
@@ -264,7 +280,7 @@ export function createApp(options: AppOptions) {
 
   app.post("/api/threads", async (c) => {
     if (!options.advisorPool) return c.json({ error: "Advisor mode is not enabled" }, 404);
-    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
     if (!session) return c.json({ error: "Advisor account not found" }, 403);
     return c.json(await createThread(options.advisorPool, session), 201);
   });
@@ -273,7 +289,7 @@ export function createApp(options: AppOptions) {
     if (!options.advisorPool) return c.json({ error: "Advisor mode is not enabled" }, 404);
     const id = z.uuid().safeParse(c.req.param("id"));
     if (!id.success) return c.json({ error: "Invalid thread ID" }, 400);
-    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+    const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
     if (!session) return c.json({ error: "Advisor account not found" }, 403);
     const thread = await getThread(options.advisorPool, session, id.data);
     if (!thread) return c.json({ error: "Conversation not found" }, 404);
@@ -288,7 +304,7 @@ export function createApp(options: AppOptions) {
       ? (rawStatus as ProposalStatus)
       : undefined;
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       const proposals = await listProposals(options.advisorPool, session, { status });
       return c.json({ advisorMode: true, proposals });
@@ -302,7 +318,10 @@ export function createApp(options: AppOptions) {
     after: z.record(z.string(), z.unknown()).optional(),
   }).strict();
 
-  app.post("/api/proposals/:id/approve", async (c) => {
+  app.post("/api/proposals/:id/approve", bodyLimit({
+    maxSize: 128 * 1024,
+    onError: c => c.json({ error: "Approval body exceeds 128 KiB" }, 413),
+  }), async (c) => {
     if (!options.advisorPool) return c.json({ error: "Advisor mode is not enabled" }, 404);
     const rawBody = await c.req.text();
     let body: unknown = {};
@@ -316,7 +335,7 @@ export function createApp(options: AppOptions) {
     const parsed = ApproveBodySchema.safeParse(body);
     if (!parsed.success) return c.json({ error: "Invalid approval payload", details: parsed.error.issues }, 400);
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       const result = await decideProposal(options.advisorPool, session, {
         proposalId: c.req.param("id"),
@@ -337,7 +356,7 @@ export function createApp(options: AppOptions) {
   app.post("/api/proposals/:id/reject", async (c) => {
     if (!options.advisorPool) return c.json({ error: "Advisor mode is not enabled" }, 404);
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       const result = await decideProposal(options.advisorPool, session, {
         proposalId: c.req.param("id"),
@@ -356,7 +375,7 @@ export function createApp(options: AppOptions) {
   app.get("/api/audit-log", async (c) => {
     if (!options.advisorPool) return c.json({ advisorMode: false, entries: [] });
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"));
+      const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       const entries = await listAuditLog(options.advisorPool, session, 100);
       return c.json({ advisorMode: true, entries });
@@ -388,7 +407,7 @@ export function createApp(options: AppOptions) {
 
     const userId = c.get("userId");
     try {
-      const session = await resolveAdvisorSession(options.advisorPool, userId);
+      const session = await resolveAdvisorSession(options.advisorPool, userId, undefined, options.authMode);
       if (!session) return c.json({ error: "Advisor account not found" }, 403);
       const result = await ingestDocument(
         options.advisorPool,
@@ -431,6 +450,10 @@ export function createApp(options: AppOptions) {
   }));
 
   app.post("/api/chat", async (c) => {
+    const requestKey = c.req.header("Idempotency-Key");
+    if (requestKey !== undefined && !z.string().uuid().safeParse(requestKey).success) {
+      return c.json({error:"Idempotency-Key must be a UUID."},400);
+    }
     const body = await c.req.json().catch(() => null);
     const parsed = ChatRequestSchema.safeParse(body);
     if (!parsed.success) {
@@ -441,7 +464,7 @@ export function createApp(options: AppOptions) {
     let advisorSession = null;
     if (options.advisorPool) {
       try {
-        advisorSession = await resolveAdvisorSession(options.advisorPool, userId);
+        advisorSession = await resolveAdvisorSession(options.advisorPool, userId, undefined, options.authMode);
       } catch {
         return c.json({ error: "Advisor context is unavailable. Please try again." }, 503);
       }
@@ -469,11 +492,32 @@ export function createApp(options: AppOptions) {
         throw error;
       }
     }
+    const releaseUnusedTurn = async () => {
+      if (thread) await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId)
+        .catch(() => logger.error({trace_id:traceId,route:"/api/chat"}, "Conversation lease release failed"));
+    };
     const decision = options.limiter.begin(userId);
     if (!decision.allowed) {
-      if (thread) await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId);
+      await releaseUnusedTurn();
       c.header("Retry-After", String(decision.retryAfterSeconds));
       return c.json({ error: decision.message, reason: decision.reason, retryAfterSeconds: decision.retryAfterSeconds }, 429);
+    }
+    if (requestKey && advisorSession && options.advisorPool) {
+      let reservation;
+      try {
+        reservation = await reserveChatRequest(options.advisorPool, advisorSession, requestKey,
+          parsed.data.message, parsed.data.thread_id);
+      } catch {
+        reservation = "unavailable";
+      }
+      if (reservation !== "new") {
+        decision.cancelBeforeStart();
+        await releaseUnusedTurn();
+        if (reservation === "unavailable") return c.json({error:"Request tracking unavailable."},503);
+        return c.json({error: reservation === "repeat"
+          ? "Request already accepted. Check the conversation and pending proposals before retrying."
+          : "Idempotency key already used for a different request."},409);
+      }
     }
     const startedAt = Date.now();
     let finish!: () => void;
@@ -521,8 +565,7 @@ export function createApp(options: AppOptions) {
             : {}),
         })) {
           if (thread) {
-            if (event.type === "text_delta") answer += event.text;
-            if (event.type === "text_correction") answer = event.text;
+            answer = advanceThreadAnswer(answer, event);
             if (event.type === "done" && !controller.signal.aborted && answer.trim()) {
               await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId, {
                 question: parsed.data.message, answer, events: threadDisplayEvents([...events, event]),

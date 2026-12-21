@@ -6,7 +6,8 @@
  */
 
 export const CITATION_PATTERN = /\[\s*([\w-]+(?:\s*[,;]\s*[\w-]+)*)\s*\](?!\()/g;
-const isReference = (id: string) => /[_-]/.test(id);
+const isReference = (id: string) => id.includes("_") ||
+  /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id);
 const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
 const PROVENANCE_KEYS = new Set([
@@ -46,11 +47,17 @@ export function extractRowIdsFromToolResult(toolResultText: string): string[] {
     if (Array.isArray(value)) {
       value.forEach(visit);
     } else if (value !== null && typeof value === "object") {
+      // Warehouse columns are arbitrary projections. Only the server-generated
+      // result identifier has provenance, never a column alias inside a row.
+      if ("result_id" in value && typeof value.result_id === "string" && value.result_id.startsWith("computed_pgquery_")) {
+        add(value.result_id);
+        return;
+      }
       for (const [key, child] of Object.entries(value)) {
         if (PROVENANCE_KEYS.has(key)) add(child);
         else if ((key === "sample_row_ids" || key === "position_ids" || key === "sources") && Array.isArray(child)) {
           child.forEach(add);
-        } else if (!["raw_payload","filters","query","sql","input","arguments","after"].includes(key)) {
+        } else if (!["raw_payload","filters","query","sql","input","arguments","after","before","before_json","after_json"].includes(key)) {
           visit(child);
         }
       }

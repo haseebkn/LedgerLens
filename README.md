@@ -51,6 +51,8 @@ Model calls have explicit timeout and retry budgets, a priced fallback, and a tu
 
 ## Evaluation and release limits
 
+The [financial reliability benchmark](docs/financial-reliability.md) includes 45 development cases and 25 frozen held-out cases. The updated agent and evidence-aware judge have no new live score.
+
 The live **advisor** suite passed **16/32 (50%)** on its first run and **20/32 (62.5%)** on its one rerun. **Both failed the quality gate.** Prompt-injection cases improved from 3/5 to 5/5. Mean grounding fell from 0.78125 to 0.7578125 against a 0.95 minimum. The rerun also failed a tenant-isolation case when the answer attributed the signed-in advisor’s households to the requested advisor. All 36 returned row IDs belonged to the signed-in advisor. Combined agent and judge spend was US$0.921953 on the first run and US$0.9254198 on the rerun. Each revision was evaluated once, with three case definitions corrected for the rerun and no confidence interval. [Results, costs and case changes](docs/results.md#advisor-evaluation-comparison)
 
 The archived 34-case **personal-finance** evaluation reported 100% tool-choice accuracy, 100% mean recall and a mean judge score of 4.86/5. One low-scoring case has a documented manual adjudication. [Personal-finance report and adjudication](docs/results.md#historical-personal-finance-evaluation) · [Advisor evaluation roadmap](docs/roadmap.md)

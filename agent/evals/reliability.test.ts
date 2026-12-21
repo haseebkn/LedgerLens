@@ -26,7 +26,7 @@ describe("advisor reliability CLI, offline", () => {
     expect(heldout.live).toBe(false);
   });
   it("validates budgets and rejects ambiguous, invalid or leaked splits before execution", () => {
-    for (const args of [["--live"], ["--live", "--budget-usd", "0"], ["--budget-usd", "NaN"],
+    for (const args of [["--live","--budget-usd","1"], ["--live"], ["--live", "--budget-usd", "0"], ["--budget-usd", "NaN"],
       ["--judge-n", "1.5"], ["--split", "all"], ["--repetitions", "2"], ["--subset", "1"],
       ["--split", "heldout", "--subset", "3"], ["--split", "development", "--subset", "0"]]) {
       expect(() => planEvaluation(args)).toThrow();
@@ -75,6 +75,7 @@ describe("metered batch reporting with scripted turns", () => {
     const summary = await runBatch(plan, settings, execute, meter);
     expect(execute).toHaveBeenCalledTimes(9);
     expect(summary.complete).toBe(true);
+    if (!summary.overall) throw new Error("Missing complete summary");
     expect(summary.overall.totalCostUsd).toBeCloseTo(0.108);
     expect(summary.overall.pass3).toMatchObject({ passed: 3, n: 3 });
     expect(summary.gates).toHaveLength(3);
@@ -97,4 +98,11 @@ describe("metered batch reporting with scripted turns", () => {
     expect(readdirSync(files("reliability"))).toEqual(["budget.json"]);
     expect(readdirSync(join(files("private"), "checkpoints"))).toEqual(["1-1.json"]);
   });
+});
+it("saves an explicit incomplete summary on an early failed repetition",async()=>{
+  const {plan,settings,files,meter,execute}=batch();
+  const result=await runBatch(plan,settings,async c=>({...await execute(c),errored:true,errorStage:"agent"}),meter);
+  expect(result).toMatchObject({complete:false,expected:3,recorded:1,overall:null});
+  expect(JSON.parse(readFileSync(join(files("reliability"),"summary.json"),"utf8"))).toEqual(result);
+  expect(execute).toHaveBeenCalledTimes(3);
 });

@@ -135,7 +135,7 @@ describe("independent evidence-aware judge", () => {
     expect(vote.samples).toHaveLength(3);
     create.mockResolvedValueOnce(response(5,true)).mockRejectedValueOnce(new Error("failed"));
     await expect(judgeWithSpread(example,"",2)).rejects.toMatchObject({
-      samples:[{score:5},{error:expect.any(String)}],costUsd:vote.samples[0]!.costUsd,
+      samples:[{score:5},{error:expect.any(String)}],costUsd:undefined,
     });
   });
 

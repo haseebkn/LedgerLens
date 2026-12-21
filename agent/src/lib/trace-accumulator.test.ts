@@ -37,7 +37,16 @@ describe("buildTraceRecord", () => {
     expect(record.total_duration_ms).toBe(1200);
   });
 
-  it("marks citations invalid and repaired=true when a text_correction fired", () => {
+  it.each(["portfolio_render","citation_repair","repair_and_render"] as const)(
+    "classifies %s independently of its human-readable reason", correctionType => {
+      const record=buildTraceRecord([
+        {type:"text_correction",traceId:"t1",text:"Answer",reason:"Updated",correctionType}, DONE()
+      ],"Review");
+      expect(record.repaired).toBe(correctionType!=="portfolio_render");
+      expect(record.citations_valid).toBe(correctionType==="portfolio_render");
+      expect(record.portfolio_rendered).toBe(correctionType!=="citation_repair");
+    });
+  it("preserves the default repair semantics for legacy events", () => {
     const events: AgentStreamEvent[] = [
       { type: "text_delta", traceId: "t1", text: "Bad citation [fake_id]." },
       { type: "text_correction", traceId: "t1", text: "Fixed answer.", reason: "removed fake_id" },

@@ -162,7 +162,7 @@ def _build_anchor_households(end: date) -> tuple[list[dict], list[dict]]:
             "target_cash_pct": 10,
             "last_review_date": (end - timedelta(days=229)).isoformat(),  # > 6 months ago
             "next_review_date": (end + timedelta(days=14)).isoformat(),
-            "notes_summary": "Dual-custodian client (Harbour Clearing & Northstar Custody); overweight equity with MSFT position.",
+            "notes_summary": "Dual-custodian client (Harbour Clearing & Northstar Custody); holds MSFT. Use current positions to calculate allocation drift.",
             "updated_at": _iso_dt(end - timedelta(days=60), 14, 0),
         },
         {

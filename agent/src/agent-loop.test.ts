@@ -26,6 +26,7 @@ import { collectThreadEvidence, threadHistory } from "./lib/thread-evidence.js";
 function makeStream(options: {
   texts?: string[];
   tool?: boolean;
+  review?: boolean;
   usage?: Record<string, number>;
   waitAfterText?: Promise<void>;
 } = {}) {
@@ -33,7 +34,7 @@ function makeStream(options: {
   const message = {
     content: [
       ...texts.map((text) => ({ type: "text", text })),
-      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: "query_warehouse", input: {} }] : []),
+      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.review ? "prepare_portfolio_review" : "query_warehouse", input: {} }] : []),
     ],
     stop_reason: options.tool ? "tool_use" : "end_turn",
     usage: options.usage ?? { input_tokens: 100, output_tokens: 20 },
@@ -354,5 +355,152 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(stream.abort).toHaveBeenCalledOnce();
     expect(stream.finalMessage).not.toHaveBeenCalled();
     expect(events.at(-1)).toMatchObject({ type: "error", fatal: true });
+  });
+});
+
+import { createResultId } from "./lib/result-id.js";
+import { TurnReviewTables } from "./lib/review-tables.js";
+import type { FinancialClaim } from "./lib/grounding.js";
+
+function reviewExample(household_id="hh_sierra"){
+  const payload={household_id,total_aum:1000,accounts:[{account_id:"acct_sierra",market_value:1000}],
+    drift_unit:"percentage_points",weight_basis:"total_aum",
+    allocation:{actual:{equity_pct:50,fixed_income_pct:30,cash_pct:20,equity_value:500,fixed_income_value:300,cash_value:200},
+      target:{equity_pct:55,fixed_income_pct:35,cash_pct:10},drift_pct:{equity:-5,fixed_income:-5,cash:10}},
+    holdings:[{symbol:"KLM",market_value:500,cost_basis:420,weight_pct:50,unrealized_gain:80}]};
+  const id=createResultId("review",payload);
+  return {id,content:JSON.stringify({result_id:id,...payload}),line:"Portfolio tables for "+household_id+" ["+id+"]"};
+}
+it("delivers current review tables through the advisor stream before final citation and claim scoring",async()=>{
+  const {id,content,line}=reviewExample();
+  configureRunner([makeStream({tool:true,review:true}),makeStream({texts:["Brief\n"+line+"\nEnd"]})],content);
+  const events:AgentStreamEvent[]=[];
+  let claims:FinancialClaim[]=[];
+  const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+  for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Show allocation and holdings tables.",
+    onFinancialClaims:value=>{claims=value;}})) events.push(e);
+  const text=events.find(e=>e.type==="text_correction")?.text;
+  expect(text).toContain("Brief");
+  expect(text).toContain("| KLM | $500.00 | 50.00% | $80.00 | ["+id+"] |");
+  expect(text).toContain("End");
+  expect(claims).toHaveLength(15);
+  expect(claims.every(c=>c.status==="verified" && c.sourceIds[0]===id)).toBe(true);
+  expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(0);
+  expect(events.at(-1)?.type).toBe("done");
+});
+it("blocks historical, wrong-owner, mixed, modified and repeated directives",()=>{
+  const a=reviewExample(),b=reviewExample("hh_delta");
+  const state=new TurnReviewTables();
+  state.observe("query_warehouse",a.content);
+  expect(state.expand(a.line)).toContain("unavailable");
+  state.observe("prepare_portfolio_review",a.content.replace("500","501"));
+  expect(state.expand(a.line)).toContain("unavailable");
+  state.observe("prepare_portfolio_review",a.content);
+  expect(state.expand(a.line.replace("hh_sierra","hh_delta"))).toContain("unavailable");
+  expect(state.expand(a.line+"\n"+a.line)).not.toContain("KLM");
+  expect(state.expand("Example "+a.line)).toBe("Example "+a.line);
+  state.observe("prepare_portfolio_review",b.content);
+  expect(state.expand(b.line)).not.toContain("KLM");
+  const stale=new TurnReviewTables();
+  stale.observe("prepare_portfolio_review",a.content);
+  stale.observe("get_client_profile",JSON.stringify({row_id:"hh_delta",household:{household_id:"hh_delta"},accounts:[]}));
+  expect(stale.expand(a.line)).toContain("unavailable");
+});
+
+it("renders separated facts from a single current result, never a proposal or guessed field",()=>{
+  const state=new TurnReviewTables(), a=reviewExample();
+  const line=(field:string)=>a.line.replace("tables","fact "+field);
+  state.observe("prepare_portfolio_review",a.content);
+  expect(state.expand(line("equity.drift")+"\n"+line("KLM.weight"))).toEqual(
+    "Equity drift is -5.00 pp ["+a.id+"].\nKLM weight is 50.00% of total AUM ["+a.id+"].");
+  expect(state.expand(line("XYZ.weight"))).toContain("unavailable");
+  state.observe("prepare_portfolio_review","");
+  expect(state.expand(line("accounts"))).toContain("unavailable");
+});
+it("requires matching, typed transaction evidence and invalidates a failed refresh",()=>{
+  const state=new TurnReviewTables();
+  for (const type of ["RRSP",null]) {
+    const row={transaction_id:"txn_00021",row_id:"txn_00021",account_id:"acct_priya_rrsp",account_type:type,txn_type:"contribution",amount:5000,txn_date:"2026-10-05"};
+    const payload={household_id:"hh_priya_nair",transactions:[row],period:{start:"2026-10-01",end:"2026-11-01"}};
+    const id=createResultId("activity",payload);
+    const line="Portfolio fact txn_00021 for hh_priya_nair ["+id+"]";
+    state.observe("get_client_activity",JSON.stringify({result_id:id,...payload}));
+    expect(state.expand(line)).toContain(type?"RRSP contribution of $5000.00 on 2026-10-05 [txn_00021].":"unavailable");
+    expect(state.expand(line.replace("txn_00021","txn_99999"))).toContain("unavailable");
+    state.observe("get_client_activity","{}");
+    expect(state.expand(line)).toContain("unavailable");
+  }
+});
+it("retains the mixed household restriction across failed calls",()=>{
+  const state=new TurnReviewTables(), a=reviewExample(), b=reviewExample("hh_other");
+  state.observe("prepare_portfolio_review",a.content);
+  state.observe("prepare_portfolio_review","");
+  state.observe("prepare_portfolio_review",b.content);
+  expect(state.expand(b.line)).toContain("unavailable");
+});
+
+import { buildTraceRecord } from "./lib/trace-accumulator.js";
+import { ReviewStream } from "./lib/review-tables.js";
+import { advanceThreadAnswer, threadDisplayEvents } from "./lib/thread-evidence.js";
+
+describe("offline portfolio rendering through the stream and saved thread", () => {
+  const {line,content,id}=reviewExample();
+  async function deliver(text:string, stop="end_turn") {
+    const cap=stop==="max_iterations_reached" || stop==="task_budget_reached";
+    if (stop==="max_iterations_reached") testEnv.MAX_TOOL_ITERATIONS=2;
+    const last=makeStream({texts:[text],tool:cap,
+      usage: stop==="task_budget_reached" ? {input_tokens:20001,output_tokens:1} : undefined});
+    if (!cap) (await last.finalMessage()).stop_reason=stop;
+    configureRunner([makeStream({tool:true,review:true}),last],content);
+    const events:AgentStreamEvent[]=[];
+    const draft:string[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await (const event of runAgentTurn({history:[],advisorContext,userMessage:"Review.",
+      onDraftCitations:ids=>draft.push(...ids)})) events.push(event);
+    expect(events.at(-1)).toMatchObject({type:"done",stopReason:stop});
+    const answer=events.reduce(advanceThreadAnswer,"");
+    const deltas=events.filter(e=>e.type==="text_delta").map(e=>e.text).join("");
+    const replacements=events.filter(e=>e.type==="text_correction");
+    for(const surface of [answer,deltas,...replacements.map(e=>e.text),JSON.stringify(threadDisplayEvents(events))])
+      expect(surface).not.toMatch(/Portfolio (?:tables for|fact )|Missing fact (activity|identity|comparison|estimate)/);
+    return {answer,trace:buildTraceRecord(events,"Review."),done:events.at(-1),replacements,draft};
+  }
+  it("keeps clean renders distinct from citation repairs including mixed turns",async()=>{
+    const clean=await deliver("See.\n"+line);
+    const mixed=await deliver("See [note_unseen].\n"+line);
+    expect(mixed.answer).toBe(clean.answer);
+    expect(clean.answer).toContain("| KLM | $500.00 |");
+    expect(clean.trace).toMatchObject({repaired:false,citations_valid:true,portfolio_rendered:true});
+    expect(clean.done).toMatchObject({repaired:false});
+    expect(mixed.trace).toMatchObject({repaired:true,citations_valid:false,portfolio_rendered:true});
+    expect(mixed.replacements[0]?.correctionType).toBe("repair_and_render");
+    expect(mixed.done).toMatchObject({repaired:true});
+    expect(mixed.draft).toContain("note_unseen");
+  });
+  it("does not attribute a stripped result to another review",async()=>{
+    const wrong=await deliver(line.replace(id,"computed_review_unknown"));
+    expect(wrong.answer).toContain("unavailable");
+    expect(wrong.draft).toEqual(["computed_review_unknown"]);
+    expect(wrong.trace).toMatchObject({repaired:true,citations_valid:false});
+  });
+  it.each(["max_tokens","max_iterations_reached","task_budget_reached"])("withholds directives after %s",async stop=>{
+    const result=await deliver("Brief\n"+line,stop);
+    expect(result.answer).toContain("Brief\nPortfolio tables unavailable");
+    expect(result.answer).not.toContain("KLM");
+  });
+  it("accepts trailing punctuation and whitespace and preserves ordinary answers",async()=>{
+    expect((await deliver(line+".  \t")).answer).toContain("| KLM |");
+    const missing=await deliver("Missing fact activity  ");
+    expect(missing.answer).toContain("Check the transaction ledger");
+    expect(missing.trace).toMatchObject({citations_valid:true,repaired:false});
+    const ordinary="The portfolio is ready.\nPortfolio facts are listed here.\nPortfolio tables are ready.\nMissing fact about dividends.\nPortfolio tables unavailable. Request a fresh review for a single household.";
+    expect((await deliver(ordinary)).answer).toEqual(ordinary);
+  });
+  it("withholds directives even when split across SDK chunks",()=>{
+    const stream=new ReviewStream();
+    const chunks="Hello.\n  - "+line+"\r\nMissing fact activity \nPortfolio fact cash.value for hh_sierra ["+id+"]\nEnd.";
+    const visible=[...chunks].map(c=>stream.push(c)).join("")+stream.finishLine();
+    expect(visible).toEqual("Hello.\n\r\n\n\nEnd.");
+    expect(stream.push("Ordinary prose")).toBe("Ordinary prose");
   });
 });

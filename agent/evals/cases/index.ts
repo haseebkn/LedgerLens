@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { GoldenCaseSchema, loadGoldenSet, type GoldenCase } from "../types.js";
 
 export const ADVISOR_DATASET_VERSION = "advisor-1.1.0";
-export type AdvisorSplit = "development" | "heldout";
+export type AdvisorSplit = "development" | "expanded" | "heldout";
 
 // This digest covers the source text, independent of report schema defaults and
 // checkout line endings. A replacement benchmark requires a new version.
@@ -27,6 +27,17 @@ export function parseFrozenHoldout(source: string): GoldenCase[] {
 
 /** Load only the requested split. Development never reads the held-out file. */
 export function loadAdvisorCases(split: AdvisorSplit): GoldenCase[] {
+  if (split === "expanded") {
+    const extra = readFileSync(join(import.meta.dirname,"expansion.jsonl"),"utf8").replace(/\r\n/g,"\n").trimEnd();
+    if (createHash("sha256").update(extra).digest("hex") !==
+        "6f0abfb9d781344c507715fc5f2a4ff634fd2b0d0a69676d9666cf10e10dfa92")
+      throw new Error("Changed supplemental cases");
+    const all = [...loadAdvisorCases("development"), ...extra.split("\n").map(line => GoldenCaseSchema.parse(JSON.parse(line)))];
+    if (all.length !== 95 || new Set(all.map(c=>c.id)).size !== 95 ||
+        new Set(all.map(c=>c.question.trim().toLowerCase())).size !== 95 ||
+        all.some(c=>c.suite!=="advisor" || !c.advisor_id)) throw new Error("Invalid expanded development split");
+    return all;
+  }
   const cases = split === "heldout"
     ? parseFrozenHoldout(readFileSync(join(import.meta.dirname, "heldout.jsonl"), "utf8"))
     : [

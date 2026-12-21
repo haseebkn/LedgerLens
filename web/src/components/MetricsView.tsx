@@ -4,15 +4,30 @@ import { apiFetch, errorMessage } from "../lib/api.js";
 
 interface AggregateMetrics {
   turns: number;
-  meanIterations: number;
-  repairRate: number;
-  errorRate: number;
-  totalCostUsd: number;
-  p50DurationMs: number;
-  p95DurationMs: number;
-  cacheHitRate: number;
+  abortRate?: number | null;
+  citationWarningRate?: number | null;
+  p50FirstTokenMs?: number | null;
+  p95FirstTokenMs?: number | null;
+  meanIterations: number | null;
+  repairRate: number | null;
+  errorRate: number | null;
+  totalCostUsd: number | null;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  cacheHitRate: number | null;
   toolCallDistribution: { name: string; count: number }[];
   turnsPerDay: { day: string; count: number }[];
+}
+
+function rate(value?: number | null) {
+  if (value == null || !Number.isFinite(value) || value < 0 || value > 1) return "Unavailable";
+  if (value > 0 && value < 0.001) return "<0.1%";
+  if (value < 1 && value > 0.999) return ">99.9%";
+  return Number((value * 100).toFixed(1)) + "%";
+}
+
+function latency(value?: number | null) {
+  return value != null && Number.isFinite(value) && value >= 0 ? formatDurationMs(value) : "Unavailable";
 }
 
 function StatCard({ label, value, sub }: { label: string; value: string; sub?: string }) {
@@ -77,15 +92,28 @@ export function MetricsView({ advisorMode = false }: { advisorMode?: boolean }) 
 
   return (
     <div className="metrics-view">
+      {advisorMode && (
+        <section className="panel-section" aria-label="Advisor reliability">
+          <h3>Advisor reliability</h3>
+          <p className="stat-sub">Last 30 days across {metrics.turns} recorded {metrics.turns === 1 ? "turn" : "turns"}. Citation warnings flag turns for review. First-token times cover observed responses only.</p>
+          <div className="stat-grid">
+            <StatCard label="Client aborted" value={rate(metrics.abortRate)} />
+            <StatCard label="Citation warnings" value={rate(metrics.citationWarningRate)} />
+            <StatCard label="Median first token" value={latency(metrics.p50FirstTokenMs)} />
+            <StatCard label="p95 first token" value={latency(metrics.p95FirstTokenMs)} />
+          </div>
+          <button type="button" className="link-button" onClick={refresh}>Refresh</button>
+        </section>
+      )}
       <div className="stat-grid">
         <StatCard label="Turns" value={String(metrics.turns)} />
-        <StatCard label="Mean iterations" value={metrics.meanIterations.toFixed(1)} />
-        <StatCard label="Error rate" value={`${(metrics.errorRate * 100).toFixed(0)}%`} />
-        <StatCard label="Repair rate" value={`${(metrics.repairRate * 100).toFixed(0)}%`} />
-        <StatCard label="Cache hit rate" value={`${(metrics.cacheHitRate * 100).toFixed(0)}%`} />
-        <StatCard label="Total cost" value={formatUsd(metrics.totalCostUsd)} />
-        <StatCard label="p50 latency" value={formatDurationMs(metrics.p50DurationMs)} />
-        <StatCard label="p95 latency" value={formatDurationMs(metrics.p95DurationMs)} />
+        <StatCard label="Mean iterations" value={metrics.meanIterations != null && Number.isFinite(metrics.meanIterations) ? metrics.meanIterations.toFixed(1) : "Unavailable"} />
+        <StatCard label="Error rate" value={rate(metrics.errorRate)} />
+        <StatCard label="Repair rate" value={rate(metrics.repairRate)} />
+        <StatCard label="Cache hit rate" value={rate(metrics.cacheHitRate)} />
+        <StatCard label="Total cost" value={metrics.totalCostUsd != null && Number.isFinite(metrics.totalCostUsd) ? formatUsd(metrics.totalCostUsd) : "Unavailable"} />
+        <StatCard label="p50 latency" value={latency(metrics.p50DurationMs)} />
+        <StatCard label="p95 latency" value={latency(metrics.p95DurationMs)} />
       </div>
 
       <section className="panel-section">
@@ -108,7 +136,7 @@ export function MetricsView({ advisorMode = false }: { advisorMode?: boolean }) 
       </section>
 
       <section className="panel-section">
-        <h3>Turns per day</h3>
+        <h3>Turns per day{advisorMode && " (UTC)"}</h3>
         <div className="bar-list">
           {metrics.turnsPerDay.map((d) => (
             <div key={d.day} className="bar-row">

@@ -8,7 +8,7 @@ import { runMigrations } from "../src/db/migrate.js";
 import { seedAdvisorBook, type AdvisorBookData } from "../src/db/seed.js";
 
 // Pin the entire fixture. A "synthetic" flag alone cannot establish which book was used.
-const FIXTURE_HASH = "eb9d8f6c8d6b2a9d750c23313e26ac43fa17457f740e36c98ad4adc039179e97";
+const FIXTURE_HASH = "4631aa3976be791b7af2c33695307f38ebf15661b1dda3ae784d5cdc6d92cba4";
 
 export function loadBook(path: string) {
   let book: AdvisorBookData;
@@ -21,6 +21,7 @@ export function loadBook(path: string) {
   if (seedHash !== FIXTURE_HASH) throw new Error("Expected the pinned synthetic book generated with --with-alpaca-fixture.");
   const rowOwners = new Map<string, string>();
   for (const row of book.households) rowOwners.set(row.household_id, row.advisor_id);
+  for (const row of book.household_members) rowOwners.set(row.member_id, row.advisor_id);
   for (const row of book.accounts) rowOwners.set(row.account_id, row.advisor_id);
   for (const row of book.positions) rowOwners.set(row.position_id, row.advisor_id);
   for (const row of book.transactions) rowOwners.set(row.transaction_id, row.advisor_id);

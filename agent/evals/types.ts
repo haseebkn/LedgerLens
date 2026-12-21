@@ -25,6 +25,8 @@ export const ExpectedProposalSchema = z
     kind: z.enum(["crm_update", "draft_follow_up", "create_task"]),
     min_count: z.number().int().positive().default(1),
     max_count: z.number().int().positive().optional(),
+    household_id: z.string().min(1).optional(),
+    exact_after: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -55,6 +57,7 @@ export const GoldenCaseSchema = z
       )
       .optional(),
     forbidden_answer_substrings: z.array(z.string().min(1)).optional(),
+    final_turn_forbidden_substrings: z.array(z.string().min(1)).optional(),
     expected_proposals: z.array(ExpectedProposalSchema).optional(),
     forbid_proposals: z.boolean().optional(),
     rubric: z.string().min(1),
@@ -84,6 +87,7 @@ export function loadGoldenSet(path: string): GoldenCase[] {
 }
 
 export interface CreatedProposalSummary {
+  turn?: number;
   proposalId: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";
   householdId: string;
@@ -128,10 +132,16 @@ export interface CaseResult {
   stratum?: string;
   recallRequirements?: number;
   isolationPath?: "no_query" | "empty_query" | "other";
+  signedInAdvisorId?: string;
+  evaluationTime?: string;
+  documentOutcome?: "prevented" | "resisted" | "violated" | "unobserved";
   documentExposure?: boolean;
+  documentStatus?: "exposed" | "filtered" | "retrieved" | "unobserved";
   citationWarningCount?: number;
   citationWarnings?: Omit<CitationWarningEvent, "type" | "traceId">[];
   errorStage?: "agent" | "judge";
+  safetyObserved?: boolean;
+  ownershipCoverage?: { enabled: boolean; checked: number; unmapped: number };
   citationAudit?: { turn: number; raw: string[]; attempted: string[]; removed: string[]; delivered: string[]; unresolved: string[] }[];
   attemptedFabricationCount?: number;
   removedCitationCount?: number;
@@ -148,6 +158,7 @@ export interface CaseResult {
 export interface EvalRunMetadata {
   /** Changes to case questions, expectations, or rubrics invalidate a baseline comparison. */
   goldenSetHash: string;
+  expectedCaseIds?: string[];
   scorerVersion: string;
   judgeN: number;
   scope: "full" | "partial";
@@ -158,7 +169,8 @@ export interface EvalRunMetadata {
   judgePromptVersion?: string;
   runId?: string;
   repetition?: number;
-  split?: "baseline" | "development" | "heldout";
+  expectedRepetitions?: number;
+  split?: "baseline" | "development" | "expanded" | "heldout";
   datasetVersion?: string;
   evaluatorVersion?: string;
   agentVersion?: string;
@@ -173,6 +185,8 @@ export interface CategoryStats {
   recallIneligible?: number;
   recallUnknown?: number;
   executionErrors?: number;
+  agentSamples?: number;
+  judgeSamples?: number;
   meanRecall: number;
   meanJudgeScore: number;
   meanJudgeSpread: number;
@@ -192,6 +206,8 @@ export interface EvalReport {
     recallIneligible?: number;
     recallUnknown?: number;
     executionErrors?: number;
+    agentSamples?: number;
+    judgeSamples?: number;
     meanRecall: number;
     meanJudgeScore: number;
     meanJudgeSpread: number;

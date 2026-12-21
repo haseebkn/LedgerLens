@@ -1,9 +1,11 @@
 import { writeFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { loadBook } from "./isolated-book.js";
+import { ADVISOR_DATASET_VERSION, HELDOUT_MANIFEST } from "./cases/index.js";
 import { sourceVersions } from "./version.js";
 import { join } from "node:path";
 import { loadGoldenSet, type EvalReport } from "./types.js";
 import { runEvalSuite } from "./runner.js";
-import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS, publicReport, SCORER_VERSION } from "./report.js";
+import { buildReport, diagnosticFailures, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS, publicReport, SCORER_VERSION } from "./report.js";
 import { parseEvalArgs } from "./cli.js";
 import { JUDGE_MODEL, JUDGE_PROMPT_VERSION } from "./scorers/judge.js";
 import { env } from "../src/config.js";
@@ -42,6 +44,13 @@ async function main() {
     if (missing.length > 0) throw new Error(`Unknown case id(s): ${missing.join(", ")}`);
   }
 
+  // Only the isolated runner controls the actual database contents. A local
+  // fixture supplies ownership data, never a digest attesting an external DB.
+  const fixture = suite === "advisor" && process.env.ADVISOR_BOOK_PATH
+    ? loadBook(process.env.ADVISOR_BOOK_PATH) : undefined;
+  if (gate && existsSync(baselinePath)) {
+    throw new Error("For baseline gating use isolated reliability runs with pinned seed and time. One-off runs cannot attest database provenance.");
+  }
   const advisorPool = suite === "advisor" ? (() => {
     if (!env.DATABASE_URL) {
       throw new Error("--suite advisor requires DATABASE_URL pointing to a seeded Postgres + pgvector database.");
@@ -53,11 +62,13 @@ async function main() {
   console.log(`Running ${cases.length} ${suite} case(s) against ${env.AGENT_MODEL} (judge: ${JUDGE_MODEL}, n=${judgeN})...`);
 
   try {
-    const results = await runEvalSuite(cases, { concurrency: 4, judgeN, advisorPool });
+    const now = suite === "advisor" ? new Date(HELDOUT_MANIFEST.asOf + "T16:00:00Z") : new Date();
+    const results = await runEvalSuite(cases, { concurrency: 4, judgeN, advisorPool, now, rowOwners:fixture?.rowOwners });
     const scope = subset !== undefined || caseIds !== undefined || categories !== undefined ? "partial" : "full";
     const report = buildReport(results, env.AGENT_MODEL, {
-      ...sourceVersions(), goldenSetHash: hashGoldenSet(cases),
-      scorerVersion: SCORER_VERSION,
+      ...sourceVersions(), goldenSetHash: hashGoldenSet(cases), expectedCaseIds: cases.map(c => c.id),
+      scorerVersion: SCORER_VERSION, repetition: 1, expectedRepetitions: 1, asOf: now.toISOString(),
+      ...(suite === "advisor" && {datasetVersion:ADVISOR_DATASET_VERSION,split:"baseline" as const}),
       judgePromptVersion: JUDGE_PROMPT_VERSION,
       judgeN,
       scope,
@@ -92,13 +103,16 @@ async function main() {
     console.log(markdown);
 
     if (gate) {
-      const result = evaluateGate(report, DEFAULT_THRESHOLDS, { baseline });
-      if (!result.passed) {
+      const failures = suite === "advisor" ? diagnosticFailures(report)
+        : evaluateGate(report, DEFAULT_THRESHOLDS, { baseline }).failures;
+      if (failures.length) {
         console.error("\nEVAL GATE FAILED:");
-        for (const f of result.failures) console.error(`  - ${f}`);
+        for (const f of failures) console.error(`  - ${f}`);
         process.exit(1);
       }
-      console.log("\nEval gate passed.");
+      console.log(suite === "advisor"
+        ? "\nDiagnostic thresholds met. No reliability verdict. Use the isolated runner with --gate."
+        : "\nEval gate passed.");
     }
   } finally {
     if (advisorPool) await closePool(advisorPool);

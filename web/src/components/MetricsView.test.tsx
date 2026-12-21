@@ -26,3 +26,27 @@ it("distinguishes a failed metrics request from an empty advisor book and refres
   expect(screen.getByText("$0.01")).toBeVisible();
   expect(fetchMock).toHaveBeenCalledTimes(3);
 });
+
+it("distinguishes missing latency, zero aborts and rare warnings in the advisor window", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+    turns: 4000, meanIterations: 2, repairRate: 0.3, errorRate: 0.2, totalCostUsd: 4,
+    p50DurationMs: 200, p95DurationMs: 500, cacheHitRate: 0.7, toolCallDistribution: [], turnsPerDay: [],
+    abortRate: 0, citationWarningRate: 1 / 4000, p50FirstTokenMs: null,
+  })));
+  render(<MetricsView advisorMode />);
+  expect(await screen.findByRole("region", {name:"Advisor reliability"})).toHaveTextContent("4000 recorded turns");
+  expect(screen.getByText("0%")).toBeVisible();
+  expect(screen.getByText("<0.1%")).toBeVisible();
+  expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+  expect(screen.getByText("Turns per day (UTC)")).toBeVisible();
+});
+
+it("shows missing measurements as unavailable while preserving true zero rates", async()=>{
+  vi.stubGlobal("fetch",vi.fn().mockResolvedValue(Response.json({turns:1,repairRate:0,errorRate:0,
+    meanIterations:null,totalCostUsd:null,p50DurationMs:null,p95DurationMs:null,cacheHitRate:null,
+    toolCallDistribution:[],turnsPerDay:[]})));
+  render(<MetricsView advisorMode />);
+  expect(await screen.findByText("Turns")).toBeVisible();
+  expect(screen.getAllByText("Unavailable")).toHaveLength(9);
+  expect(screen.getAllByText("0%")).toHaveLength(2);
+});

@@ -57,3 +57,6 @@ infra/**/backend.hcl
 infra/**/crash.log
 infra/aws/.bootstrap-lambda.zip
 .lambda-bundle/
+
+# Local offline replay artifacts may contain private answers and labels
+/results/

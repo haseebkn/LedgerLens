@@ -15,3 +15,16 @@ it("checks dates only within the relevant section and includes the last day", ()
     expect(reasoningFlags(prefix+", 2026-12-"+d,"2026-12-04")).toEqual(["review_window"]);
   }
 });
+
+it("includes a Markdown list separated from its review heading", () => {
+  expect(reasoningFlags("## Next two weeks\n\n- 2026-12-29","2026-12-04")).toEqual(["review_window"]);
+});
+
+it("checks numbered and written dates while leaving labelled history outside the window", () => {
+  const start = "2026-12-04";
+  const heading = "## Next two weeks\n\n1. Last review: 2026-10-01\n\n2. ";
+  expect(reasoningFlags(heading + "Dec 18, 2026", start)).toEqual([]);
+  expect(reasoningFlags(heading + "December 19, 2026", start)).toEqual(["review_window"]);
+  expect(reasoningFlags("Next 2 weeks\n\n+ 2026-12-29", start)).toEqual(["review_window"]);
+  expect(reasoningFlags("Next 2 weeks", "2026-02-30")).toEqual(["invalid_local_date"]);
+});

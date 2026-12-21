@@ -32,13 +32,14 @@ export function planEvaluation(args: string[]) {
     live: { type: "boolean" }, gate: { type: "boolean" }, "check-book": { type: "boolean" },
   } });
   const split = values.split;
-  if (split !== "baseline" && split !== "development" && split !== "heldout") {
-    throw new Error("Choose --split baseline, development or heldout.");
+  if (split !== "baseline" && split !== "development" && split !== "expanded" && split !== "heldout") {
+    throw new Error("Choose --split baseline, development, expanded or heldout.");
   }
   const budget = positive(values["budget-usd"], "budget-usd");
   if (values.live && !budget) throw new Error("--live requires an explicit --budget-usd for the entire batch.");
+  if (values.live && !values.gate) throw new Error("Reliability runs require --gate.");
   const subset = positive(values.subset, "subset");
-  if (subset && split !== "development") throw new Error("Only development cases may be sampled.");
+  if (subset && split !== "development" && split !== "expanded") throw new Error("Only development cases may be sampled.");
   const repetitions = positive(values.repetitions, "repetitions") ?? (split === "baseline" || subset ? 1 : 3);
   if (repetitions !== 1 && repetitions !== 3) throw new Error("Use one or three agent repetitions.");
   const judgeN = positive(values["judge-n"], "judge-n")!;
@@ -93,8 +94,9 @@ export async function runBatch(plan: Plan, settings: {
         results.push(result);
       }
       const report = buildReport(results, model, {
-        runId, repetition, agentVersion, evaluatorVersion: settings.evaluatorVersion, seedHash, judgeModel, judgePromptVersion, suite: "advisor",
-        split: plan.split, datasetVersion: ADVISOR_DATASET_VERSION, asOf: AS_OF,
+        runId, repetition, expectedRepetitions: plan.repetitions, agentVersion, evaluatorVersion: settings.evaluatorVersion, seedHash, judgeModel, judgePromptVersion, suite: "advisor",
+        split: plan.split, datasetVersion: plan.split === "expanded" ? "advisor-4d.1" : ADVISOR_DATASET_VERSION, asOf: AS_OF,
+        expectedCaseIds: plan.cases.map(c => c.id),
         goldenSetHash: plan.goldenSetHash, scorerVersion: SCORER_VERSION, judgeN: plan.judgeN,
         scope: plan.partial ? "partial" : "full", costScope: "agent_only", latencyScope: "agent_only",
       });
@@ -103,6 +105,12 @@ export async function runBatch(plan: Plan, settings: {
       reports.push(report);
       gates.push(evaluateGate(report, plan.thresholds));
       if (results.some(r => r.errored)) break;
+    }
+    if (reports.length !== plan.repetitions) {
+      const incomplete = {complete:false, schedule:"incomplete", expected:plan.repetitions,
+        recorded:reports.length, gates, budget:snapshot(), thresholds:plan.thresholds, overall:null};
+      save(publicDir,"summary",incomplete);
+      return incomplete;
     }
     const summary = { ...summarizeRuns(reports), gates, budget: snapshot(), thresholds: plan.thresholds,
       complete: reports.length === plan.repetitions && !reports.some(report => report.results.some(r => r.errored)) };
@@ -156,7 +164,7 @@ async function main() {
         });
       }), budget.snapshot));
     console.log(JSON.stringify({ overall: summary.overall, gates: summary.gates }));
-    if (!summary.complete || (plan.gate && summary.gates.some(g => !g.passed))) process.exitCode = 1;
+    if (!summary.complete || summary.gates.some(g => !g.passed)) process.exitCode = 1;
   } catch {
     throw new Error("Evaluation interrupted. Check the budget snapshot, database privileges and private checkpoints.");
   } finally {

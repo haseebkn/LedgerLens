@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ProposalPayload } from "financial-context-agent/streaming-types";
 import { ProposalCard } from "./ProposalCard.js";
 import { ProposalDecisionsProvider } from "./ProposalDecisions.js";
@@ -16,7 +16,7 @@ const SAMPLE_PROPOSAL: ProposalPayload = {
   sources: ["note_priya_move"],
   model: "claude-sonnet-5",
   traceId: "trace_1",
-  createdAt: "2026-11-27T20:00:00Z",
+  createdAt: new Date().toISOString(),
   decidedAt: null,
   decidedBy: null,
 };
@@ -27,6 +27,20 @@ afterEach(() => {
 });
 
 describe("ProposalCard", () => {
+  it("removes approval at the seven-day boundary but still permits rejection", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-12-01T00:00:00Z");
+      vi.setSystemTime(now + 168 * 3600000 - 1);
+      render(<ProposalCard proposal={{...SAMPLE_PROPOSAL,createdAt:new Date(now).toISOString()}} />);
+      expect(screen.getByRole("button",{name:"Approve"})).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.queryByRole("button",{name:"Approve"})).toBeNull();
+      expect(screen.getByRole("button",{name:"Reject"})).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("discards a cancelled edit and shares the server decision with the other displayed card", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
       proposal: { ...SAMPLE_PROPOSAL, status: "approved", after: { address: "10 Water St" } },

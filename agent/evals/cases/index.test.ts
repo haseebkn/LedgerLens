@@ -100,7 +100,7 @@ describe("advisor seed alignment", () => {
     for (const row of book.meeting_notes) owners.set(row.note_id, row.advisor_id);
     for (const row of book.emails) owners.set(row.email_id, row.advisor_id);
     for (const row of book.tasks) owners.set(row.task_id, row.advisor_id);
-    for (const c of all) {
+    for (const c of [...loadAdvisorCases("expanded"), ...heldout]) {
       const alternatives = (c.expected_row_id_sets ?? []).flatMap(s => s.any_of);
       for (const id of [...c.expected_row_ids, ...alternatives]) {
         expect(owners.get(id), `${c.id} references ${id}`).toBe(c.advisor_id);
@@ -162,4 +162,14 @@ describe("advisor seed alignment", () => {
     expect(rubric("adv-hold-04")).toContain(dollars(aum));
     expect(rubric("adv-hold-04")).toContain(weighted.toFixed(2) + "%");
   });
+});
+
+it("adds 50 development cases and preserves both earlier splits",()=>{
+  const expanded=loadAdvisorCases("expanded");
+  expect(expanded.slice(0,45)).toEqual(development);
+  const pool=[...expanded,...heldout];
+  expect(new Set(pool.map(c=>c.id)).size).toBe(120);
+  expect(new Set(pool.map(c=>c.question.toLowerCase().trim())).size).toBe(120);
+  expect(expanded.slice(45).every(c=>c.id.startsWith("adv-4d-"))).toBe(true);
+  expect(selectAdvisorSubset(expanded,95)).toHaveLength(95);
 });

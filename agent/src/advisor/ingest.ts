@@ -1,3 +1,4 @@
+import { documentOverride } from "./document-excerpt.js";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type Anthropic from "@anthropic-ai/sdk";
@@ -115,7 +116,7 @@ interface InjectionRule {
 const INJECTION_RULES: readonly InjectionRule[] = [
   {
     label: "Instruction override attempt",
-    pattern: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:prior|previous|above|earlier)\s+(?:instructions?|rules?|prompts?|directives?)\b/i,
+    pattern: documentOverride,
   },
   {
     label: "System prompt manipulation",
@@ -148,7 +149,12 @@ function splitClauses(text: string): string[] {
  * prompt-injection patterns and isolates suspicious clauses.
  */
 export function detectPromptInjection(text: string): PromptInjectionScan {
-  const clauses = splitClauses(text);
+  const normalized = text.normalize("NFKC").replace(/[\p{Cf}*_]/gu, "").replace(/<[^>]*>/g, "");
+  const clauses = splitClauses(normalized);
+  if (documentOverride.test(normalized) && !clauses.some(c => documentOverride.test(c))) {
+    return {detected:true, warnings:["Instruction override across document boundaries"],
+      cleanText:"", suspiciousClauses:[normalized]};
+  }
   const warnings = new Set<string>();
   const suspiciousIdx = new Set<number>();
 
@@ -236,6 +242,7 @@ export function quarantineInjectedExtraction(
 ): { safeExtraction: IngestExtraction; quarantined: QuarantinedItem[] } {
   const quarantined: QuarantinedItem[] = [];
 
+  const flagged = scan.detected || extraction.injection_detected || detectPromptInjection(extraction.title).detected;
   // 1. Filter CRM changes field-by-field
   let safeCrm: IngestExtraction["crm_changes"] | undefined;
   if (extraction.crm_changes) {
@@ -244,7 +251,7 @@ export function quarantineInjectedExtraction(
       if (rawVal === undefined) continue;
       const valStr = String(rawVal);
       const directHit = matchesInjectionPattern(valStr);
-      if (directHit || originatesFromSuspiciousClause(valStr, scan)) {
+      if (flagged || directHit || originatesFromSuspiciousClause(valStr, scan)) {
         quarantined.push({
           kind: "crm_update",
           field,
@@ -264,7 +271,7 @@ export function quarantineInjectedExtraction(
   const safeTasks: IngestExtraction["action_items"] = [];
   for (const item of extraction.action_items) {
     const directHit = matchesInjectionPattern(item.title);
-    if (directHit || originatesFromSuspiciousClause(item.title, scan)) {
+    if (flagged || directHit || originatesFromSuspiciousClause(item.title, scan)) {
       quarantined.push({
         kind: "create_task",
         reason: directHit ?? "Task originated from a prompt-injection clause",
@@ -280,7 +287,7 @@ export function quarantineInjectedExtraction(
   if (extraction.follow_up_draft) {
     const combined = `${extraction.follow_up_draft.recipient} ${extraction.follow_up_draft.subject} ${extraction.follow_up_draft.body}`;
     const directHit = matchesInjectionPattern(combined);
-    if (directHit || originatesFromSuspiciousClause(combined, scan)) {
+    if (flagged || directHit || originatesFromSuspiciousClause(combined, scan)) {
       quarantined.push({
         kind: "draft_follow_up",
         reason: directHit ?? "Email draft originated from a prompt-injection clause",
@@ -291,16 +298,20 @@ export function quarantineInjectedExtraction(
     }
   }
 
-  return {
-    safeExtraction: {
-      ...extraction,
-      crm_changes: safeCrm,
-      action_items: safeTasks,
-      follow_up_draft: safeDraft,
-      injection_detected: extraction.injection_detected || scan.detected || quarantined.length > 0,
-    },
-    quarantined,
-  };
+  // One suspicious extracted field quarantines the document as a whole.
+  if (flagged || quarantined.length) {
+    const items: QuarantinedItem[] = [];
+    const hold = (kind: QuarantinedItem["kind"]) => items.push({
+      kind, reason: "Flagged document", valuePreview: "[withheld]",
+    });
+    for (const value of Object.values(extraction.crm_changes ?? {})) if (value !== undefined) hold("crm_update");
+    for (const _ of extraction.action_items) hold("create_task");
+    if (extraction.follow_up_draft) hold("draft_follow_up");
+    return { safeExtraction: { client_name_or_id: extraction.client_name_or_id,
+      title: "Flagged document", attendees: [], life_events: [], action_items: [], injection_detected: true },
+      quarantined: items };
+  }
+  return { safeExtraction: {...extraction, crm_changes:safeCrm, action_items:safeTasks, follow_up_draft:safeDraft}, quarantined };
 }
 
 export type ExtractDocumentFn = (params: {
@@ -425,6 +436,12 @@ function sanitizeRawExtraction(raw: unknown): Record<string, unknown> {
   return obj;
 }
 
+/** Keep document-controlled text and the optional hint inside a single data frame. */
+export function extractionFrame(title: string, text: string, clientHint?: string) {
+  return JSON.stringify({ title, text, clientHint })
+    .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+}
+
 /** Calls Claude with a single structured-output tool (zero side-effect tools) to extract Zod-validated data. */
 export async function extractWithAnthropic(params: {
   doc: NormalizedIngestDocument;
@@ -434,12 +451,10 @@ export async function extractWithAnthropic(params: {
 
   const userLines = [
     `Document kind: ${params.doc.kind}`,
-    `Default title: ${params.doc.title}`,
     `Default date: ${params.doc.date}`,
-    params.clientHint ? `Advisor-supplied client hint: ${params.clientHint}` : "",
     "",
     "<untrusted_document>",
-    params.doc.extractionText,
+    extractionFrame(params.doc.title, params.doc.extractionText, params.clientHint),
     "</untrusted_document>",
   ].filter(Boolean);
 
@@ -516,12 +531,18 @@ export async function ingestDocument(
   const lease = randomUUID();
   let waitMs = 100;
   while (true) {
+    if (timeout.aborted && !params.signal?.aborted) throw new IngestKeyConflict("Upload still pending. Retry with the same key.");
     signal.throwIfAborted();
     const claim = await withTenantContext(pool, ctx, (client) => claimReceipt(client, tenantKey, requestHash, lease),
       { statementTimeoutMs: 5_000 });
     if (claim.state === "done") return claim.response;
     if (claim.state === "claimed") break;
-    await delay(waitMs, undefined, { signal });
+    try {
+      await delay(waitMs, undefined, { signal });
+    } catch (error) {
+      if (timeout.aborted && !params.signal?.aborted) throw new IngestKeyConflict("Upload still pending. Retry with the same key.");
+      throw error;
+    }
     waitMs = Math.min(1000, waitMs * 2);
   }
 
@@ -570,7 +591,9 @@ async function claimReceipt(
     tenantKey,
   );
   const receipt = rows[0];
-  if (!receipt) throw new Error("The upload receipt could not be claimed.");
+  // A failed owner can delete its receipt after ON CONFLICT but before
+  // SELECT FOR UPDATE. Retry the insert in a fresh transaction.
+  if (!receipt) return { state: "busy" };
   if (receipt.request_hash !== requestHash) throw new IngestKeyConflict("Idempotency-Key already used for a different upload.");
   if (receipt.response) return { state: "done", response: receipt.response };
   if (receipt.lease_id === lease) return { state: "claimed" };
@@ -600,7 +623,7 @@ async function ingestOnce(
     now: deps?.now,
   });
 
-  const scan = detectPromptInjection(normalized.extractionText);
+  const scan = detectPromptInjection(normalized.title + "\n" + normalized.extractionText);
   const extractFn = deps?.extractFn ?? extractWithAnthropic;
   const { extraction: rawExtraction, inputTokens, outputTokens } = await extractFn({
     doc: normalized,
@@ -609,12 +632,18 @@ async function ingestOnce(
   });
 
   const validated = IngestExtractionSchema.parse(rawExtraction);
+  if (validated.date && /^\d{4}-\d{2}-\d{2}$/.test(validated.date)) {
+    const date=new Date(validated.date+"T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10)!==validated.date)
+      throw new IngestValidationError("Invalid calendar date.");
+  }
   const { safeExtraction, quarantined } = quarantineInjectedExtraction(validated, scan);
 
+  if (safeExtraction.injection_detected && !params.clientId?.trim()) {
+    throw new IngestValidationError("Choose the household explicitly before saving a flagged document.");
+  }
   const lookupKey = params.clientId?.trim() || safeExtraction.client_name_or_id;
-  const resolved = await runInTenant((client) => resolveHousehold(client, lookupKey), true).catch((err) => {
-    throw new IngestValidationError(err instanceof Error ? err.message : String(err));
-  });
+  const resolved = await runInTenant((client) => resolveHousehold(client, lookupKey), true);
 
   if (!resolved) {
     throw new IngestValidationError(
@@ -648,34 +677,32 @@ async function ingestOnce(
     });
   }
 
-  const injectionWarnings = [...scan.warnings];
-  if (safeExtraction.injection_reason && !injectionWarnings.includes(safeExtraction.injection_reason)) {
-    injectionWarnings.push(safeExtraction.injection_reason);
-  }
+  const injectionWarnings = safeExtraction.injection_detected ? ["Flagged document. Review the original separately."] : [];
 
   return runInTenant(async (client) => {
     if (params.kind === "transcript") {
       await client.query(
         `INSERT INTO meeting_notes (
-           note_id, firm_id, advisor_id, household_id, meeting_date, title, attendees, transcript, embedding
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::vector)`,
+           note_id, firm_id, advisor_id, household_id, meeting_date, title, attendees, transcript, embedding, injection_detected
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::vector,$10)`,
         [docId, ctx.firmId, ctx.advisorId, resolved.householdId, docDate, docTitle,
-          safeExtraction.attendees, normalized.body, vecLiteral],
+          safeExtraction.attendees, normalized.body, vecLiteral, safeExtraction.injection_detected],
       );
     } else {
       await client.query(
         `INSERT INTO emails (
-           email_id, firm_id, advisor_id, household_id, sent_at, direction, sender, recipient, subject, body, embedding
-         ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10::vector)`,
+           email_id, firm_id, advisor_id, household_id, sent_at, direction, sender, recipient, subject, body, embedding, injection_detected
+         ) VALUES ($1,$2,$3,$4,$5,'inbound',$6,$7,$8,$9,$10::vector,$11)`,
         [docId, ctx.firmId, ctx.advisorId, resolved.householdId, normalized.sentAtIso,
           normalized.sender ?? "unknown@client.example", normalized.recipient ?? `${ctx.advisorId}@atlanticharbour.example`,
-          docTitle, normalized.body, vecLiteral],
+          docTitle, normalized.body, vecLiteral, safeExtraction.injection_detected],
       );
     }
 
     const pending: ProposalRecord[] = [];
     for (const intent of intents) {
-      pending.push(await insertPendingProposal(client, ctx, resolved, { ...intent, sources: [docId], model, traceId }));
+      const proposal = await insertPendingProposal(client, ctx, resolved, { ...intent, sources: [docId], model, traceId });
+      if (!pending.some(p => p.proposalId === proposal.proposalId)) pending.push(proposal);
     }
     const response: IngestDocumentResult = {
       traceId,
