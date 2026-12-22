@@ -70,8 +70,10 @@ function providerError(response: Response) {
 let installed = false;
 
 /** Install in an isolated evaluation process before constructing either SDK client. */
-export function installEvalBudget(limitUsd: number) {
-  const limit = Math.floor(limitUsd * SCALE);
+export function installEvalBudget(limitUsd: number, models?: {agent: string; judge: string}) {
+  // Exact cent budgets can land just below an integer after multiplication (e.g. 2.01).
+  const cents = Math.round(limitUsd * 100);
+  const limit = limitUsd === cents / 100 ? cents * (SCALE / 100) : Math.floor(limitUsd * SCALE);
   if (!isCount(limit) || !limit) throw new Error("A positive, finite evaluation budget is required.");
   if (installed) throw new Error("Evaluation budget already installed.");
   const send = globalThis.fetch;
@@ -117,6 +119,7 @@ export function installEvalBudget(limitUsd: number) {
     }
     if (!charge) return stop("Unpriced evaluation request.");
     const { model, ceiling, role, stream } = charge;
+    if (models && models[role] !== model) return stop("Unexpected evaluation model.");
     const fits = () => spent.agent + spent.judge + reserved + ceiling <= limit;
     // A concurrent request may free enough of its reservation. Recheck and
     // reserve in the same synchronous turn, before starting the next fetch.
@@ -150,11 +153,16 @@ export function installEvalBudget(limitUsd: number) {
       const response = await send(request, { redirect: "error" });
       if (!response.ok) {
         const rejected = [400, 401, 403, 404, 413, 422, 429].includes(response.status);
+        if (models && rejected && response.status !== 429) reason = "Provider rejected the evaluation request (HTTP " + response.status + ").";
         finish(rejected ? 0 : undefined);
         return providerError(response);
       }
-      if (stream) return meterStream(response, (usage) => finish(cost(model, usage)));
-      const result = await response.clone().json() as { usage?: Usage };
+      if (stream) return meterStream(response, (usage) => finish(cost(model, usage)), models?.[role]);
+      const result = await response.clone().json() as { usage?: Usage; model?: string };
+      if (models && result.model !== model) {
+        finish();
+        return denied("Unexpected model in evaluation response.");
+      }
       finish(cost(model, result.usage));
       return response;
     } catch {

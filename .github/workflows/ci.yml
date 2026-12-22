@@ -93,6 +93,7 @@ jobs:
       - name: Check financial controls and reject incorrect prose mappings
         run: |
           node --test scripts/phase4d/prose-integrity.test.mjs
+          node --import tsx --test scripts/phase8/*.test.mjs
           node --import tsx scripts/check-claim-controls.mjs > "$RUNNER_TEMP/claim-controls.json"
 
       - name: Agent production build

@@ -106,3 +106,26 @@ it("saves an explicit incomplete summary on an early failed repetition",async()=
   expect(JSON.parse(readFileSync(join(files("reliability"),"summary.json"),"utf8"))).toEqual(result);
   expect(execute).toHaveBeenCalledTimes(3);
 });
+
+it("stops a Phase 8 batch on an execution error without reporting a partial score", async () => {
+  const { plan, settings, files, execute, meter } = batch();
+  const result = await runBatch(plan, { ...settings, stopOnError: true }, async c =>
+    ({ ...await execute(c), errored: true, errorStage: "judge" }), meter);
+  expect(execute).toHaveBeenCalledOnce();
+  expect(result).toMatchObject({ complete: false, recorded: 0, overall: null,
+    stoppedAt: { repetition: 1, index: 1, stage: "judge" } });
+  expect(readdirSync(join(files("private"), "checkpoints"))).toEqual(["1-1.json"]);
+  expect(readdirSync(files("reliability")).sort()).toEqual(["budget.json","summary.json"]);
+});
+
+it("saves a private checkpoint and incomplete summary on a Phase 8 meter stop", async () => {
+  const { plan, settings, files, execute, meter } = batch();
+  await expect(runBatch(plan, { ...settings, stopOnError: true }, execute, () => ({
+    ...meter(), stopped: meter().requests > 0, reason: "unconfirmed",
+  }))).rejects.toThrow("unconfirmed");
+  expect(execute).toHaveBeenCalledOnce();
+  const read = (file: string) => JSON.parse(readFileSync(join(files("reliability"), file), "utf8"));
+  expect(read("summary.json")).toMatchObject({ complete: false, recorded: 0, overall: null,
+    stoppedAt: { repetition: 1, index: 1, stage: "meter" }, budget: read("budget.json") });
+  expect(readdirSync(join(files("private"), "checkpoints"))).toEqual(["1-1.json"]);
+});

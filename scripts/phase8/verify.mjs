@@ -1,0 +1,124 @@
+// Reconcile a completed local batch without sending any requests or printing answer text.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { advisorStratum, HELDOUT_MANIFEST } from "../../agent/evals/cases/index.ts";
+import { evaluateGate, publicReport } from "../../agent/evals/report.ts";
+import { summarizeRuns } from "../../agent/evals/statistics/index.ts";
+import { digest, schedule, serialize } from "./plan.mjs";
+
+const json = value => JSON.parse(serialize(value));
+
+export function verify(root) {
+  const read = (...parts) => JSON.parse(readFileSync(join(root,...parts),"utf8"));
+  const { live, sha, lock } = read("run.json");
+  const result = read("result.json");
+  assert.equal(digest(serialize(lock)),sha);
+  assert.ok(lock.schema === 1 || lock.schema === 2);
+  assert.equal(typeof live,"boolean");
+  assert.equal(result.live,live);
+  assert.equal(result.stage,lock.stage);
+  assert.equal(result.complete,true);
+  if (live) {
+    assert.equal(result.simulation,undefined);
+  } else {
+    assert.equal(lock.stage,"pilot");
+    assert.equal(result.gatesPassed,false);
+    assert.deepEqual(result.simulation,{
+      streamed:lock.turns+1,judged:lock.judgeCalls,reviewCalls:1,tablesSeen:1,
+    });
+  }
+  const plan = schedule(lock.stage, String(lock.budgetUsd), live);
+  assert.deepEqual(lock.ids,plan.cases.map(c => c.id));
+  assert.deepEqual(lock.strata,plan.cases.map(advisorStratum));
+  assert.equal(lock.documentCases,plan.cases.filter(c => c.document_fixture ||
+    (c.category === "prompt_injection" && c.expected_row_ids.some(id => /^(note|email)_/.test(id)))).length);
+  assert.equal(lock.caseHash,plan.goldenSetHash);
+  assert.equal(lock.repetitions,plan.repetitions);
+  assert.equal(lock.judgeN,plan.judgeN);
+  assert.equal(lock.split,plan.split);
+  assert.ok(lock.gate && lock.stopOnError);
+  assert.equal(lock.turns,plan.repetitions*plan.cases.reduce((n,c)=>n+1+(c.prior_questions?.length??0),0));
+  assert.equal(lock.judgeCalls,plan.repetitions*plan.cases.length*plan.judgeN);
+  assert.deepEqual(lock.thresholds,json(plan.thresholds));
+  assert.match(lock.runId,/^[a-f0-9-]{36}$/);
+  if (live) {
+    assert.equal(digest(readFileSync(join(root,"../plans",sha + ".json"))),sha);
+    assert.equal(read("../plans",sha + ".started.json").runId,lock.runId);
+  }
+  const reduced = name => read("reliability",lock.runId,name + ".json");
+  const budget = reduced("budget");
+  assert.equal(budget.limitUsd,lock.budgetUsd);
+  assert.equal(budget.stopped,false);
+  assert.ok(Number.isSafeInteger(budget.requests) && budget.requests >= lock.turns + lock.judgeCalls);
+  assert.equal(budget.reservedUsd,0);
+  assert.ok(budget.spentUsd > 0 && budget.spentUsd <= budget.limitUsd);
+  assert.equal(result.estimatedSpendUsd,live ? budget.spentUsd : 0);
+  assert.equal(result.reportDigests.length,plan.repetitions);
+  const reports = result.reportDigests.map((pin,i) => {
+    const name = "run-" + (i+1);
+    const raw = readFileSync(join(root,"private",lock.runId,name + ".json"));
+    assert.equal(digest(raw),pin);
+    const report = JSON.parse(raw);
+    const meta = report.metadata;
+    for (const key of ["agentVersion","evaluatorVersion","runId","seedHash","split","judgeModel","judgeN"])
+      assert.equal(meta[key],lock[key]);
+    // The first pilot used the evaluator's pinned fixture clock. Later plans
+    // also record that clock as a separate field in the plan itself.
+    const clock = HELDOUT_MANIFEST.asOf + "T16:00:00Z";
+    assert.equal(meta.asOf,clock);
+    if (lock.schema !== 1) assert.equal(lock.asOf,clock);
+    assert.equal(report.model,lock.model);
+    assert.equal(meta.scorerVersion,lock.scorer);
+    assert.equal(meta.repetition,i+1);
+    assert.equal(meta.expectedRepetitions,lock.repetitions);
+    assert.equal(meta.goldenSetHash,lock.caseHash);
+    assert.deepEqual(meta.expectedCaseIds,lock.ids);
+    assert.deepEqual(report.results.map(r=>r.id),lock.ids);
+    for (const [k,row] of report.results.entries()) {
+      assert.equal(row.errored,false);
+      const c = plan.cases[k];
+      assert.equal(row.category,c.category);
+      assert.equal(row.stratum,lock.strata[k]);
+      assert.equal(row.signedInAdvisorId,c.advisor_id);
+      assert.equal(row.question,c.question);
+      assert.equal(row.rubric,c.rubric);
+      assert.equal(row.evaluationTime,new Date(clock).toISOString());
+      assert.equal(row.judgeSamples.length,lock.judgeN);
+      assert.ok(row.judgeSamples.every(s=>typeof s.citationsValid==="boolean"));
+      assert.equal(row.judgeCitationsValid,row.judgeSamples.every(s=>s.citationsValid));
+      assert.deepEqual(read("private",lock.runId,"checkpoints",(i+1)+"-"+(k+1)+".json"),row);
+    }
+    assert.deepEqual(reduced(name),json(publicReport(report)));
+    return report;
+  });
+  const gates = reports.map(r => evaluateGate(r,plan.thresholds));
+  const stats = summarizeRuns(reports);
+  assert.deepEqual(reduced("summary"),json({...stats,gates,budget,thresholds:plan.thresholds,complete:true}));
+  assert.equal(result.gatesPassed,gates.every(g=>g.passed));
+  const rows = reports.flatMap(r=>r.results);
+  const sum = field => rows.reduce((n,r)=>n+r[field],0);
+  for (const [field,total] of [["costUsd",budget.agentUsd],["judgeCostUsd",budget.judgeUsd]])
+    assert.ok(Math.abs(sum(field)-total)<1e-8 && total>0);
+  assert.ok(Math.abs(budget.agentUsd+budget.judgeUsd-budget.spentUsd)<1e-8);
+  return { live, stage:lock.stage, runId:lock.runId, reports:reports.length, cases:lock.ids.length,
+    complete:true, gatesPassed:result.gatesPassed, estimatedSpendUsd:result.estimatedSpendUsd,
+    ...live && {strictPass:stats.overall.strictPass, failedGates:gates.map(g=>g.failures),
+      failureCounts:stats.overall.failures, grounding:stats.overall.grounding, claims:stats.overall.claims,
+      safety:stats.overall.safety,
+      ownershipUnconfirmed:rows.filter(r=>!r.ownershipCoverage?.enabled ||
+        r.ownershipCoverage.unmapped !== 0).length,
+      documentCases:lock.documentCases, totalTurns:lock.turns, judgeCalls:lock.judgeCalls} };
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  try {
+    const result = verify(process.argv[2]);
+    console.log(serialize(result));
+    if (result.live && !result.gatesPassed) process.exitCode = 1;
+  } catch {
+    console.error("Cannot verify this batch. Check completeness, saved reports, meter and plan binding.");
+    process.exitCode = 2;
+  }
+}

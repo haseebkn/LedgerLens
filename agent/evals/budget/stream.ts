@@ -4,7 +4,7 @@ import type { RawUsage } from "../../src/lib/usage.js";
  * Inspect the SSE stream as the SDK reads it. Do not accumulate completion text
  * or log individual events. Only a complete message has final cumulative usage.
  */
-export function meterStream(response: Response, settle: (usage?: RawUsage) => void): Response {
+export function meterStream(response: Response, settle: (usage?: RawUsage) => void, expectedModel?: string): Response {
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -15,6 +15,9 @@ export function meterStream(response: Response, settle: (usage?: RawUsage) => vo
     if (!line.startsWith("data:")) return;
     const event = JSON.parse(line.slice(5));
     if (event.type === "message_start") {
+      if (expectedModel && event.message.model !== expectedModel) {
+        throw new Error("Unexpected model in evaluation stream.");
+      }
       usage = event.message.usage;
     } else if (event.type === "message_delta" && usage && event.usage) {
       // Delta fields are cumulative. Some providers omit unchanged fields or

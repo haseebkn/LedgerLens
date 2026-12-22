@@ -68,7 +68,7 @@ type Meter = ReturnType<typeof installEvalBudget>["snapshot"];
 /** Checkpoint each answer privately. An interrupted trial must never look like a completed repetition. */
 export async function runBatch(plan: Plan, settings: {
   reportsDir: string; runId: string; agentVersion: string; evaluatorVersion: string; seedHash: string;
-  model: string; judgeModel: string; judgePromptVersion: string;
+  model: string; judgeModel: string; judgePromptVersion: string; stopOnError?: boolean;
 }, execute: (c: GoldenCase) => Promise<CaseResult>, snapshot: Meter) {
   const { reportsDir, runId, model, agentVersion, seedHash, judgeModel, judgePromptVersion } = settings;
   const privateDir = join(reportsDir, "private", runId);
@@ -87,8 +87,16 @@ export async function runBatch(plan: Plan, settings: {
         result.judgeCostUsd = after.judgeUsd - before.judgeUsd;
         result.stratum = advisorStratum(c);
         save(join(privateDir, "checkpoints"), `${repetition}-${index + 1}`, result);
-        if (after.stopped || after.reservedUsd || after.requests === before.requests ||
-            (!result.errored && (result.costUsd <= 0 || result.judgeCostUsd <= 0))) {
+        const invalidMeter = after.stopped || after.reservedUsd > 0 || after.requests === before.requests ||
+          (!result.errored && (result.costUsd <= 0 || result.judgeCostUsd <= 0));
+        if (settings.stopOnError && (invalidMeter || result.errored)) {
+          const interrupted = { complete: false, schedule: "incomplete", expected: plan.repetitions,
+            recorded: reports.length, stoppedAt: { repetition, index: index + 1, stage: invalidMeter ? "meter" : result.errorStage },
+            gates, budget: after, thresholds: plan.thresholds, overall: null };
+          save(publicDir, "summary", interrupted);
+          if (!invalidMeter) return interrupted;
+        }
+        if (invalidMeter) {
           throw new Error(after.reason ?? "Incomplete or unmetered case. See the private checkpoint.");
         }
         results.push(result);
@@ -134,6 +142,17 @@ async function main() {
   const fixture = loadBook(process.env.ADVISOR_BOOK_PATH ?? join(import.meta.dirname, "../../.demo/advisor_book/book.json"));
   console.log(JSON.stringify({ seedHash: fixture.seedHash, ownedRows: fixture.rowOwners.size }));
   if (!plan.live) return;
+  const summary = await executeEvaluation(plan, fixture, join(import.meta.dirname, "reports"), randomUUID());
+  console.log(JSON.stringify({ overall: summary.overall, gates: summary.gates }));
+  if (!summary.complete || summary.gates.some(g => !g.passed)) process.exitCode = 1;
+}
+
+// Run with one meter for the whole batch, including retries and the judge.
+export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof loadBook>,
+  reportsDir: string, runId: string, stopOnError = false, rehearsal?: typeof fetch) {
+  if (plan.live === Boolean(rehearsal) || !plan.gate || !plan.budget) {
+    throw new Error("Use a gated, budgeted live plan or a separate scripted rehearsal.");
+  }
   const url = localDatabase(process.env.DATABASE_URL ?? "");
   if (!process.env.ANTHROPIC_API_KEY?.trim() || process.env.ANTHROPIC_BASE_URL || process.env.EMBEDDING_API_URL) {
     throw new Error("Requires the standard Anthropic endpoint, evaluation API key and local embeddings.");
@@ -146,16 +165,18 @@ async function main() {
     AGENT_MODEL: model, AGENT_FALLBACK_MODEL: "", RETRIEVAL_MODE: "local", USER_TIME_ZONE: "America/St_Johns",
     DB_APP_ROLE: "ledgerlens_app", DB_RO_ROLE: "ledgerlens_ro", LOG_LEVEL: "error",
   });
-  const budget = installEvalBudget(plan.budget!);
+  const original = globalThis.fetch;
+  if (rehearsal) globalThis.fetch = rehearsal;
+  const budget = installEvalBudget(plan.budget, { agent: model, judge: judgeModel });
   try {
     // The SDK binds fetch during construction. Both clients must be imported after metering begins.
     const { runEvalCase } = await import("./runner.js");
     const { JUDGE_PROMPT_VERSION, JUDGE_MODEL } = await import("./scorers/judge.js");
     if (JUDGE_MODEL !== judgeModel) throw new Error("Judge model differs from run metadata.");
-    const settings = { runId: randomUUID(), reportsDir: join(import.meta.dirname, "reports"),
+    const settings = { runId, reportsDir, stopOnError,
       ...sourceVersions(), seedHash: fixture.seedHash, model, judgeModel, judgePromptVersion: JUDGE_PROMPT_VERSION };
     console.log(JSON.stringify({ batch: settings.runId, model, judgeModel }));
-    const summary = await withIsolatedBook(url.href, fixture.book, withCase =>
+    return await withIsolatedBook(url.href, fixture.book, withCase =>
       runBatch(plan, settings, c => withCase(async advisorPool => {
         await prepareDocument(advisorPool, fixture.book, c);
         return runEvalCase(c, {
@@ -163,13 +184,12 @@ async function main() {
           rowOwners: fixture.rowOwners,
         });
       }), budget.snapshot));
-    console.log(JSON.stringify({ overall: summary.overall, gates: summary.gates }));
-    if (!summary.complete || summary.gates.some(g => !g.passed)) process.exitCode = 1;
   } catch {
     throw new Error("Evaluation interrupted. Check the budget snapshot, database privileges and private checkpoints.");
   } finally {
     budget.restore();
-    console.log(JSON.stringify(budget.snapshot()));
+    globalThis.fetch = original;
+    console.log(JSON.stringify({ ...budget.snapshot(), simulated: !!rehearsal }));
   }
 }
 

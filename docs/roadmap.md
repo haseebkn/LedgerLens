@@ -35,7 +35,7 @@ The last live full runs passed 16/32 and 20/32 under earlier scorers. Both faile
 - **4E** separates dividend counts from all transactions, carries valuation dates, identifies partial pages and screens narrative claims for review. The narrative flags are descriptive.
 - **4D** adds single-household tables, scoped financial facts and offline replay controls. See the [study protocol](phase4d.md) for the 95 development cases, 25 held-out cases and limits on interpreting the replay. The earlier comparison remains a pilot. Live evaluation and human calibration require separate approval.
 
-Complete the other engineering phases before live evaluation. In Phase 8, freeze new fingerprints and obtain explicit spending approval before the baseline. Keep development and final evaluation separate. Do not reuse the old private launcher against changed code.
+The [Phase 8 workflow](phase8.md) freezes the case schedule, source versions, price assumptions and spending limit before each approved batch. Keep development and final evaluation separate. An incomplete run or failed gate requires investigation before scaling up. Human calibration needs a separate approval.
 
 ## Proposal lifecycle and offline verification
 

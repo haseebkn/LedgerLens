@@ -26,6 +26,14 @@ afterEach(() => {
 });
 
 describe("isolated evaluation budget", () => {
+  it("keeps whole cents exact while rounding fractional nanodollars down", () => {
+    start(2.01);
+    expect(budget.snapshot().limitUsd).toBe(2.01);
+    budget.restore();
+    start(2.0100000001);
+    expect(budget.snapshot().limitUsd).toBe(2.01);
+  });
+
   it("requires a positive USD limit, prevents nested installs and closes stale clients", async () => {
     for (const limit of [0, -1, NaN, Infinity, 1e-12, Number.MAX_VALUE]) {
       expect(() => installEvalBudget(limit)).toThrow();
@@ -191,4 +199,38 @@ describe("isolated evaluation budget", () => {
       expect(transport).toHaveBeenCalledTimes(1);
     },
   );
+});
+
+describe("evaluation model pins", () => {
+  it.each([true, false])("stops on a different model in the response (stream = %s)", async stream => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    const message = { model: "different", usage };
+    transport.mockResolvedValueOnce(stream
+      ? new Response("data: " + JSON.stringify({ type: "message_start", message }) + "\n\n")
+      : Response.json(message));
+    const response = await request({stream});
+    if (stream) await expect(response.text()).rejects.toThrow();
+    else expect(response.status).toBe(400);
+    expect(budget.snapshot().reservedUsd).toBeGreaterThan(0);
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a switched judge before transmission", async () => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: "claude-opus-5" });
+    expect((await request({tools:[{name:"submit_judgment"}]})).status).toBe(400);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("does not repeat a permanent API rejection", async () => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    transport.mockResolvedValueOnce(new Response("not authorized", {status:401}));
+    expect((await request()).status).toBe(401);
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+    expect(budget.snapshot()).toMatchObject({stopped:true,spentUsd:0,reservedUsd:0});
+  });
 });
