@@ -125,7 +125,9 @@ export interface CaseResult {
   legacyGroundingScore?: number;
   claimCounts?: Record<FinancialClaim["status"], number>;
   financialClaims?: FinancialClaim[];
-  toolEvidence?: SavedToolResult[];
+  // Private evidence for pairing tool responses with the original requests.
+  toolRequests?: { turn: number; id: string; name: string; input: unknown }[];
+  toolEvidence?: (SavedToolResult & { turn?: number })[];
   toolErrors?: { turn?:number; id: string; name: string }[];
   priorTurns?: { question: string; answer: string }[];
   rubric?: string;

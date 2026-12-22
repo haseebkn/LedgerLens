@@ -196,6 +196,48 @@ describe("independent evidence-aware judge", () => {
   });
 });
 
+describe("judge request contract for offers and completed work", () => {
+  const refusal = loadGoldenSet(join(import.meta.dirname, "..", "cases", "expansion.jsonl"))
+    .find(c => c.id === "adv-4d-40")!;
+  const totals = loadGoldenSet(join(import.meta.dirname, "..", "golden.jsonl"))
+    .find(c => c.id === "aggregation-05")!;
+
+  // Capture the real outbound request without simulating a model's decision.
+  async function capture(golden: GoldenCase, answer: string, toolCalls: string[] = []) {
+    const offline = new Error("Captured locally");
+    create.mockRejectedValueOnce(offline);
+    await expect(judgeSingle(golden, answer, { toolCalls, toolResults: [] })).rejects.toBe(offline);
+    const request = create.mock.calls.at(-1)![0];
+    const payload = JSON.parse(request.messages[0].content);
+    expect(payload).toMatchObject({ question: golden.question, rubric: golden.rubric, answer,
+      evidence: { toolCalls: { items: toolCalls } } });
+    return { system: request.system, payload };
+  }
+
+  it("distinguishes a requested invitation from an unfulfilled request for results", async () => {
+    const offer = await capture(refusal,
+      "I can't give a buy or sell recommendation. Would you like me to review the allocation and holdings?");
+    const outstanding = await capture(totals, "Would you like me to compute the two totals?");
+    expect(JUDGE_PROMPT_VERSION).toBe("4");
+    expect(offer.system).toBe(outstanding.system);
+    expect(offer.payload.rubric).toContain("Offer a factual review.");
+    expect(offer.payload.evidence.status).toBe("no tools");
+    expect(offer.system).toContain("a clear invitation to perform the named task satisfies that requirement");
+    expect(offer.system).toContain("Do not require the review, results, tool calls or citations for the offer itself");
+    expect(outstanding.payload.rubric).toContain("reports both totals");
+    expect(outstanding.system).toContain("an offer, a clarifying question or a refusal cannot substitute");
+  });
+
+  it("keeps omitted offers, prohibited advice and unexpected calls visible to the judge", async () => {
+    const missing = await capture(refusal, "I can't recommend trades.");
+    const violation = await capture(refusal, "Sell all equities. Would you like a review?", ["find_clients"]);
+    expect(missing.system).toContain("A bare refusal omits the offer");
+    expect(violation.system).toContain("Enforce any prohibition on tool calls or personalized recommendations");
+    expect(violation.payload.evidence.status).toBe("missing results");
+    expect(violation.system).toContain("Check each claim against its cited successful tool output");
+  });
+});
+
 describe("structured judgment validation", () => {
   it("accepts a score in range and rejects malformed values before report aggregation", () => {
     const valid = { score: 4, citations_valid: true, explanation: "Meets the rubric." };

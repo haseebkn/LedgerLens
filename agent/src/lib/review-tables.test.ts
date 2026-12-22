@@ -92,3 +92,57 @@ it("uses the sign of a negative cash allocation and each independent account bal
   data.allocation.actual.cash_value=-50;
   expect(()=>reviewFact(data,"cash.value")).toThrow();
 });
+
+const funding = {
+  ...common, weight_basis:"total_aum", drift_unit:"percentage_points",
+  accounts:[
+    {account_id:"acct_alpha",account_type:"RRSP",as_of_date:"2026-08-17",market_value:750.25,cash_balance:125},
+    {account_id:"acct_beta",account_type:"Taxable",as_of_date:"2026-08-17",market_value:249.75,cash_balance:25},
+  ],
+};
+
+it("uses active market values for AUM and only account balances for cash",()=>{
+  const cash = reviewFact(funding,"cash.breakdown");
+  expect(cash).toContain("RRSP account cash balance as of 2026-08-17 is $125.00 [acct_alpha].");
+  expect(cash).toContain("Taxable account cash balance as of 2026-08-17 is $25.00 [acct_beta].");
+  expect(cash).toContain("Total cash balance is $150.00 [computed_review_4d].");
+  expect(cash).not.toContain("$200.00");
+  const aum = reviewFact(funding,"aum.breakdown");
+  expect(aum).toContain("Total active AUM is $1000.00 [computed_review_4d].");
+  expect(aum).not.toContain("$1150.00");
+  const single = {...funding,accounts:[{...funding.accounts[0],market_value:1000,cash_balance:-10}]};
+  expect(reviewFact(single,"cash.breakdown")).toContain("Total cash balance is -$10.00");
+});
+
+it("keeps the subtraction order and separately cites both dated accounts",()=>{
+  for (const [a,b,amount] of [["alpha","beta","$500.50"],["beta","alpha","-$500.50"]]) {
+    const text = reviewFact(funding,"market_difference.acct_"+a+".acct_"+b);
+    expect(text).toContain("RRSP account market value as of 2026-08-17 is $750.25 [acct_alpha].");
+    expect(text).toContain("Taxable account market value as of 2026-08-17 is $249.75 [acct_beta].");
+    expect(text).toContain("Market value difference (acct_"+a+" minus acct_"+b+") is "+amount+" [computed_review_4d].");
+    const claims = verifyFinancialClaims(text, extractEvidence(JSON.stringify(funding)));
+    expect(claims.map(c=>c.sourceIds[0])).toEqual(["acct_"+a,"acct_"+b,"computed_review_4d"]);
+    expect(claims[2]).toMatchObject({status:"verified", method:"difference"});
+  }
+  for (const suffix of ["acct_alpha.acct_alpha","acct_alpha.acct_unknown","acct_alpha.acct_beta.1"])
+    expect(()=>reviewFact(funding,"market_difference."+suffix)).toThrow();
+});
+
+it("withholds the whole breakdown for inconsistent inputs and rejects missing cash independently",()=>{
+  const changed = (patch: Record<string,unknown>) => ({
+    ...funding, accounts:[funding.accounts[0],{...funding.accounts[1],...patch}],
+  });
+  for (const record of [
+    {...funding,partial_result:true}, {...funding,total_aum:1150}, changed({status:"closed"}),
+    changed({account_id:"acct_alpha"}), changed({household_id:"hh_someone_else"}), changed({currency:"CAD"}),
+    changed({as_of_date:"2026-08-16"}), changed({row_id:"acct_wrong"}),
+  ]) {
+    for (const field of ["market_difference.acct_alpha.acct_beta","cash.breakdown","aum.breakdown"])
+      expect(()=>reviewFact(record,field)).toThrow();
+  }
+  for (const cash_balance of [null,undefined,0.005]) {
+    const record = changed({cash_balance});
+    expect(()=>reviewFact(record,"cash.breakdown")).toThrow();
+    expect(reviewFact(record,"aum.breakdown")).toContain("Total active AUM is $1000.00");
+  }
+});

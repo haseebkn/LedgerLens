@@ -5,6 +5,9 @@ export function reasoningFlags(answer: string, localDate?: string) {
   const patterns: [string, RegExp][] = [
     ["search_scope", /\b(?:not found anywhere|no (?:matching )?(?:records|notes|emails) exist|across all (?:your )?(?:notes|records))\b/i],
     ["intent", /\b(?:likely|deliberate(?:ly)?|intentional(?:ly)?|because of)\b[^.!?\n]{0,110}\b(?:buffer|pre-?funding|tuition|contribution|overweight)\b/i],
+    // A verified amount alone does not establish that adding cash to
+    // market value is valid. Refer this explanation for review separately.
+    ["cash_double_count", /\bcash balances?\b(?:\s*\([^()\n]{1,220}\))?[^.!?\n]{0,70}\b(?:alongside|in addition to|on top of|plus)\s+(?:the\s+)?market value\b/i],
     ["cash_coverage", /\b(?:exceeds?|cover[s]?|above)\b[^.!?\n]{0,60}\b(?:cash needs|months?|month buffer)\b/i],
     ["policy_threshold", /\b(?:no urgent rebalance|must rebalance|rebalance immediately)\b/i],
     ["access_scope", /\b(?:RLS|row.level security)\b[^.!?\n]{0,90}\b(?:scope\w*|limit\w*|guarantee\w*)\b/i],

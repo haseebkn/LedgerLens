@@ -1043,6 +1043,39 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     ]);
   });
 
+  it("binds account comparisons, cash and active AUM to complete authorized portfolio reviews", async () => {
+    const { TurnReviewTables } = await import("../lib/review-tables.js");
+    const { extractRowIdsFromToolResult, validateCitations } = await import("../lib/citations.js");
+    for (const [household, field, accounts, expected] of [
+      ["hh_001", "market_difference.acct_0011.acct_0012", ["acct_0011", "acct_0012"], [350184.84, 100976.73, 249208.11]],
+      ["hh_002", "cash.breakdown", ["acct_0013", "acct_0014"], [11767.14, 8988.98, 20756.12]],
+      ["hh_005", "aum.breakdown", ["acct_0019", "acct_0020"], [212535.83, 189010.31, 401546.14]],
+    ] as const) {
+      const review = await preparePortfolioReview(pool, SARAH, household);
+      expect(review?.household_id).toBe(household);
+      expect(await preparePortfolioReview(pool, MARCUS, household)).toBeNull();
+      const json = JSON.stringify(review);
+      const available = new Set(extractRowIdsFromToolResult(json));
+      const tables = new TurnReviewTables();
+      tables.observe("prepare_portfolio_review", json);
+      const command = "Portfolio fact " + field + " for " + household + " [" + review!.result_id + "]";
+      const answer = tables.expand(command);
+      expect(validateCitations(answer, available).valid).toBe(true);
+      const evidence = extractEvidence(json);
+      const claims = verifyFinancialClaims(answer, evidence);
+      expect(claims).toHaveLength(3);
+      for (const [i, id] of accounts.entries()) {
+        expect(available.has(id)).toBe(true);
+        expect(claims.find(c => c.citedIds[0] === id)).toMatchObject({ status: "verified", value: expected[i] });
+      }
+      expect(claims[2]).toMatchObject({ status: "verified", value: expected[2],
+        method: field.startsWith("market_difference") ? "difference" : "sum", citedIds: [review!.result_id] });
+      const wrong = answer.replace("$" + expected[2].toFixed(2), "$" + expected[0].toFixed(2));
+      expect(verifyFinancialClaims(wrong, evidence)[2]?.status).toBe("unsupported");
+      expect(tables.expand(command.replace(household, "hh_other"))).toContain("unavailable");
+    }
+  });
+
   it("executes all Phase 3.2 advisor tools deterministically under RLS", async () => {
     // 1. find_clients: MSFT holders without a review in 6 months (Sarah only; never Marcus's Owen Gallagher)
     const msftOverdue = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-05-30" });

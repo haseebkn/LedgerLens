@@ -32,6 +32,7 @@ test("recompute the gate, compare checkpoints and reject altered spend or labels
     simulation:{streamed:18,judged:16,reviewCalls:1,tablesSeen:1},
     estimatedSpendUsd:0,reportDigests:[digest(readFileSync(join(raw,"run-1.json")))]});
   assert.equal(verify(dir).gatesPassed,false);
+  assert.throws(()=>verify(dir,{archive:true}));
   for (const [path,mutate] of [
     [join(dir,"result.json"),r=>r.gatesPassed=true],
     [join(dir,"result.json"),r=>r.live=true],
@@ -50,4 +51,22 @@ test("recompute the gate, compare checkpoints and reject altered spend or labels
     assert.throws(()=>verify(dir));
     writeFileSync(path,bytes);
   }
+  // Model a complete historical batch. Even with consistent hashes it
+  // requires explicit archival mode and cannot be a current scored batch.
+  const replace = (path,edit) => {
+    const data = JSON.parse(readFileSync(path));
+    edit(data);
+    writeFileSync(path,serialize(data));
+  };
+  for (const path of [join(raw,"run-1.json"),join(reduced,"run-1.json"),join(reduced,"summary.json")])
+    replace(path,r=>r.metadata.scorerVersion="16");
+  replace(join(dir,"result.json"),r=>r.reportDigests=[digest(readFileSync(join(raw,"run-1.json")))]);
+  replace(join(dir,"run.json"),r=>{
+    r.lock.scorer="16";
+    r.sha=digest(serialize(r.lock));
+  });
+  assert.throws(()=>verify(dir));
+  assert.equal(verify(dir,{archive:true}).archive,true);
+  replace(join(reduced,"summary.json"),r=>r.overall.strictPass.passed=10);
+  assert.throws(()=>verify(dir,{archive:true}));
 });

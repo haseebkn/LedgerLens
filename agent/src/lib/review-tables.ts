@@ -1,12 +1,13 @@
 // Structured advisor review. Regenerate a table from one explicitly supplied,
 // authorized review. Never edit an answer, copy a nearby citation or run SQL.
 import { createResultId } from "./result-id.js";
-import { recalculatePortfolio } from "./portfolio-arithmetic.js";
+import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
 const asset = ["equity","fixed_income","cash"] as const;
+const accountType = z.enum(["RRSP","TFSA","RESP","FHSA","RRIF","LIRA","Taxable","Non-registered","Joint","Trust"]);
 const percent = z.number().min(0).max(100);
 const policy = z.object({equity_pct:percent,fixed_income_pct:percent,cash_pct:percent});
 const review = z.object({
@@ -68,6 +69,10 @@ export function reviewFact(input:unknown, field:string) {
     throw Error("Duplicate holding");
   if (new Set(data.accounts.map(a=>a.account_id)).size!==data.accounts.length)
     throw Error("Duplicate account");
+  const difference = /^market_difference\.(acct_[\w-]+)\.(acct_[\w-]+)$/.exec(field);
+  if (difference || field === "cash.breakdown" || field === "aum.breakdown") {
+    return accountBreakdown(input as Record<string,unknown>, data.result_id, field === "cash.breakdown", difference);
+  }
   const {actual,target,drift_pct}=data.allocation;
   let body:string | undefined;
   for (const a of asset) {
@@ -98,6 +103,51 @@ export function reviewFact(input:unknown, field:string) {
   return checkedFact(body[0]!.toUpperCase()+body.slice(1),data.result_id,input);
 }
 
+// Only the ordered IDs come from the model. Render all inputs and the
+// result together or withhold the entire comparison on any evidence gap.
+function accountBreakdown(record:ToolRow, id:string, cash:boolean, difference:RegExpExecArray|null) {
+  const rows = z.array(z.object({
+    account_id:z.string(), account_type:accountType.optional(), as_of_date:z.iso.date(),
+    market_value:z.number(), cash_balance:cash ? z.number() : z.unknown(),
+  })).parse(record.accounts);
+  const byId = new Map(rows.map(row=>[row.account_id,row]));
+  const ids = difference ? [difference[1]!,difference[2]!] : [...byId.keys()];
+  let summary:string;
+  if (difference) {
+    const amount = accountMarketDifference(record, ids[0]!, ids[1]!);
+    if (amount === null) throw Error("Incomparable account values");
+    summary = "Market value difference ("+ids[0]+" minus "+ids[1]+") is "+money(amount);
+  } else {
+    const totals = recalculatePortfolio(record, currencyOf(record));
+    if (!reviewMarketValues(record,totals)) throw Error("Inconsistent account values");
+    const total = totals.get(cash ? "total_cash_balance" : "total_aum");
+    if (!total) throw Error("Missing account total");
+    if (cash) {
+      let sum = 0;
+      for (const row of rows) {
+        const cents = Math.round(Number(row.cash_balance)*100);
+        sum += cents;
+        if (cents/100 !== row.cash_balance || !Number.isSafeInteger(sum))
+          throw Error("Invalid cash balance");
+      }
+      if (sum/100 !== total.value) throw Error("Inconsistent cash total");
+    }
+    summary = (cash ? "Total cash balance is " : "Total active AUM is ")+money(total.value);
+  }
+  const lines = ids.map(accountId=>{
+    const row = byId.get(accountId)!;
+    return (row.account_type ? row.account_type+" account" : "Account")+(cash ? " cash balance" : " market value")+
+      " as of "+row.as_of_date+" is "+money(cash ? Number(row.cash_balance) : row.market_value)+" ["+accountId+"].";
+  });
+  lines.push(summary+" ["+id+"].");
+  const text = lines.join("\n\n");
+  const claims = verifyFinancialClaims(text,extractEvidence(JSON.stringify(record)));
+  const sources = [...ids,id];
+  if (claims.length !== sources.length || claims.some((claim,i)=>
+      claim.status !== "verified" || claim.sourceIds[0] !== sources[i])) throw Error("Account figures failed evidence check");
+  return text;
+}
+
 function contributionFact(input:unknown,id:string) {
   if (id==="contributions") {
     const activity=z.object({period:z.object({start:z.iso.date(),end:z.iso.date(),end_inclusive:z.literal(false)}),
@@ -113,7 +163,7 @@ function contributionFact(input:unknown,id:string) {
   const rows=transactions.filter(r=>(r as {transaction_id?:string})?.transaction_id===id);
   if (rows.length!==1) throw Error("No unique contribution");
   const txn=z.object({row_id:z.literal(id),txn_type:z.literal("contribution"),
-    account_type:z.enum(["RRSP","TFSA","RESP","FHSA","RRIF","LIRA","Taxable","Non-registered","Joint","Trust"]),
+    account_type:accountType,
     amount:z.number().positive(),txn_date:z.string().regex(/^\d{4}-\d\d-\d\d$/)}).parse(rows[0]);
   return checkedFact(txn.account_type+" contribution of $"+txn.amount.toFixed(2)+" on "+txn.txn_date,id,input);
 }

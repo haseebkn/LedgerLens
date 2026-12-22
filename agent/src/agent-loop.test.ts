@@ -388,6 +388,32 @@ it("delivers current review tables through the advisor stream before final citat
   expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(0);
   expect(events.at(-1)?.type).toBe("done");
 });
+it.each([
+  ["market_difference.acct_left.acct_right","Market value difference (acct_left minus acct_right) is $500.00"],
+  ["cash.breakdown","Total cash balance is $150.00"],
+  ["aum.breakdown","Total active AUM is $1000.00"],
+])("delivers the %s directive with all three citations and no warnings",async(field,summary)=>{
+  const payload = JSON.parse(reviewExample().content);
+  delete payload.result_id;
+  payload.accounts = [
+    {row_id:"acct_left",account_id:"acct_left",account_type:"RRSP",as_of_date:"2026-10-21",market_value:750,cash_balance:100},
+    {row_id:"acct_right",account_id:"acct_right",account_type:"Taxable",as_of_date:"2026-10-21",market_value:250,cash_balance:50},
+  ];
+  const result_id = createResultId("review",payload);
+  const directive = "Portfolio fact "+field+" for hh_sierra ["+result_id+"]";
+  configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[directive]})],
+    JSON.stringify({result_id,...payload}));
+  const events:AgentStreamEvent[]=[];
+  const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+  for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Compare the accounts."})) events.push(e);
+  const request = toolRunner.mock.calls[0]![0];
+  expect(request.system[0].text).toContain(field.startsWith("market_difference") ? "market_difference.acct_A.acct_B" : field);
+  expect(request.tools.find((t:{name:string})=>t.name==="query_warehouse").description).toContain("prepare_portfolio_review");
+  expect(events.reduce(advanceThreadAnswer,"")).toContain(summary+" ["+result_id+"].");
+  expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(["acct_left","acct_right",result_id]);
+  expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  expect(events.at(-1)).toMatchObject({type:"done",repaired:false});
+});
 it("blocks historical, wrong-owner, mixed, modified and repeated directives",()=>{
   const a=reviewExample(),b=reviewExample("hh_delta");
   const state=new TurnReviewTables();

@@ -4,7 +4,7 @@
  * A figure from the user's message only qualifies in a search or attribution.
  */
 import { CITATION_PATTERN, extractCitations } from "./citations.js";
-import { activeAccounts, activityMonth, currencyOf, recalculatePortfolio, scalarNumber, type Calculation } from "./portfolio-arithmetic.js";
+import { activeAccounts, activityMonth, currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber, type Calculation } from "./portfolio-arithmetic.js";
 
 const ROW_ID_PATTERN =
   /^(?:calendar|plaid|alpaca|computed|hh|acct|pos|txn|note|email|evt|task|prop)_[a-zA-Z0-9_-]+$/;
@@ -112,6 +112,10 @@ type Token = Figure & { figure: string; index: number; scale?: number; conflict?
 // to those same sets for callers which accumulate multiple tool results.
 const factsBySource = new WeakMap<Set<number>, { facts: Fact[]; scope: Scope }>();
 
+// The market comparison is keyed to the exact verified review. When that
+// source is superseded its numeric index and these operands expire together.
+const reviewCents = new WeakMap<Set<number>, ReadonlyMap<string, number>>();
+
 function currencyIn(figure: string): string | undefined {
   if (/USD|US\s*\$/i.test(figure)) return "USD";
   if (/CAD|CA?\s*\$/i.test(figure)) return "CAD";
@@ -215,8 +219,10 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
   // Full/current portfolio responses supersede the previous current snapshot
   // for this household, including IDs that have disappeared after a closure.
   const owner = root?.household_id ?? root?.row_id;
+  const priorHousehold = typeof owner === "string" ? evidence.get(owner) : undefined;
+  const reviewUpdate = typeof root?.result_id === "string" && root.result_id.startsWith("computed_review_");
   if (typeof owner === "string" && owner.startsWith("hh_") &&
-      (Array.isArray(root?.accounts) || root?.portfolio_projection === true)) {
+      (Array.isArray(root?.accounts) || root?.portfolio_projection === true || reviewUpdate)) {
     for (const [id, amounts] of [...evidence]) {
       const prior = factsBySource.get(amounts);
       if (prior && (id === owner || id.startsWith("computed_clients_")) &&
@@ -400,6 +406,27 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
       addEvidence(evidence, rowId, valid, scope);
     }
     if (!projection) addEvidence(evidence, row.result_id, valid, scope);
+    if (!path && typeof row.result_id === "string" && row.result_id.startsWith("computed_review_")) {
+      const source = evidence.get(row.result_id);
+      const cents = reviewMarketValues(raw, calculated);
+      if (source && cents) reviewCents.set(source, cents);
+      else if (source) reviewCents.delete(source);
+      // Retain a household citation only for an independently recomputed
+      // profile total with the same active accounts, amounts and valuation
+      // date. A search hit or a coincidentally equal total cannot qualify.
+      const prior = priorHousehold && factsBySource.get(priorHousehold);
+      const total = valid.find(f => f.field === "total_aum" && f.method === "sum");
+      if (cents && prior && total && total.asOf && prior.scope.household === scope.household &&
+          prior.scope.client === scope.client && prior.facts.some(f => f.field === "total_aum" &&
+            f.method === "sum" && f.asOf === total.asOf && f.currency === total.currency && f.value === total.value)) {
+        const accounts = prior.facts.filter(f => /^accounts\.\d+\.market_value$/.test(f.field));
+        if (accounts.length === cents.size && new Set(accounts.map(f => f.scope.account)).size === cents.size &&
+            accounts.every(f => f.scope.account && f.scope.household === scope.household &&
+              f.asOf === total.asOf && f.currency === total.currency && cents.get(f.scope.account) === Math.round(f.value * 100))) {
+          addEvidence(evidence, scope.household, [total], scope);
+        }
+      }
+    }
     if (!projection && Array.isArray(row.sample_row_ids)) {
       for (const id of row.sample_row_ids) addEvidence(evidence, id, valid, scope);
     }
@@ -466,6 +493,10 @@ function* recordCounts(text: string) {
     const value = countValue(match[1]!);
     if (/^(?:days?|weeks?|months?|years?|quarters?)\b/i.test(match[2]!) ||
         (/^(?:19|20)\d{2}$/.test(match[1]!) && /^(?:portfolio|annual|quarterly)\s+review\b/i.test(match[2]!))) continue;
+    // A conditional membership question does not assert a cardinality.
+    // Keep explicit counts, including "one of your households has ...".
+    if (/^one$/i.test(match[1]!) && /^of (?:your|our|my) (?:households|clients)$/i.test(match[2]!) &&
+        /^\s*if\b[^,;!?]*\b(?:is|are|was|were)\s+(?:actually\s+)?$/i.test(masked.slice(0, match.index))) continue;
     const counted = countedNoun(match[2]!);
     if (value === null || !counted || (!Number.isInteger(value) && counted.noun !== "share")) continue;
     if (/^(?:19|20)\d\d$/.test(match[1]!) && (/^(?:in|for|during|year|FY)\s*$/i.test(masked.slice(0,match.index).trim().split(/\s+/).at(-1) ?? "") ||
@@ -569,6 +600,16 @@ function localContext(sentence: string, token: Token) {
   // preceding amount's date into a later, independently qualified clause.
   left = qualifiedPrefix(before,left);
   const right = normalizeDates(sentence.slice(token.index + token.figure.length)).replace(/[*_]/g, "").split(boundary)[0]!;
+  // In "cash balances ($... in ... and $... in ...)" the second account
+  // still refers to cash. Do not inherit the label outside the parenthesis.
+  if (token.kind === "amount" && /^\s*$/.test(left) &&
+      /\bcash balances?\s*\(\s*[-+]?\$[\d,.]+\s+in\s+[^();$]*\band\s*$/i.test(before) &&
+      /^\s*in\s+[^();$]+\)/i.test(right)) {
+    const recognized = /^\s*in\s+(?:the\s+)?(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)(?:\s+account)?\s*(?:\[acct[\w-]+\])?\s*\)/i
+      .test(right);
+    if (!recognized) return {left, right, ambiguousAccount: true};
+    left = "cash balance ";
+  }
   return { left, right };
 }
 
@@ -648,8 +689,14 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
         !/\b(?:allocation|weight|target|actual|drift|exposure)\b/i.test(clause)) {
       return field => !/(?:^|\.)(?:accounts|holdings|allocation)\.|(?:^|\.)(?:weighted_ytd_return_pct|ytd_return_pct|weight_pct)$/.test(field);
     }
-    const target = token.kind === "percentage" && (/\btargets?\b/i.test(clause.split(/\(\s*targets?\b/i)[0]!) || /\(\s*targets?\s*:?\s*$/i.test(left) ||
-      /\btargets?\s+\d+(?:\.\d+)?%\s+(?:fixed[ -]income|\w+)\s*\/[^;|)]*$/i.test(sentence.slice(0,token.index)));
+    // Carry a target label only across complete asset-percentage items.
+    // Do not borrow a previous asset label for an unknown item or an actual.
+    const carried = /\btargets?(?:\s+allocation)?\s*:?\s*(?:\d+(?:\.\d+)?%\s+(?:fixed[ -]income|equit(?:y|ies)|cash)\s*\/\s*)+$/i
+      .test(sentence.slice(0, token.index).replace(/\*/g, ""));
+    if (carried && (!/^\s*(?:fixed[ -]income|equit(?:y|ies)|cash)\s*(?:\[[^\]]+\]\s*)*[.!]?\s*$/i.test(right) ||
+        left.trim() || token.kind !== "percentage")) return () => false;
+    const target = token.kind === "percentage" && (carried ||
+      /\btargets?\b/i.test(clause.split(/\(\s*targets?\b/i)[0]!) || /\(\s*targets?\s*:?\s*$/i.test(left));
     const actual = token.kind === "percentage" && !target;
     return field => !field.endsWith(".equity_fixed_weight_pct") && (!asset || field.includes(asset))
       && (!target || /target/.test(field)) && (!actual || !/target/.test(field));
@@ -773,7 +820,8 @@ function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
     const ticker = local.match(/\b([A-Z]{2,6})\s+(?:market value|holding value|cost basis|shares?|weight|unrealized gain)\b/)?.[1]
       ?? local.match(/\bshares? of ([A-Z]{2,6})\b/)?.[1]
       ?? local.match(/\b[Hh]olds?\s+\$[\d,.]+\s+in\s+([A-Z]{2,6})\b/)?.[1];
-    if (ticker && !["USD","CAD","YTD","THE","TOTAL"].includes(ticker)) selected.symbol = ticker;
+    if (ticker && ticker.toLowerCase() !== selected.accountType &&
+        !["USD","CAD","YTD","THE","TOTAL"].includes(ticker)) selected.symbol = ticker;
   }
   return selected;
 }
@@ -870,6 +918,31 @@ function matchesClientFilters(filters: Record<string,unknown>, text: string) {
   return true;
 }
 
+// Compare only an explicit, ordered pair from the same review. A malformed
+// expression must never fall back to matching an individual market value.
+function verifyMarketDifference(claim: FinancialClaim, evidence: Evidence) {
+  const { sentence, figure, citedIds } = claim;
+  if (claim.kind !== "amount" || !/\bmarket value difference\b/i.test(sentence)) return false;
+  claim.reason = "incomparable_accounts";
+  const pair = /^Market value difference \((acct_[\w-]+) minus (acct_[\w-]+)\) is (-?\$\d+\.\d\d) \[(computed_review_\w+)\]\.?$/.exec(sentence);
+  if (!pair || pair[3] !== figure || pair[1] === pair[2] || citedIds.length !== 1 || citedIds[0] !== pair[4]) return true;
+  const source = evidence.get(citedIds[0]!);
+  const cents = source && reviewCents.get(source);
+  const left = cents?.get(pair[1]!), right = cents?.get(pair[2]!);
+  if (left === undefined || right === undefined) return true;
+  if (claim.value !== (left - right) / 100) {
+    claim.status = "unsupported";
+    claim.reason = "difference_mismatch";
+    return true;
+  }
+  claim.status = "verified";
+  claim.reason = "matched";
+  claim.method = "difference";
+  claim.field = "accounts.market_value";
+  claim.sourceIds = [citedIds[0]!, pair[1]!, pair[2]!];
+  return true;
+}
+
 export function verifyFinancialClaims(answerText: string, evidence: Evidence, userMessage = ""): FinancialClaim[] {
   const claims: FinancialClaim[] = [];
   const inputs = [...tokens(userMessage)];
@@ -908,6 +981,11 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         continue;
       }
       if (!citedIds.some(id => evidence.has(id))) continue;
+      if (context.ambiguousAccount) {
+        claim.reason = "ambiguous_account";
+        continue;
+      }
+      if (verifyMarketDifference(claim, evidence)) continue;
       const scope = namedScope(sentence, token, scopes);
       // A ticker need not occur in the evidence vocabulary. Always bind
       // the symbol cell, even if the requested amount matches another row.

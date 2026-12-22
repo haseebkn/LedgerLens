@@ -48,6 +48,7 @@
     "V3 reconciles durable proposals after an interrupted eval turn",
     "withholds post-override text without changing which Brooks meeting was latest",
     "matches the seven MSFT households overdue on the first advisor evaluation date",
+    "binds account comparisons, cash and active AUM to complete authorized portfolio reviews",
     "executes all Phase 3.2 advisor tools deterministically under RLS",
     "separates current holdings from month-end snapshots and respects the advisor on both",
     "keeps the opt-in paper fill scoped to the mapped household and outside contribution totals",

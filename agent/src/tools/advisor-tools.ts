@@ -161,7 +161,8 @@ const searchNotesTool = advisorTool({
 const preparePortfolioReviewTool = advisorTool({
   name: "prepare_portfolio_review",
   description:
-    "Computes deterministic portfolio-review metrics for a household: total AUM across custodians, actual vs. target " +
+    "Use first to compare or reconcile one household's current active accounts, including individual market values " +
+    "and cash balances. Returns account IDs, types, custodians, valuation dates, total AUM (cash already included), actual vs. target " +
     "allocation and drift, weighted YTD return, top holdings with unrealized gains, 12-month cash flows, recent notes, and open tasks.",
   inputSchema: z
     .object({
@@ -274,7 +275,9 @@ const queryAdvisorWarehouseTool = advisorTool({
   name: "query_warehouse",
   description:
     "Runs a read-only Postgres SELECT query against allowlisted advisor views under Row-Level Security and a 5-second timeout. " +
-    `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. Prefer the structured advisor tools first. ` +
+    "Use only for questions outside the structured tools, such as historical position comparisons. " +
+    "For current account values in one household use prepare_portfolio_review. " +
+    `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. ` +
     "Name count columns after what they count (household_count, account_count) so cited counts can be verified.",
   inputSchema: z
     .object({

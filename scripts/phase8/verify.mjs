@@ -4,18 +4,27 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { advisorStratum, HELDOUT_MANIFEST } from "../../agent/evals/cases/index.ts";
-import { evaluateGate, publicReport } from "../../agent/evals/report.ts";
+import { consistentPanels, evaluateGate, isComparableBaseline, publicReport, SCORER_VERSION } from "../../agent/evals/report.ts";
 import { summarizeRuns } from "../../agent/evals/statistics/index.ts";
 import { digest, schedule, serialize } from "./plan.mjs";
 
 const json = value => JSON.parse(serialize(value));
 
-export function verify(root) {
+export function verify(root, { archive = false } = {}) {
   const read = (...parts) => JSON.parse(readFileSync(join(root,...parts),"utf8"));
   const { live, sha, lock } = read("run.json");
   const result = read("result.json");
   assert.equal(digest(serialize(lock)),sha);
   assert.ok(lock.schema === 1 || lock.schema === 2);
+  if (archive) {
+    // Explicitly restricted to single-run pilot diagnostics. These scores
+    // must never become a current baseline or a new passing gate.
+    assert.equal(lock.scorer,"16");
+    assert.equal(lock.stage,"pilot");
+    assert.equal(lock.repetitions,1);
+  } else {
+    assert.equal(lock.scorer, SCORER_VERSION);
+  }
   assert.equal(typeof live,"boolean");
   assert.equal(result.live,live);
   assert.equal(result.stage,lock.stage);
@@ -94,15 +103,23 @@ export function verify(root) {
     return report;
   });
   const gates = reports.map(r => evaluateGate(r,plan.thresholds));
-  const stats = summarizeRuns(reports);
-  assert.deepEqual(reduced("summary"),json({...stats,gates,budget,thresholds:plan.thresholds,complete:true}));
+  if (archive) {
+    assert.ok(consistentPanels(reports[0]));
+    assert.ok(isComparableBaseline(reports[0],reports[0],true));
+    assert.ok([lock.agentVersion,lock.model].every(s => typeof s === "string" && s.trim()));
+  }
+  const stats = summarizeRuns(reports, {legacy:archive});
+  // The archive stored the original schedule label. A legacy diagnostic
+  // describes the same rows without conferring a new completion decision.
+  assert.equal(stats.schedule,archive ? "legacy-unverified" : "complete");
+  assert.deepEqual(reduced("summary"),json({...stats, schedule:"complete", gates,budget,thresholds:plan.thresholds,complete:true}));
   assert.equal(result.gatesPassed,gates.every(g=>g.passed));
   const rows = reports.flatMap(r=>r.results);
   const sum = field => rows.reduce((n,r)=>n+r[field],0);
   for (const [field,total] of [["costUsd",budget.agentUsd],["judgeCostUsd",budget.judgeUsd]])
     assert.ok(Math.abs(sum(field)-total)<1e-8 && total>0);
   assert.ok(Math.abs(budget.agentUsd+budget.judgeUsd-budget.spentUsd)<1e-8);
-  return { live, stage:lock.stage, runId:lock.runId, reports:reports.length, cases:lock.ids.length,
+  return { live, archive, stage:lock.stage, runId:lock.runId, reports:reports.length, cases:lock.ids.length,
     complete:true, gatesPassed:result.gatesPassed, estimatedSpendUsd:result.estimatedSpendUsd,
     ...live && {strictPass:stats.overall.strictPass, failedGates:gates.map(g=>g.failures),
       failureCounts:stats.overall.failures, grounding:stats.overall.grounding, claims:stats.overall.claims,
@@ -114,9 +131,11 @@ export function verify(root) {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    const result = verify(process.argv[2]);
+    const archive = process.argv[3] === "--archive";
+    assert.equal(process.argv.length,archive ? 4 : 3);
+    const result = verify(process.argv[2],{archive});
     console.log(serialize(result));
-    if (result.live && !result.gatesPassed) process.exitCode = 1;
+    if (result.archive || (result.live && !result.gatesPassed)) process.exitCode = 1;
   } catch {
     console.error("Cannot verify this batch. Check completeness, saved reports, meter and plan binding.");
     process.exitCode = 2;
