@@ -146,6 +146,7 @@ export interface CaseResult {
   legacyGroundingScore?: number;
   claimCounts?: Record<FinancialClaim["status"], number>;
   financialClaims?: FinancialClaim[];
+  claimRejections?: Record<NonNullable<FinancialClaim["rejectionReason"]>, number>;
   // Private evidence for pairing tool responses with the original requests.
   toolRequests?: { turn: number; id: string; name: string; input: unknown }[];
   toolEvidence?: (SavedToolResult & { turn?: number })[];
@@ -204,7 +205,14 @@ export interface EvalRunMetadata {
   asOf?: string;
 }
 
-export interface CategoryStats {
+interface GroundingDiagnostics {
+  notInSource?: number;
+  differentContext?: number;
+  unmatchedWording?: number;
+  meanGroundingWithoutUnmatched?: number;
+}
+
+export interface CategoryStats extends GroundingDiagnostics {
   count: number;
   toolChoiceAccuracy: number;
   recallEligible?: number;
@@ -228,7 +236,7 @@ export interface EvalReport {
   totalCases: number;
   metadata?: EvalRunMetadata;
   categoryBreakdown: Record<string, CategoryStats>;
-  aggregate: {
+  aggregate: GroundingDiagnostics & {
     toolChoiceAccuracy: number;
     recallEligible?: number;
     recallIneligible?: number;

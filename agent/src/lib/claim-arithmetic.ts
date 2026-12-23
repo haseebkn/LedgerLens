@@ -28,6 +28,95 @@ function accountMatches(fact: Fact, name: string) {
   return name === fact.scope.accountType || name === fact.scope.account;
 }
 
+// Restrict deltas to two groups in a single complete query. Name matching
+// precedes arithmetic, so three or more groups cannot supply a convenient pair.
+function custodianGap(claim: FinancialClaim, text: string, sentence: string, rows: Operand[]): Result | null | undefined {
+  const count = claim.kind === "count" && claim.unit === "account";
+  if (count) {
+    if (!/\b(?:more|fewer|less)\b/i.test(claim.figure)) return;
+    if (!/\b(?:more|fewer|less) (?:active )?accounts?$/i.test(claim.figure)) return null;
+  } else if (claim.kind !== "amount" ||
+      !/\b(?:leads?|trails?|ahead|behind|(?:higher|lower) by|(?:higher|lower|more|less) than|gap|difference)\b/i.test(text)) return;
+  const field = count ? ".account_count" : ".total_aum";
+  const groups = rows.filter(r => r.fact.grouped && r.fact.scope.custodian && r.fact.field.endsWith(field));
+  if (!groups.length) return count ? null : undefined;
+  const [a,b] = groups;
+  if (groups.length !== 2 || !a || !b || a.id !== b.id || a.fact.asOf !== b.fact.asOf ||
+      a.fact.scope.household !== b.fact.scope.household || a.fact.scope.custodian === b.fact.scope.custodian ||
+      a.fact.currency !== b.fact.currency || (claim.currency && claim.currency !== a.fact.currency)) return null;
+  // Only unique, unqualified short names are safe aliases.
+  const names = groups.map(r => r.fact.scope.custodian!.toLowerCase());
+  const short = names.map(name => name.replace(/\s+(?:clearing|custody)$/, ""));
+  if (/@[01]/.test(sentence)) return null;
+  const masked = names.reduce((s, name, i) => {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const label = short[0] === short[1] ? escaped : escaped.replace(/\s+(clearing|custody)$/, "(?: $1)?");
+    return s.replace(new RegExp("\\b" + label + "\\b", "gi"), "@" + i);
+  }, sentence);
+  const parts = masked.split(/,(?!\d{3}\b)|[;\u2014]|\b(?:despite|though|whereas|but|with)\b/i);
+  // In "A leads B, despite having fewer accounts", the comparative subject
+  // is A. An explicit new subject in the second clause takes precedence.
+  const index = parts.findIndex(part => part.includes(claim.figure));
+  if (index < 0) return;
+  const clause = parts[index]!;
+  if (clause.match(ACCOUNT) || /\b(?:returns?|dividends?|fees?|cash|gains?|losses?|average|per account|clearing|custody)\b/i.test(clause)) return null;
+  const prefix = clause.slice(0,clause.indexOf(claim.figure));
+  const suffix = clause.slice(prefix.length + claim.figure.length);
+  let subject = prefix.match(/@[01]/)?.[0];
+  if (!subject && !count && /\bin\s+@[01]['\u2019]s favou?r\b/i.test(suffix)) subject = suffix.match(/@[01]/)?.[0];
+  if (!subject && count && index > 0 && /^\s*(?:it\s+)?(?:having|has|holds)?\s*$/i.test(prefix))
+    subject = parts[0]!.match(/@[01]/)?.[0];
+  if (!subject || (clause.match(new RegExp(subject,"g"))?.length ?? 0) > 1) return null;
+  const opponent = subject === "@0" ? "@1" : "@0";
+  const comparator = suffix.match(/\bthan\s+(?:the\s+)?(\S+)/i);
+  if (comparator && !comparator[1]!.startsWith(opponent)) return null;
+  if (/\b(?:leads?|trails?|ahead of|behind)\s+(?!by\b|@[01]\b)/i.test(prefix) ||
+      /@[01]\s+and\s+@[01]/i.test(prefix)) return null;
+  const [first, second] = subject === "@0" ? [a,b] : [b,a];
+  const negative = /\b(?:trails?|behind|lower|less|fewer)\b/i.test(count ? claim.figure : text);
+  const gap = (negative ? -1 : 1) * (first.fact.value - second.fact.value);
+  return gap > 0 ? { value: count ? gap : money(gap), method: "difference",
+    field: count ? "custodians.account_count_difference" : "custodians.aum_difference", sources: [first, second] } : null;
+}
+
+// A combined holding weight is a ratio of the summed market values to the
+// total portfolio. Adding rounded percentages can change the final digit.
+function combinedWeight(claim: FinancialClaim, sentence: string, rows: Operand[]): Result | null | undefined {
+  if (claim.kind !== "percentage") return;
+  const at = sentence.indexOf(claim.figure);
+  // In "X at 20% of AUM and Y at 10% of AUM", the first denominator
+  // belongs to X. It is never the first ticker in a pair with Y.
+  const prefix = sentence.slice(0, at).split(/%\s+of\s+(?:the\s+)?(?:(?:active|total)\s+)*(?:aum|portfolio)\b\s*(?:,|and)\s*/i).at(-1)!;
+  const group = /\b[A-Z][A-Z0-9.-]{0,8}(?:\s*(?:\+|and|plus|,)\s*[A-Z][A-Z0-9.-]{0,8}\b)+/.exec(prefix);
+  if (!group || !rows.some(r => r.fact.scope.symbol)) return;
+  const symbols = group[0].split(/\s*(?:and|plus|\+|,)\s*/);
+  const modifier = prefix.slice(group.index + group[0].length)
+    .replace(/[:=~,]|\b(?:together|jointly|collectively|about|roughly|approximately)\b/gi, " ").trim().replace(/\s+/g, " ");
+  const denominator = sentence.slice(at + claim.figure.length);
+  if (new Set(symbols).size !== symbols.length ||
+      (modifier && !/^(?:(?:a )?combined(?: weight)?|weight|represent|make up|account for|comprise|constitute|are|is)(?: is)?$/i.test(modifier)) ||
+      !/^\s+of\s+(?:the\s+)?(?:(?:total|active)\s+)*(?:portfolio|aum)\b(?=\s*(?:$|[.,;)\u2014]))/i.test(denominator)) return null;
+  const total = only(rows.filter(r => r.fact.field === "total_aum" && r.fact.portfolio && r.fact.method === "sum"));
+  if (!total || !total.fact.asOf || !total.fact.scope.household || total.fact.value <= 0) return null;
+  const before = prefix.slice(0,group.index).replace(/^\s*(?:[-+]|#{1,6})\s+/, "")
+    .replace(/\b(?:the )?(?:combined |total )?(?:weight|share|exposure) (?:of|to)\s*$/i, "").trim();
+  if (before && before.replace(/['\u2019]s$/,"").toLowerCase() !== total.fact.scope.client?.toLowerCase()) return null;
+  const sources: Operand[] = [total];
+  let sum = 0;
+  for (const symbol of symbols) {
+    const item = only(rows.filter(r => r.id === total.id && r.fact.scope.symbol === symbol &&
+      /^holdings\.\d+\.market_value$/.test(r.fact.field)));
+    if (!item || item.fact.scope.household !== total.fact.scope.household || item.fact.asOf !== total.fact.asOf ||
+        item.fact.currency !== total.fact.currency || item.fact.value < 0 ||
+        !rows.some(r => r.id === item.id && r.fact.method === "allocation" &&
+          r.fact.field === item.fact.field.replace(/market_value$/, "weight_pct"))) return null;
+    sources.push(item);
+    sum += item.fact.value;
+  }
+  return sum <= total.fact.value ? { value: 100 * sum / total.fact.value, method: "allocation",
+    field: "holdings.combined_weight_pct", sources } : null;
+}
+
 // Classify the requested calculation before selecting operands. Null means an
 // attempted calculation failed validation and must not fall back to a raw cell.
 // Undefined means a direct observation should be checked in the usual way.
@@ -35,7 +124,7 @@ export function calculateClaim(
   claim: FinancialClaim, scope: Scope, context: string, candidates: Operand[],
   previous: readonly Operand[], question: string, equation: {op: string; index: number} | undefined, periodMatches: (fact: Fact, context: string) => boolean,
 ): Result | null | undefined {
-  if (claim.kind === "count" || claim.kind === "score") return;
+  if (claim.kind === "score") return;
   const equationIndex = equation?.index ?? -1;
   const text = context.replace(CITATION_PATTERN, " ").replace(/[*\x60]/g, "").trim();
   const sentence = claim.sentence.replace(CITATION_PATTERN, " ").replace(/[*\x60]/g, "");
@@ -49,6 +138,10 @@ export function calculateClaim(
     return true;
   });
   const eligible = all.filter(r => periodMatches(r.fact, text));
+  const gap = custodianGap(claim, text, sentence, eligible);
+  if (gap !== undefined || claim.kind === "count") return gap;
+  const combined = combinedWeight(claim, sentence, eligible);
+  if (combined !== undefined) return combined;
   const scoped = (f: Fact) => (!scope.account || f.scope.account === scope.account) &&
     (!scope.accountType || f.scope.accountType === scope.accountType) &&
     (!scope.custodian || f.scope.custodian === scope.custodian) && (!scope.symbol || f.scope.symbol === scope.symbol);
@@ -82,15 +175,7 @@ export function calculateClaim(
   }
 
   const difference = /\b(?:ahead by|behind by|higher by|lower by|higher than|lower than|more than|less than|gap|difference)\b/i.test(text);
-  if (amount && difference && scope.custodian) {
-    const groups = eligible.filter(r => r.fact.grouped && r.fact.scope.custodian && r.fact.field.endsWith(".total_aum"));
-    const a = only(groups.filter(r => scoped(r.fact)));
-    const b = only(groups.filter(r => r.fact.scope.custodian !== scope.custodian));
-    if (!a || !b || a.id !== b.id || a.fact.asOf !== b.fact.asOf) return null;
-    const sign = /\b(?:behind|lower|less)\b/i.test(text) ? -1 : 1;
-    const gap = money(sign * (a.fact.value - b.fact.value));
-    return gap > 0 ? pair(a,b,gap,"custodians.aum_difference") : null;
-  }
+  if (amount && difference && scope.custodian) return null;
 
   const historical = all.filter(r => r.fact.historical && r.fact.field.endsWith(".market_value") && scoped(r.fact));
   if (historical.length && amount && /\b(?:rose by|fell by|increased by|decreased by|increase of|decrease of|change of|up by|down by)\b/i.test(text)) {
@@ -144,6 +229,14 @@ export function calculateClaim(
     return part(a,b,money(a.fact.value - b.fact.value),"accounts.non_cash_value","difference");
   }
   const account = scope.account || scope.accountType;
+  if (claim.kind === "percentage" && /\bof (?:that|this|the same) account\b/i.test(text) &&
+      /\bcash\b/i.test(text)) {
+    const balance = only(accountMetric("cash_balance").filter(r => scoped(r.fact) && r.fact === previous.at(-1)?.fact));
+    const value = only(market.filter(r => scoped(r.fact) && r.fact.scope.account === balance?.fact.scope.account));
+    if (!account || !balance || !value || !text.includes("$") || balance.fact.portfolio !== value.fact.portfolio ||
+        balance.fact.asOf !== value.fact.asOf || value.fact.value <= 0) return null;
+    return pair(balance, value, 100 * balance.fact.value / value.fact.value, "accounts.cash_share_pct", "allocation");
+  }
   if (claim.kind === "percentage" && account &&
       /\b(?:weight|share|represents?|makes up|of (?:that |total |active )*(?:aum|assets|total|portfolio))\b/i.test(text) &&
       !/\b(?:ytd|return|drift|target|policy)\b/i.test(text)) {

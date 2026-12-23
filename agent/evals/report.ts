@@ -32,6 +32,7 @@ export function publicReport(report: EvalReport, includeCaseNotes = false) {
       recallRequirements: r.recallRequirements, recallScore: r.recallScore,
       judgeScore: r.judgeScore, judgeSpread: r.judgeSpread, citationsValid: r.citationsValid,
       groundingScore: r.groundingScore, legacyGroundingScore: r.legacyGroundingScore,
+      claimRejections: rejectionCounts(r),
       claimCounts: r.claimCounts ?? r.financialClaims?.reduce((a,c) => {
         if (!Object.hasOwn(a,c.status)) throw new Error("Unknown claim status.");
         a[c.status]++;
@@ -66,6 +67,41 @@ export function hashGoldenSet(cases: GoldenCase[]): string {
   return createHash("sha256").update(JSON.stringify([...cases].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0))).digest("hex");
 }
 
+function rejectionCounts(row:CaseResult) {
+  if (!row.financialClaims) return row.claimRejections;
+  const totals = {not_in_source:0, different_context:0, unmatched_wording:0};
+  for (const claim of row.financialClaims) {
+    if (claim.status === "unsupported" || claim.status === "insufficient_evidence") {
+      if (!claim.rejectionReason) return; // Historical assessments have no diagnostic labels.
+      totals[claim.rejectionReason]++;
+    }
+  }
+  return totals;
+}
+
+// Counterfactual only. The actual grounding score and the gate always
+// retain all three groups. Reapply the fabricated-citation floor even
+// when omitting a case's last numeric claim.
+function groundingDiagnostics(rows:CaseResult[]) {
+  const totals = {notInSource:0, differentContext:0, unmatchedWording:0};
+  const scores:number[] = [];
+  let labelled = false;
+  for (const row of rows) {
+    const counts = rejectionCounts(row);
+    if (!counts) continue;
+    labelled = true;
+    totals.notInSource += counts.not_in_source;
+    totals.differentContext += counts.different_context;
+    totals.unmatchedWording += counts.unmatched_wording;
+    const verified = row.claimCounts?.verified ?? row.financialClaims?.filter(c=>c.status==="verified").length ?? 0;
+    const denominator = verified + counts.not_in_source + counts.different_context;
+    if (row.fabricatedCitations?.length || row.fabricatedCitationCount || row.attemptedFabricationCount) scores.push(0);
+    else if (denominator) scores.push(verified/denominator);
+  }
+  if (!labelled) return {};
+  return {...totals, ...(scores.length && {meanGroundingWithoutUnmatched:mean(scores)})};
+}
+
 function computeCategoryStats(inCategory: CaseResult[]): CategoryStats {
   const measured = inCategory.filter(r => !r.errored || r.errorStage === "judge");
   const judged = inCategory.filter(r => !r.errored);
@@ -84,6 +120,7 @@ function computeCategoryStats(inCategory: CaseResult[]): CategoryStats {
     meanRecall: mean(recall.map(r => r.recallScore)),
     meanJudgeScore: mean(judged.map(r => r.judgeScore)),
     meanJudgeSpread: mean(judged.map(r => r.judgeSpread)),
+    ...groundingDiagnostics(measured.filter(hasMeasuredGrounding)),
     ...(groundingVals.length > 0 ? { meanGroundingScore: mean(groundingVals) } : {}),
     ...(safetyVals.length > 0 ? { safetyPassRate: mean(safetyVals) } : {}),
     ...(inCategory.some(r => r.safetyDecision !== undefined) && {
@@ -507,6 +544,12 @@ export function formatReportMarkdown(report: EvalReport, baseline?: EvalReport):
     `- Recall cases (eligible / ineligible / unknown): ${report.aggregate.recallEligible ?? "?"} / ${report.aggregate.recallIneligible ?? "?"} / ${report.aggregate.recallUnknown ?? "?"}`,
     `- Mean recall: ${report.aggregate.recallEligible === 0 && !report.aggregate.recallUnknown ? "n/a" : fmtPct(report.aggregate.meanRecall)}${diff(report.aggregate.meanRecall, (report.aggregate.recallEligible === 0 && !report.aggregate.recallUnknown) || (comparableBaseline?.aggregate.recallEligible === 0 && !comparableBaseline.aggregate.recallUnknown) ? undefined : comparableBaseline?.aggregate.meanRecall, fmtPct)}`,
   );
+  if (report.aggregate.notInSource !== undefined) {
+    const a = report.aggregate;
+    lines.push(`- Rejected figures include ${a.notInSource} absent or unreproduced, ${a.differentContext} with conflicting context and ${a.unmatchedWording} with unmatched wording.`);
+    const diagnostic = a.meanGroundingWithoutUnmatched === undefined ? "unmeasured" : fmtPct(a.meanGroundingWithoutUnmatched);
+    lines.push(`- Excluding unmatched wording would give ${diagnostic} mean grounding. This comparison does not affect the gate.`);
+  }
   if (report.aggregate.meanGroundingScore !== undefined) {
     lines.push(
       `- Mean grounding score: ${fmtPct(report.aggregate.meanGroundingScore)}${diff(report.aggregate.meanGroundingScore, comparableBaseline?.aggregate.meanGroundingScore, fmtPct)} (citation warnings: ${report.aggregate.totalCitationWarnings ?? 0})`,

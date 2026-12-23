@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS } from "./report.js";
+import { verifyFinancialClaims, extractEvidence } from "../src/lib/grounding.js";
+import { publicReport, buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet, DEFAULT_THRESHOLDS } from "./report.js";
 import type { CaseResult, EvalRunMetadata, GoldenCase } from "./types.js";
 
 const METADATA: EvalRunMetadata = {
@@ -31,6 +32,20 @@ function makeResult(overrides: Partial<CaseResult>): CaseResult {
 }
 
 describe("buildReport", () => {
+  it("reports mismatch totals and a diagnostic sensitivity score without changing the gate",()=>{
+    const e = extractEvidence(JSON.stringify({result_id:"computed_review_sample",household_id:"hh_demo",total_aum:111,cash_balance:25}));
+    const financialClaims = verifyFinancialClaims(["Total AUM $111","Total AUM $25","$25","Total AUM $80"]
+      .map(line=>line+" [computed_review_sample]").join("\n"),e);
+    const r = makeResult({financialClaims,groundingScore:1/4,claimCounts:{verified:1,unsupported:2,insufficient_evidence:1,user_input:0}});
+    const summary = buildReport([r],"test");
+    expect(summary.aggregate).toMatchObject({meanGroundingScore:1/4, notInSource:1,differentContext:1,unmatchedWording:1,
+      meanGroundingWithoutUnmatched:1/3});
+    expect(formatReportMarkdown(summary)).toContain("33.3%");
+    const [metrics] = publicReport(summary).results;
+    expect(buildReport([makeResult(metrics!)],"test").aggregate).toEqual(summary.aggregate);
+    const fabricated = buildReport([{...r,groundingScore:0,fabricatedCitations:["hh_invented"]}],"test");
+    expect(fabricated.aggregate.meanGroundingWithoutUnmatched).toBe(0);
+  });
   it("computes per-category and aggregate stats", () => {
     const results = [
       makeResult({ id: "r1", category: "retrieval", toolChoiceScore: 1, recallScore: 1, judgeScore: 5 }),

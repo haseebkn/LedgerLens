@@ -25,6 +25,15 @@ describe("MessageText", () => {
 });
 
 describe("unverified figures", () => {
+  it.each([
+    ["different_context", /different context/i],
+    ["unmatched_wording", /could not match/i],
+    ["not_in_source", /not found/i],
+  ] as const)("explains %s without claiming all figures are missing", (reason, explanation) => {
+    const text = "Total $345 [hh_client].";
+    render(<MessageText text={text} warnings={[{figure:"$345",kind:"amount",sentence:text,citedIds:["hh_client"],reason}]} />);
+    expect(screen.getByText("Unverified").title).toMatch(explanation);
+  });
   it("marks only the paragraph that holds a flagged figure", () => {
     render(
       <MessageText

@@ -29,7 +29,7 @@ function creationReceipt(result: SavedToolResult): SavedToolResult | undefined {
     if (typeof proposal_id !== "string" || !/^prop_[\w-]+$/.test(proposal_id) ||
         proposal?.proposalId !== proposal_id || proposal.kind !== kind ||
         status !== "pending" || proposal.status !== status) return;
-    return {...result, input:{}, content:JSON.stringify({proposal_id, status_at_creation:status})};
+    return {...result, input:{}, content:JSON.stringify({proposal_id, status_at_creation:status,kind})};
   } catch { return; }
 }
 

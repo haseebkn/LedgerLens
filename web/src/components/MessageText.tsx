@@ -15,8 +15,14 @@ function Unverified({ parts, warnings }: { parts: MessagePart[]; warnings: Citat
   const text = plainText(parts);
   const hits = warnings.filter((w) => text.includes(w.figure));
   if (hits.length === 0) return null;
+  const explanation = {
+    uncited: "no source cited",
+    not_in_source: "not found or reproducible from the cited source",
+    different_context: "the cited source gives this figure in a different context",
+    unmatched_wording: "the figure appears in the source, but we could not match the wording",
+  };
   const why = hits
-    .map((w) => `${w.figure}: ${w.reason === "uncited" ? "no source cited" : "not found in the cited source"}`)
+    .map((w) => `${w.figure}: ${explanation[w.reason]}`)
     .join("; ");
   return (
     <span className="unverified-marker" title={why} aria-label={`Unverified figure. ${why}`}>

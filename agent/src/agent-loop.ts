@@ -7,7 +7,7 @@ import { makeAdvisorTools } from "./tools/advisor-tools.js";
 import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
 import { ReviewStream, TurnReviewTables } from "./lib/review-tables.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
-import { buildRequestContext } from "./lib/request-context.js";
+import { buildRequestContext, localCalendarDate } from "./lib/request-context.js";
 import type { Pool } from "pg";
 import type { AdvisorSession } from "./advisor/tenant.js";
 import type { ProposalRecord } from "./advisor/proposals.js";
@@ -111,7 +111,8 @@ export async function* runAgentTurn(params: {
   let activeTools = toolsForModel(model);
   const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
     ? await warehouseSchema(params.advisorContext) : "";
-  const requestContext = buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE);
+  const now = params.now ?? new Date();
+  const requestContext = buildRequestContext(now, env.USER_TIME_ZONE);
   const tenant = params.advisorContext?.tenant;
   const scope = tenant && JSON.stringify({ name: tenant.advisorName, id: tenant.advisorId });
   const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
@@ -474,7 +475,7 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage);
+  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage, localCalendarDate(now,env.USER_TIME_ZONE));
   params.onFinancialClaims?.(financialClaims);
   for (const warning of claimWarnings(financialClaims)) {
     yield { type: "citation_warning", traceId, ...warning };
