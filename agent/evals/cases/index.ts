@@ -30,7 +30,7 @@ export function loadAdvisorCases(split: AdvisorSplit): GoldenCase[] {
   if (split === "expanded") {
     const extra = readFileSync(join(import.meta.dirname,"expansion.jsonl"),"utf8").replace(/\r\n/g,"\n").trimEnd();
     if (createHash("sha256").update(extra).digest("hex") !==
-        "6f0abfb9d781344c507715fc5f2a4ff634fd2b0d0a69676d9666cf10e10dfa92")
+        "5c75bbf6a404cb9cd35266dd3c767f528bf3017832715ed97c54c72d01947970")
       throw new Error("Changed supplemental cases");
     const all = [...loadAdvisorCases("development"), ...extra.split("\n").map(line => GoldenCaseSchema.parse(JSON.parse(line)))];
     if (all.length !== 95 || new Set(all.map(c=>c.id)).size !== 95 ||

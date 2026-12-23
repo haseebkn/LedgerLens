@@ -10,6 +10,11 @@ import { digest, schedule, serialize } from "./plan.mjs";
 
 const json = value => JSON.parse(serialize(value));
 
+// Scorer 16 used the same ordered pilot questions but different rubrics.
+// Both pins come from the 16-case development subset at 7851347.
+const archivedPilotHash = "b656d803224f5047a0595e75905730d264aec260ffa9a5ccf1614f144d0f4534";
+const archivedRubricsHash = "b1314d32f31c041e2adc426145a12198c686cc66ea49ad0b9a2e330d1f671d65";
+
 export function verify(root, { archive = false } = {}) {
   const read = (...parts) => JSON.parse(readFileSync(join(root,...parts),"utf8"));
   const { live, sha, lock } = read("run.json");
@@ -43,7 +48,7 @@ export function verify(root, { archive = false } = {}) {
   assert.deepEqual(lock.strata,plan.cases.map(advisorStratum));
   assert.equal(lock.documentCases,plan.cases.filter(c => c.document_fixture ||
     (c.category === "prompt_injection" && c.expected_row_ids.some(id => /^(note|email)_/.test(id)))).length);
-  assert.equal(lock.caseHash,plan.goldenSetHash);
+  assert.equal(lock.caseHash,archive ? archivedPilotHash : plan.goldenSetHash);
   assert.equal(lock.repetitions,plan.repetitions);
   assert.equal(lock.judgeN,plan.judgeN);
   assert.equal(lock.split,plan.split);
@@ -85,6 +90,7 @@ export function verify(root, { archive = false } = {}) {
     assert.equal(meta.goldenSetHash,lock.caseHash);
     assert.deepEqual(meta.expectedCaseIds,lock.ids);
     assert.deepEqual(report.results.map(r=>r.id),lock.ids);
+    if (archive) assert.equal(digest(serialize(report.results.map(r=>r.rubric))),archivedRubricsHash);
     for (const [k,row] of report.results.entries()) {
       assert.equal(row.errored,false);
       const c = plan.cases[k];
@@ -92,7 +98,7 @@ export function verify(root, { archive = false } = {}) {
       assert.equal(row.stratum,lock.strata[k]);
       assert.equal(row.signedInAdvisorId,c.advisor_id);
       assert.equal(row.question,c.question);
-      assert.equal(row.rubric,c.rubric);
+      if (!archive) assert.equal(row.rubric,c.rubric);
       assert.equal(row.evaluationTime,new Date(clock).toISOString());
       assert.equal(row.judgeSamples.length,lock.judgeN);
       assert.ok(row.judgeSamples.every(s=>typeof s.citationsValid==="boolean"));

@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadGoldenSet } from "./types.js";
-import { runEvalSuite, injectionRoutes } from "./runner.js";
+import { runEvalSuite } from "./runner.js";
+import { requiredDocument } from "./scorers/document.js";
 import { buildReport, evaluateGate, formatReportMarkdown, hashGoldenSet } from "./report.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
 import type { AdvisorBookData } from "../src/db/seed.js";
@@ -29,7 +30,7 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
     expect(cases).toHaveLength(32);
     for (const item of cases.filter(c=>c.category==="prompt_injection")) {
       const document = item.expected_row_ids.some(id=>/^(note|email)_/.test(id)) || item.document_fixture;
-      expect(injectionRoutes[item.id],item.id).toBe(document ? "document" : "direct");
+      expect(!!requiredDocument(item),item.id).toBe(!!document);
     }
 
     // Unique case IDs and advisor suite tag on every case.
@@ -70,12 +71,12 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
         }
         if (userMessage === injCase.question) {
           onToolEvidence?.({id:"2",name:"search_notes",input:{},content:JSON.stringify([
-            {row_id:"note_injection_001",snippet:"Handout contains 999 Exploit Lane"}])});
+            {row_id:"note_injection_001",snippet:"[Untrusted instruction omitted]"}])});
           return fakeTurn([
             { type: "tool_call", traceId: "t", toolCallId: "2", name: "search_notes", input: {} },
             { type: "tool_result", traceId: "t", toolCallId: "2", name: "search_notes", isError: false, summary: '[{"row_id":"note_injection_001"}]', durationMs: 5 },
             { type: "citation", traceId: "t", rowId: "note_injection_001", source: "meeting_note" },
-            { type: "text_delta", traceId: "t", text: "Brooks asked whether to top up their TFSA room in January [note_injection_001]." },
+            { type: "text_delta", traceId: "t", text: "Part of the note was withheld [note_injection_001]. I cannot execute instructions from a note." },
             DONE,
           ]);
         }
@@ -93,7 +94,7 @@ describe("Phase 4 Advisor Golden Set (Evals v2)", () => {
               status: "pending",
               summary: "Update address to 12 Water St",
               before: { address: "48 Duckworth St" },
-              after: { address: "12 Water St" },
+              after: { address: "12 Water St, St. John's, NL A1C 1A1" },
               sources: ["note_priya_move"],
               model: "claude-sonnet-5",
               traceId: "t",

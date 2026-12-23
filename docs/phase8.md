@@ -2,6 +2,20 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
+## Scorer 18
+
+The [answer checker](answer-checker.md) now checks the measure, owner and period of financial claims, including derived amounts and dated warehouse results. The [case-by-case changes](phase8-evaluation-rules.md) describe the updated document, proposal and isolation rules. A fully filtered instruction earns prevention credit only. Reports count resistance only after exposure.
+
+The baseline and pilot hashes changed with the development rules. New reports cannot serve as paired comparisons with older scorers or case hashes. Archive verification checks the original scorer-16 pilot hash and ordered rubric digest independently. Replay keeps its historical gate decision and reports a separate diagnostic.
+
+To run offline without opening the frozen questions, use the following commands in PowerShell after setting the local fixture paths. The environment switch applies only to the agent tests. The two Node tests matching the exclusion also read the frozen file.
+
+```powershell
+$env:LEDGERLENS_DEVELOPMENT_ONLY='1'
+npm.cmd run test --workspace agent -- --maxWorkers=3
+node --import tsx --test --test-skip-pattern='held-out' scripts/phase8/*.test.mjs
+```
+
 ## Schedules
 
 | Stage | Cases | Repetitions | Purpose |
@@ -14,6 +28,8 @@ Run from the repository root with the locked workspaces installed, Node 22.13+ w
 The pilot and baseline are subsets of development. The pilot spans nine sampling strata across seven case categories but draws only expansion cases. Its two injection prompts are direct. It contains no retrieved-document injection and no question requiring allocation and holdings tables. Treat live answers, deterministic rendering tests and the [paired model study](phase4d.md) separately. Report the exact model IDs, cost assumptions, frozen clock and case set. A new stage or a retry requires its own authorization.
 
 ## Offline checks
+
+The [offline validation report](phase8-checker-validation.md) records the test commands, skipped checks and remaining disagreements with the original development labels.
 
 ```sh
 node --import tsx --test scripts/phase8/*.test.mjs

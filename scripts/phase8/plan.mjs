@@ -14,7 +14,7 @@ const schedules = {
   heldout: ["--split","heldout","--repetitions","3"],
 };
 const model = "claude-sonnet-5";
-const pinnedPilot = "b656d803224f5047a0595e75905730d264aec260ffa9a5ccf1614f144d0f4534";
+const pinnedPilot = "4e44628e25124c780c8a13488495ae670ee5d7cbe2b40175570fa3f061d5ec2e";
 
 export const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 export const serialize = value => JSON.stringify(value, null, 2) + "\n";

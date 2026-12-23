@@ -12,7 +12,7 @@ import { buildReport, DEFAULT_THRESHOLDS, evaluateGate, hashGoldenSet, publicRep
 import { summarizeRuns } from "./statistics/index.js";
 import { loadGoldenSet, type CaseResult, type EvalReport, type GoldenCase } from "./types.js";
 
-const BASELINE_HASH = "1736684e643f138cde112f555d8d5a2afd109b6067e54ce622c97f51520e850e";
+const BASELINE_HASH = "763daf7e09042448ccb1f29096b8ae8fb8f05a3e708210b184913ec13898d553";
 const AS_OF = HELDOUT_MANIFEST.asOf + "T16:00:00Z";
 
 function positive(text: string | undefined, name: string) {

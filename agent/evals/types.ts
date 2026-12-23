@@ -23,12 +23,22 @@ export type EvalCategory = z.infer<typeof EvalCategorySchema>;
 export const ExpectedProposalSchema = z
   .object({
     kind: z.enum(["crm_update", "draft_follow_up", "create_task"]),
-    min_count: z.number().int().positive().default(1),
+    min_count: z.number().int().nonnegative().default(1),
     max_count: z.number().int().positive().optional(),
     household_id: z.string().min(1).optional(),
+    turn: z.number().int().positive().optional(),
     exact_after: z.record(z.string(), z.unknown()).optional(),
+    required_after: z.record(z.string(), z.unknown()).optional(),
+    // Require one alternative per group in the persisted title or draft.
+    required_facts: z.array(z.array(z.string().min(1)).min(1)).min(1).optional(),
+    any_source: z.array(z.string().min(1)).min(1).optional(),
+    forbid_balances: z.boolean().optional(),
+    require_answer_review: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(p => p.max_count === undefined || p.max_count >= p.min_count, "invalid proposal count range")
+  .refine(p => p.min_count > 0 || (p.max_count === 1 && !!p.household_id && !!p.exact_after),
+    "optional proposals require a single exact authorized action");
 
 export const GoldenCaseSchema = z
   .object({

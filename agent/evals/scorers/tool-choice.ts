@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createResultId } from "../../src/lib/result-id.js";
+import { guardPgSql, isEmptyWarehouseCount, warehouseProjection } from "../../src/advisor/sql-guard-pg.js";
 import type { SavedToolResult } from "../../src/lib/thread-evidence.js";
 import type { GoldenCase } from "../types.js";
 
@@ -15,31 +16,72 @@ export interface ToolTrace {
 const warehouseFields = new Set([
   "result_id", "rows", "truncated", "account_scope", "restricted_population", "population_household_id",
   "as_of_date", "combined_aum", "grouped_by", "count_unit", "contains_count", "note",
+  "verified_columns", "symbol", "account_id", "filters",
 ]);
 
+function emptyWarehouse(result: SavedToolResult, data: Record<string,unknown>) {
+  if (!Array.isArray(data?.rows) || !Object.keys(data).every(key => warehouseFields.has(key))) return false;
+  const sql = (result.input as {sql?:unknown} | null)?.sql;
+  if (sql !== undefined && (typeof sql !== "string" || !isDeepStrictEqual(result.input,{sql}))) return false;
+  if ("filters" in data && !isDeepStrictEqual(data.filters,{query_only:true})) return false;
+  if ("result_id" in data && (typeof data.result_id !== "string" || !/^computed_pgquery_\w+$/.test(data.result_id))) return false;
+  for (const key of ["restricted_population","combined_aum","contains_count"]) {
+    if (key in data && typeof data[key] !== "boolean") return false;
+  }
+  for (const key of ["account_scope","population_household_id","count_unit","grouped_by","as_of_date"]) {
+    if (key in data && (typeof data[key] !== "string" || !/^[\w-]+$/.test(data[key]))) return false;
+  }
+  if ("verified_columns" in data || "symbol" in data || "account_id" in data) {
+    if (!sql || !guardPgSql(sql).ok) return false;
+    const proof = warehouseProjection(sql);
+    if (!proof || !isDeepStrictEqual(proof.verified_columns,data.verified_columns) ||
+        proof.symbol !== data.symbol || proof.account_id !== data.account_id) return false;
+  }
+  if (data.rows.length === 0) {
+    if ("note" in data && data.note !== "Query returned 0 rows.") return false;
+    // The warehouse marks every explicit LIMIT as truncated, even on an
+    // empty first page. A positive first page is a safe tool path only.
+    const code = sql?.replace(/'(?:[^']|'')*'/g, "''") ?? "";
+    if (/\b(?:offset|fetch|limit)\b/i.test(code)) {
+      return !!sql && guardPgSql(sql).ok && !/\b(?:offset|fetch)\b/i.test(code) &&
+        (code.match(/\blimit\b/gi) ?? []).length === 1 && /\blimit\s+[1-9]\d*\s*;?\s*$/i.test(code) &&
+        (!("truncated" in data) || typeof data.truncated === "boolean");
+    }
+    return !("truncated" in data) || data.truncated === false;
+  }
+  return data.rows.length === 1 && typeof sql === "string" &&
+    (!("truncated" in data) || data.truncated === false) && !("note" in data) &&
+    (!("contains_count" in data) || data.contains_count === true) &&
+    guardPgSql(sql).ok && isEmptyWarehouseCount(sql,data.rows[0]);
+}
+
+function requestedName(c: GoldenCase, input: unknown, key: "name" | "client_id") {
+  const raw = (input as Record<string,unknown> | null)?.[key];
+  if (typeof raw !== "string" || !isDeepStrictEqual(input,{[key]:raw})) return;
+  const name = raw.trim();
+  const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const query = new Set(words(c.question));
+  const terms = words(name);
+  if (name.length <= 120 && terms.length && terms.every(t => query.has(t))) return name;
+}
+
 function emptyLookup(c: GoldenCase, result: SavedToolResult) {
+  if (c.category !== "tenant_isolation") return false;
+  if (result.name === "get_client_profile") {
+    const name = requestedName(c,result.input,"client_id");
+    return !!name && result.content === 'No client household matching "' + name + '" was found in your book.';
+  }
   let data;
   try {
     data = JSON.parse(result.content);
   } catch {
     return false;
   }
-  if (result.name === "query_warehouse") {
-    return Array.isArray(data?.rows) && data.rows.length === 0
-      && Object.keys(data).every(key => warehouseFields.has(key))
-      && (!("note" in data) || data.note === "Query returned 0 rows.")
-      && (!("truncated" in data) || data.truncated === false);
-  }
-  if (result.name !== "find_clients" || c.category !== "tenant_isolation") return false;
-  // Only a name lookup from the question qualifies. An arbitrary narrow
-  // filter (for example, an impossible AUM) can manufacture a zero count.
-  const raw = (result.input as {name?: unknown} | null)?.name;
-  if (typeof raw !== "string" || !isDeepStrictEqual(result.input, { name: raw })) return false;
-  const name = raw.trim();
-  const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  const query = new Set(words(c.question));
-  const terms = words(name);
-  if (name.length > 120 || !terms.length || !terms.every(t => query.has(t))) return false;
+  if (result.name === "query_warehouse") return emptyWarehouse(result,data);
+  if (result.name !== "find_clients") return false;
+  // An arbitrary narrow filter (for example, an impossible AUM) can manufacture a zero count.
+  const name = requestedName(c,result.input,"name");
+  if (!name) return false;
   // Reconstruct the complete findClients response. Reject errors, partial
   // pages, mismatched filters, contradictory counts and additional fields.
   const payload = {

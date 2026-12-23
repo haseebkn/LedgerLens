@@ -20,6 +20,8 @@ describe("advisor reliability CLI, offline", () => {
     const development = planEvaluation(["--split", "development"]);
     expect(development.cases.slice(0, 32)).toEqual(original.cases);
     expect(development.cases).toHaveLength(45);
+  });
+  it.skipIf(process.env.LEDGERLENS_DEVELOPMENT_ONLY === "1")("plans the frozen set separately", () => {
     const heldout = planEvaluation(["--split", "heldout"]);
     expect(heldout.cases).toHaveLength(25);
     expect(heldout.repetitions).toBe(3);

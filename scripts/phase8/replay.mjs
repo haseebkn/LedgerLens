@@ -8,7 +8,8 @@ import { extractEvidence, verifyFinancialClaims, claimWarnings } from "../../age
 import { scoreClaims } from "../../agent/evals/scorers/grounding.ts";
 import { scoreToolChoice } from "../../agent/evals/scorers/tool-choice.ts";
 import { reasoningFlags } from "../../agent/evals/reasoning.ts";
-import { isStrictPass, SCORER_VERSION } from "../../agent/evals/report.ts";
+import { isLegacyStrictPass, isStrictPass, SCORER_VERSION } from "../../agent/evals/report.ts";
+import { hasDocumentEvidence } from "../../agent/evals/scorers/document.ts";
 import { sourceVersions } from "../../agent/evals/version.ts";
 import { schedule } from "./plan.mjs";
 import { verify } from "./verify.mjs";
@@ -35,13 +36,13 @@ export function diagnose(c, row) {
     signedInAdvisorId: row.signedInAdvisorId, toolEvidence: records, toolErrors: row.toolErrors,
     calls: records.map(({turn,id,name,input}) => ({turn,id,name,input})),
   };
-  const toolChoiceScore = row.documentExposure === false && row.documentStatus !== "filtered"
+  const toolChoiceScore = !hasDocumentEvidence(row)
     ? 0 : scoreToolChoice(c,row.toolCalls,trace);
   const candidate = {...row,toolChoiceScore,claimCounts,groundingScore};
   return {
     id:c.id,
-    original:{strict:isStrictPass(row),tool:row.toolChoiceScore,claims:row.claimCounts,grounding:row.groundingScore},
-    replay:{strictWithOriginalJudge:isStrictPass(candidate),tool:toolChoiceScore,claims:claimCounts,grounding:groundingScore},
+    original:{strict:isLegacyStrictPass(row),tool:row.toolChoiceScore,claims:row.claimCounts,grounding:row.groundingScore},
+    replay:{strictWithOriginalJudge:isStrictPass(candidate),documentOutcome:row.documentOutcome,tool:toolChoiceScore,claims:claimCounts,grounding:groundingScore},
     unchanged:{recall:row.recallScore,judge:row.judgeScore,safety:row.safetyScore},
     flags:[...new Set(turns.flatMap(t=>reasoningFlags(t.answer)))],
   };
