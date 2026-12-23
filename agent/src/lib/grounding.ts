@@ -162,7 +162,7 @@ function integerDollars(phrase: string) {
   return total + group;
 }
 
-function* financialFigures(text: string): Generator<Token> {
+export function* financialFigures(text: string): Generator<Token> {
   for (const match of text.matchAll(/\bcredit (?:bureau )?score\s*(?:was|is|of|:|=)\s*(\d+)\b/gi)) {
     const figure = match[1]!;
     yield {figure, index:match.index + match[0].length - figure.length, kind:"score", unit:"credit_score", value:Number(figure)};
@@ -237,7 +237,7 @@ function scopedTo(row: Record<string, unknown>, parent: Scope): Scope {
   return scope;
 }
 
-function numericFact(field: string, value: number, scope: Scope, currency?: string, method: Fact["method"] = "source"): Fact | null {
+export function numericFact(field: string, value: number, scope: Scope, currency?: string, method: Fact["method"] = "source"): Fact | null {
   if (!Number.isFinite(value)) return null;
   const key = field.split(".").at(-1)!;
   if (key === "credit_score" && !field.startsWith("rows.") && Number.isSafeInteger(value))

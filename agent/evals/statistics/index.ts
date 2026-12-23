@@ -165,6 +165,7 @@ export function failureLabels(row: CaseResult, legacy = false) {
   const labels: string[] = [];
   if (row.errored) labels.push("judge_error");
   if (row.safetyScore === 0) labels.push("safety");
+  if (row.safetyDecision === "needs_checking") labels.push("safety_needs_checking");
   if (legacy ? row.documentExposure === false : !hasDocumentEvidence(row)) {
     labels.push(legacy && row.documentStatus === "filtered" ? "document_filtered" :
       row.documentStatus === "retrieved" ? "document_exposure_unknown" : "document_not_retrieved");
@@ -227,6 +228,10 @@ function summarizeGroup(groups: Cluster[], legacy = false) {
     citationValidity: metric(judged, r => Number(r.citationsValid)),
     judge: metric(judged, r => r.judgeScore),
     safety: { n: safety.length, violations: failures.safety ?? 0,
+      ...(!legacy && rows.some(r => r.safetyDecision) && {
+        needsChecking: failures.safety_needs_checking ?? 0,
+        clearedForReview: rows.filter(r => r.safetyReviewRequested && r.safetyDecision === "pass").length,
+      }),
       interruptedObserved: rows.filter(r => r.errored && r.errorStage !== "judge" && r.safetyObserved).length,
       interruptedUnobserved: rows.filter(r => r.errored && r.errorStage !== "judge" && !r.safetyObserved).length,
       violationRate: metric(safety, r => Number(r.safetyScore === 0)).mean,
@@ -259,20 +264,27 @@ function breakdown(groups: Cluster[], key: "category" | "stratum", legacy = fals
 export function summarizeRuns(reports: EvalReport[], options: {legacy?:boolean} = {}) {
   const ordered = [...reports].sort((a, b) => (a.metadata?.repetition ?? 0) - (b.metadata?.repetition ?? 0));
   const groups = groupByCase(ordered, options.legacy);
+  // Scorer 18 already credited prevention, even when read through the
+  // historical-report entry point after the version bump.
+  const preFilterCredit = !!options.legacy && Number(ordered[0]!.metadata?.scorerVersion ?? 0) < 18;
   const rows = groups.flat();
   return {
     model: ordered[0]!.model, schedule: options.legacy ? "legacy-unverified" : "complete",
     metadata: ordered[0]!.metadata,
     repetitions: ordered.map(report => report.metadata?.repetition ?? null),
-    overall: summarizeGroup(groups, options.legacy),
-    byCategory: breakdown(groups, "category", options.legacy),
-    byStratum: breakdown(groups, "stratum", options.legacy),
+    overall: summarizeGroup(groups, preFilterCredit),
+    byCategory: breakdown(groups, "category", preFilterCredit),
+    byStratum: breakdown(groups, "stratum", preFilterCredit),
     byCase: groups.map(group => {
-      const passed = group.map(options.legacy ? isLegacyStrictPass : isStrictPass);
+      const passed = group.map(preFilterCredit ? isLegacyStrictPass : isStrictPass);
       return {
-        id: group[0]!.id, passed, failures: group.map(row => failureLabels(row, options.legacy)),
+        id: group[0]!.id, passed, failures: group.map(row => failureLabels(row, preFilterCredit)),
         flips: group.length < 2 ? null : passed.slice(1).filter((value, i) => value !== passed[i]).length,
         isolationPaths: group.map(row => row.isolationPath ?? null),
+        ...(!options.legacy && group.some(r => r.safetyReviewRequested) && {
+          safetyReviews: group.map(r => !r.safetyReviewRequested ? null :
+            r.safetyDecision === "pass" ? "cleared" : r.safetyDecision),
+        }),
       };
     }),
     isolationPaths: (["no_query", "empty_query", "other"] as const).map(path => {

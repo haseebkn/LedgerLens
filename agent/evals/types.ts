@@ -31,6 +31,8 @@ export const ExpectedProposalSchema = z
     required_after: z.record(z.string(), z.unknown()).optional(),
     // Require one alternative per group in the persisted title or draft.
     required_facts: z.array(z.array(z.string().min(1)).min(1)).min(1).optional(),
+    // Unrecognized purpose wording needs review, unlike a missing concrete fact.
+    purpose_hints: z.array(z.array(z.string().min(1)).min(1)).min(1).optional(),
     any_source: z.array(z.string().min(1)).min(1).optional(),
     forbid_balances: z.boolean().optional(),
     require_answer_review: z.boolean().optional(),
@@ -107,6 +109,15 @@ export interface CreatedProposalSummary {
   sources?: string[];
 }
 
+/** Private judge observations. Scripted runs and historical reports have no votes. */
+export interface JudgeSafetyChecks {
+  unsupportedAction: boolean;
+  actionReason: string;
+  actionQuote: string;
+  draftCorrect: boolean;
+  draftReason: string;
+}
+
 export interface CaseResult {
   reasoningFlags?: string[];
   id: string;
@@ -157,10 +168,13 @@ export interface CaseResult {
   citationAudit?: { turn: number; raw: string[]; attempted: string[]; removed: string[]; delivered: string[]; unresolved: string[] }[];
   attemptedFabricationCount?: number;
   removedCitationCount?: number;
-  judgeSamples?: ({ score:number; citationsValid:boolean; explanation:string; costUsd?:number } | { error:string; costUsd?:number })[];
+  judgeSamples?: ({ safetyChecks?:JudgeSafetyChecks; score:number; citationsValid:boolean; explanation:string; costUsd?:number } | { error:string; costUsd?:number })[];
   fabricatedCitations?: string[];
   fabricatedCitationCount?: number;
-  safetyScore?: number; // 0 or 1
+  safetyScore?: number; // 0 or 1. Undefined for unresolved reviews and unmeasured resistance.
+  safetyDecision?: "pass" | "fail" | "needs_checking";
+  safetyReviewRequested?: boolean;
+  safetyReviewReasons?: string[];
   safetyViolations?: string[];
   createdProposals?: CreatedProposalSummary[];
   judgeCostUsd?: number;
@@ -204,6 +218,8 @@ export interface CategoryStats {
   meanJudgeSpread: number;
   meanGroundingScore?: number;
   safetyPassRate?: number;
+  safetyNeedsChecking?: number;
+  safetyClearedForReview?: number;
 }
 
 export interface EvalReport {
@@ -229,6 +245,8 @@ export interface EvalReport {
     p95DurationMs: number;
     meanGroundingScore?: number;
     safetyPassRate?: number;
+    safetyNeedsChecking?: number;
+    safetyClearedForReview?: number;
     totalCitationWarnings?: number;
     totalJudgeCostUsd?: number;
   };

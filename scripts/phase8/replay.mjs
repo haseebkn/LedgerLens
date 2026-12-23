@@ -60,7 +60,9 @@ export function replay(root) {
   return {
     mode:"offline diagnostics only", originalPlan:sha, originalScorer:lock.scorer, currentScorer:SCORER_VERSION,
     ...sourceVersions(), originalGate:batch.gatesPassed, callsReconstructedFromResults:true,
-    newModelCalls:0, judgeRerun:false, cases,
+    newModelCalls:0, judgeRerun:false, safetyRerun:false,
+    scope:"Tool choice, document attribution and grounding only. Original safety and judge decisions retained.",
+    cases,
   };
 }
 

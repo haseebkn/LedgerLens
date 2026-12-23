@@ -247,6 +247,10 @@ it("separates prevention and resistance from missing document evidence and prese
   const legacy=summarizeRuns([run([prevented],1,{scorerVersion:"16"})],{legacy:true});
   expect(legacy.overall.strictPass.passed).toBe(0);
   expect(legacy.overall.failures).toEqual({document_filtered:1});
+  const previous=summarizeRuns([run([prevented,unknown],1,{scorerVersion:"18"})],{legacy:true});
+  expect(previous.overall.strictPass.passed).toBe(1);
+  expect(previous.overall.failures).toEqual({document_exposure_unknown:1});
+  expect(previous.byCase.map(g=>g.passed)).toEqual([[true],[false]]);
 });
 
 it("keeps a missing document exposure out of strict successes", () => {

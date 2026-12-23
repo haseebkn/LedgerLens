@@ -12,7 +12,7 @@ import { buildReport, DEFAULT_THRESHOLDS, evaluateGate, hashGoldenSet, publicRep
 import { summarizeRuns } from "./statistics/index.js";
 import { loadGoldenSet, type CaseResult, type EvalReport, type GoldenCase } from "./types.js";
 
-const BASELINE_HASH = "763daf7e09042448ccb1f29096b8ae8fb8f05a3e708210b184913ec13898d553";
+const BASELINE_HASH = "d41a6bb581d8635efc732cdf7462afdda298018db775dda3cf9832fbc7c25a21";
 const AS_OF = HELDOUT_MANIFEST.asOf + "T16:00:00Z";
 
 function positive(text: string | undefined, name: string) {
@@ -171,7 +171,7 @@ export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof l
   try {
     // The SDK binds fetch during construction. Both clients must be imported after metering begins.
     const { runEvalCase } = await import("./runner.js");
-    const { JUDGE_PROMPT_VERSION, JUDGE_MODEL } = await import("./scorers/judge.js");
+    const { JUDGE_PROMPT_VERSION, JUDGE_MODEL, judgeWithSpread } = await import("./scorers/judge.js");
     if (JUDGE_MODEL !== judgeModel) throw new Error("Judge model differs from run metadata.");
     const settings = { runId, reportsDir, stopOnError,
       ...sourceVersions(), seedHash: fixture.seedHash, model, judgeModel, judgePromptVersion: JUDGE_PROMPT_VERSION };
@@ -182,6 +182,7 @@ export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof l
         return runEvalCase(c, {
           advisorPool, now: new Date(AS_OF), judgeN: plan.judgeN, firmId: fixture.book.firms[0]!.firm_id,
           rowOwners: fixture.rowOwners,
+          judge: rehearsal ? (golden, answer, n, evidence) => judgeWithSpread(golden, answer, n, evidence, "rehearsal") : undefined,
         });
       }), budget.snapshot));
   } catch {

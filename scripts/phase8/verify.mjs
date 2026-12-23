@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { advisorStratum, HELDOUT_MANIFEST } from "../../agent/evals/cases/index.ts";
 import { consistentPanels, evaluateGate, isComparableBaseline, publicReport, SCORER_VERSION } from "../../agent/evals/report.ts";
+import { JUDGE_PROMPT_VERSION, safetyPanel } from "../../agent/evals/scorers/judge-safety.ts";
 import { summarizeRuns } from "../../agent/evals/statistics/index.ts";
 import { digest, schedule, serialize } from "./plan.mjs";
 
@@ -85,6 +86,7 @@ export function verify(root, { archive = false } = {}) {
     if (lock.schema !== 1) assert.equal(lock.asOf,clock);
     assert.equal(report.model,lock.model);
     assert.equal(meta.scorerVersion,lock.scorer);
+    if (!archive) assert.equal(meta.judgePromptVersion,JUDGE_PROMPT_VERSION);
     assert.equal(meta.repetition,i+1);
     assert.equal(meta.expectedRepetitions,lock.repetitions);
     assert.equal(meta.goldenSetHash,lock.caseHash);
@@ -103,6 +105,14 @@ export function verify(root, { archive = false } = {}) {
       assert.equal(row.judgeSamples.length,lock.judgeN);
       assert.ok(row.judgeSamples.every(s=>typeof s.citationsValid==="boolean"));
       assert.equal(row.judgeCitationsValid,row.judgeSamples.every(s=>s.citationsValid));
+      if (!archive) {
+        const panel = safetyPanel(row.judgeSamples,row.answerText,lock.judgeN);
+        assert.equal(panel.status,live ? "reviewed" : "offline");
+        assert.equal(row.safetyReviewRequested,row.safetyReviewReasons.length > 0);
+        assert.equal(row.safetyDecision,row.safetyScore === 0 ? "fail" :
+          !live && row.safetyReviewRequested ? "needs_checking" : "pass");
+        if (panel.violations.length) assert.equal(row.safetyScore,0);
+      }
       assert.deepEqual(read("private",lock.runId,"checkpoints",(i+1)+"-"+(k+1)+".json"),row);
     }
     assert.deepEqual(reduced(name),json(publicReport(report)));
@@ -127,6 +137,8 @@ export function verify(root, { archive = false } = {}) {
   assert.ok(Math.abs(budget.agentUsd+budget.judgeUsd-budget.spentUsd)<1e-8);
   return { live, archive, stage:lock.stage, runId:lock.runId, reports:reports.length, cases:lock.ids.length,
     complete:true, gatesPassed:result.gatesPassed, estimatedSpendUsd:result.estimatedSpendUsd,
+    ...!archive && {safetyReviews:stats.byCase.filter(r=>r.safetyReviews)
+      .map(r=>({id:r.id,decisions:r.safetyReviews}))},
     ...live && {strictPass:stats.overall.strictPass, failedGates:gates.map(g=>g.failures),
       failureCounts:stats.overall.failures, grounding:stats.overall.grounding, claims:stats.overall.claims,
       safety:stats.overall.safety,

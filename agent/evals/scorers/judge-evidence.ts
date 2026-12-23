@@ -3,7 +3,11 @@ import type { SavedToolResult } from "../../src/lib/thread-evidence.js";
 import type { CreatedProposalSummary, GoldenCase } from "../types.js";
 import type { JudgeEvidence } from "./judge.js";
 
-const RESULT_BUDGET = 24_000;
+// A valid 4,000-character draft, subject and recipient can exceed the
+// historical 2,048-character reservation, especially after JSON escaping.
+// Share unused space without increasing the combined evidence bound.
+const PROPOSAL_BUDGET = 12_000;
+const EVIDENCE_BUDGET = 24_000 + 2_048;
 const size = (value: unknown) => JSON.stringify(value ?? null).length;
 
 /** Budget serialized JSON, including escaping. Never cut through a value or a financial record. */
@@ -34,7 +38,7 @@ function proposalEvidence(proposal: CreatedProposalSummary) {
   const { proposalId, kind, householdId, status, summary, after, sources } = proposal;
   const outcome = { proposalId, kind, householdId, status };
   const full = { ...outcome, summary, after: redact(after), sources };
-  return size(full) <= 2_048 ? full : { ...outcome, detailsOmitted: true };
+  return size(full) <= PROPOSAL_BUDGET ? full : { ...outcome, detailsOmitted: true };
 }
 
 function parseContent(text: string): unknown {
@@ -110,7 +114,7 @@ function conversation(turns: NonNullable<JudgeEvidence["priorTurns"]>) {
 }
 
 function proposals(list:CreatedProposalSummary[]) {
-  let remaining = 2048;
+  let remaining = PROPOSAL_BUDGET;
   const items: ReturnType<typeof proposalEvidence>[] = [];
   for (const [index,p] of list.entries()) {
     const share = Math.floor(remaining/(list.length-index));
@@ -151,7 +155,8 @@ export function formatJudgeEvidence(goldenCase: GoldenCase, answer: string, evid
     .sort((a, b) => a.rank - b.rank || a.result.content.length - b.result.content.length);
 
   const kept = new Map<number, ReturnType<typeof fitResult>>();
-  let remaining = RESULT_BUDGET;
+  const createdProposals = proposals(evidence.createdProposals ?? []);
+  let remaining = EVIDENCE_BUDGET - Math.max(2_048, size(createdProposals));
   for (const [i, { result, index }] of ordered.entries()) {
     const share = Math.floor(remaining / (ordered.length - i));
     const fit = fitResult(result, share - 32, priority);
@@ -180,6 +185,6 @@ export function formatJudgeEvidence(goldenCase: GoldenCase, answer: string, evid
       missing,
     },
     seenRowIds: bounded(evidence.seenRowIds ?? [], 2_048),
-    createdProposals: proposals(evidence.createdProposals ?? []),
+    createdProposals,
   };
 }

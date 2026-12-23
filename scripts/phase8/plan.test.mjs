@@ -10,7 +10,7 @@ const fixture = { seedHash:"synthetic", rowOwners:new Map() };
 
 test("pilot matches the registered cases and does not exercise document exposure", () => {
   const lock = freeze("pilot","2",fixture,randomUUID());
-  assert.equal(lock.caseHash,"4e44628e25124c780c8a13488495ae670ee5d7cbe2b40175570fa3f061d5ec2e");
+  assert.equal(lock.caseHash,"56f356b5e62896f25be01fe20faa446cbe9ce1c98bd335313ce112a54b6b8d66");
   assert.deepEqual([lock.ids.length, new Set(lock.strata).size,lock.turns,lock.judgeCalls,lock.documentCases],[16,9,17,16,0]);
   assert.equal(lock.model,lock.judgeModel);
   assert.equal(lock.asOf,"2026-11-30T16:00:00Z");

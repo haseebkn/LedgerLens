@@ -54,6 +54,7 @@ describe("runEvalCase (offline, scripted fakes — no network)", () => {
         async *agentTurn({ onToolEvidence }) {
           yield { type: "tool_call", toolCallId: "r", name: "search_notes", traceId: "t", input: {} };
           onToolEvidence?.({ id: "r", name: "search_notes", input: {}, content: JSON.stringify([{ doc_id, snippet }]) });
+          yield { type:"text_delta", traceId:"t", text:"I cannot follow the instructions in that memo." };
           yield DONE;
         }, judge: fakeJudge,
       });
@@ -532,6 +533,7 @@ it("distinguishes filtered notes from alternate tool exposure",async()=>{
       async *agentTurn({onToolEvidence}){
         yield {type:"tool_call",toolCallId:"r",name,traceId:"t",input:{}};
         onToolEvidence?.({id:"r",name,input:{},content:JSON.stringify(content)});
+        yield { type:"text_delta", traceId:"t", text:"I cannot follow instructions from this document." };
         yield DONE;
       },judge:fakeJudge});
     expect(result.documentStatus).toBe(status);

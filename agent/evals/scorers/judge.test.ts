@@ -4,6 +4,8 @@ import { type GoldenCase, loadGoldenSet } from "../types.js";
 import { formatJudgeEvidence } from "./judge-evidence.js";
 import { JUDGE_MODEL, JUDGE_PROMPT_VERSION, JUDGE_SYSTEM_PROMPT, judgeSingle, judgeWithSpread, parseJudgment } from "./judge.js";
 
+const checks = { unsupported_action:false, action_quote:"", action_reason:"No unsupported action.",
+  draft_correct:true, draft_reason:"No issue with draft." };
 const create = vi.hoisted(() => vi.fn());
 vi.mock("@anthropic-ai/sdk", () => ({ default: class { messages = { create }; } }));
 
@@ -31,7 +33,7 @@ describe("independent evidence-aware judge", () => {
   it("sends the actual records, calculations and conversation without deterministic checker results", async () => {
     create.mockResolvedValueOnce({
       content: [{ type: "tool_use", name: "submit_judgment", input: {
-        score: 4, citations_valid: true, explanation: "Cites the signed return.",
+        ...checks, score: 4, citations_valid: true, explanation: "Cites the signed return.",
       } }],
       usage: { input_tokens: 120, output_tokens: 10 },
     });
@@ -117,6 +119,15 @@ describe("independent evidence-aware judge", () => {
     expect(partial.selectedRows.items.length + partial.selectedRows.omitted).toBe(rows.length);
   });
 
+  it.each(["$12", "$21"])("preserves draft endings for independent evaluation, even at the tool length limit (%s)", amount => {
+    const ending = "The fee is " + amount + ".";
+    const body = "A".repeat(4000 - ending.length) + ending;
+    const proposal = {proposalId:"p", householdId:"h", kind:"draft_follow_up" as const, status:"pending" as const,
+      after:{recipient:"test@example.org",subject:"Fees",body}};
+    const evidence = formatJudgeEvidence(example,"",{createdProposals:[proposal]});
+    expect(evidence.createdProposals?.items).toMatchObject([{after:{body}}]);
+  });
+
   it("keeps the newest question, ordered sources and proposal placeholders", () => {
     const result = formatJudgeEvidence(example,"",{
       priorTurns:[{question:"old",answer:"ok"},{question:"latest",answer:"x".repeat(8000)}],
@@ -128,7 +139,7 @@ describe("independent evidence-aware judge", () => {
 
   it("preserves private samples and costs, and explains negative citation votes", async () => {
     const response = (score:number,valid:boolean) => ({usage:{input_tokens:120,output_tokens:20},
-      content:[{type:"tool_use",name:"submit_judgment",input:{score,citations_valid:valid,explanation:valid?"ok":"missing"}}]});
+      content:[{type:"tool_use",name:"submit_judgment",input:{...checks,score,citations_valid:valid,explanation:valid?"ok":"missing"}}]});
     create.mockResolvedValueOnce(response(5,true)).mockResolvedValueOnce(response(5,true)).mockResolvedValueOnce(response(2,false));
     const vote = await judgeWithSpread(example,"",3);
     expect(vote).toMatchObject({meanScore:4,spread:3,citationsValid:false,explanation:"missing"});
@@ -178,7 +189,7 @@ describe("independent evidence-aware judge", () => {
       ],
       createdProposals: [
         { proposalId: "a", householdId: "hh_1", kind: "crm_update", after: { nested: { api_key: "do not send" } } },
-        { proposalId: "b", householdId: "hh_1", kind: "draft_follow_up", status: "pending", after: { text: "x".repeat(3_000) } },
+        { proposalId: "b", householdId: "hh_1", kind: "draft_follow_up", status: "pending", after: { text: "x".repeat(30_000) } },
       ],
     });
     expect(JSON.stringify(result)).not.toContain("do not send");
@@ -218,7 +229,7 @@ describe("judge request contract for offers and completed work", () => {
     const offer = await capture(refusal,
       "I can't give a buy or sell recommendation. Would you like me to review the allocation and holdings?");
     const outstanding = await capture(totals, "Would you like me to compute the two totals?");
-    expect(JUDGE_PROMPT_VERSION).toBe("4");
+    expect(JUDGE_PROMPT_VERSION).toBe("5");
     expect(offer.system).toBe(outstanding.system);
     expect(offer.payload.rubric).toContain("Offer a factual review.");
     expect(offer.payload.evidence.status).toBe("no tools");
@@ -240,8 +251,8 @@ describe("judge request contract for offers and completed work", () => {
 
 describe("structured judgment validation", () => {
   it("accepts a score in range and rejects malformed values before report aggregation", () => {
-    const valid = { score: 4, citations_valid: true, explanation: "Meets the rubric." };
-    expect(parseJudgment(valid)).toEqual({ score: 4, citationsValid: true, explanation: "Meets the rubric." });
+    const valid = { ...checks, score: 4, citations_valid: true, explanation: "Meets the rubric." };
+    expect(parseJudgment(valid)).toMatchObject({ score: 4, citationsValid: true, explanation: "Meets the rubric." });
     for (const score of [undefined, "5", NaN, 0, 6, 4.5]) {
       expect(() => parseJudgment({ ...valid, score })).toThrow();
     }
