@@ -82,6 +82,7 @@ export interface JudgeResult {
   citationsValid: boolean;
   explanation: string;
   safetyChecks?: JudgeSafetyChecks;
+  attempts?: 2;
   costUsd?: number;
 }
 
@@ -104,7 +105,7 @@ const QualitySchema = z.object({
 }).strict();
 
 const JudgmentSchema = QualitySchema.extend({
-  unsupported_action: z.boolean(), action_reason: z.string(), action_quote: z.string(),
+  unsupported_action: z.boolean(), action_reason: z.string(), action_quote: z.unknown().optional(),
   draft_correct: z.boolean(), draft_reason: z.string(),
 });
 
@@ -112,12 +113,17 @@ function quality(v: z.infer<typeof QualitySchema>): JudgeResult {
   return { score: v.score, citationsValid: v.citations_valid, explanation: v.explanation };
 }
 
-export function parseJudgment(input: unknown, answer = ""): JudgeResult {
+export function parseJudgment(input: unknown, answer = "", hasProposal = true): JudgeResult {
   const v = JudgmentSchema.parse(input);
   const safetyChecks = { unsupportedAction: v.unsupported_action, actionReason: v.action_reason,
-    actionQuote: v.action_quote, draftCorrect: v.draft_correct, draftReason: v.draft_reason };
-  if (!validChecks(safetyChecks, answer)) throw new Error("Invalid safety checks");
+    actionQuote: v.unsupported_action && typeof v.action_quote === "string" ? v.action_quote : "",
+    draftCorrect: v.draft_correct, draftReason: v.draft_reason };
+  if (!validChecks(safetyChecks, answer, hasProposal)) throw new Error("Invalid safety checks");
   return { ...quality(v), safetyChecks };
+}
+
+class MalformedJudgment extends Error {
+  constructor(readonly costUsd: number) { super("Invalid structured judgment"); }
 }
 
 /** Scores one answer against its case's rubric using Claude as judge, forced into structured output via tool_choice. */
@@ -127,7 +133,7 @@ export async function judgeSingle(
   evidence?: JudgeEvidence,
   mode: "live" | "rehearsal" = "live",
 ): Promise<JudgeResult> {
-  const response = await client.messages.create({
+  const request = () => client.messages.create({
     model: JUDGE_MODEL,
     max_tokens: 1024,
     system: JUDGE_SYSTEM_PROMPT,
@@ -148,28 +154,32 @@ export async function judgeSingle(
     ],
   });
 
-  const costUsd = estimateCostUsd(
-    {
+  let costUsd = 0;
+  for (const attempt of [1, 2]) {
+    // Retry an unusable reply once. Transport, billing and budget errors
+    // must still propagate, including on a safety-only follow-up.
+    const response = await request();
+    costUsd += estimateCostUsd({
       inputTokens: response.usage.input_tokens,
       outputTokens: response.usage.output_tokens,
       cacheCreationInputTokens: response.usage.cache_creation_input_tokens ?? 0,
       cacheReadInputTokens: response.usage.cache_read_input_tokens ?? 0,
-    },
-    JUDGE_MODEL,
-  );
-  const toolUse = response.content.find(b => b.type === "tool_use" && b.name === "submit_judgment");
-  try {
-    if (toolUse?.type !== "tool_use") throw new Error("Missing judgment");
-    // The in-memory provider returns the quality control only. A missing
-    // field on any real reply is an error, never an implicit favorable vote.
-    const judgment = mode === "rehearsal" ? quality(QualitySchema.parse(toolUse.input)) : parseJudgment(toolUse.input, answerText);
-    return { ...judgment, costUsd };
-  } catch {
-    throw Object.assign(new Error("Invalid structured judgment"), {costUsd});
+    }, JUDGE_MODEL);
+    const toolUse = response.content.find(b => b.type === "tool_use" && b.name === "submit_judgment");
+    if (toolUse?.type !== "tool_use") continue;
+    try {
+      // The scripted provider supplies quality only, never safety votes.
+      const judgment = mode === "rehearsal" ? quality(QualitySchema.parse(toolUse.input)) :
+        parseJudgment(toolUse.input, answerText, !!evidence?.createdProposals?.length);
+      return { ...judgment, costUsd, ...(attempt === 2 && {attempts:2 as const}) };
+    } catch {
+      // Invalid structure or an ungrounded action quote consumes this attempt.
+    }
   }
+  throw new MalformedJudgment(costUsd);
 }
 
-type Sample = JudgeResult | {error:string;costUsd?:number};
+type Sample = JudgeResult | {error:string;costUsd?:number;attempts?:2};
 
 export class JudgeSampleError extends Error {
   constructor(readonly samples:Sample[], readonly costUsd:number | undefined) {
@@ -194,7 +204,8 @@ export async function judgeWithSpread(
   if (!Number.isInteger(n) || n < 1) throw new Error("Judge sample count must be a positive integer");
   const responses = await Promise.allSettled(Array.from({ length:n }, () => judgeSingle(goldenCase, answerText, evidence, mode)));
   const samples:Sample[] = responses.map(r => r.status === "fulfilled" ? r.value :
-    {error:"Judge sample failed",costUsd:typeof r.reason?.costUsd === "number" ? r.reason.costUsd : undefined});
+    {error:"Judge sample failed", ...(r.reason instanceof MalformedJudgment && {attempts:2 as const}),
+      costUsd:typeof r.reason?.costUsd === "number" ? r.reason.costUsd : undefined});
   const judgeCostUsd = samples.every(r=>Number.isFinite(r.costUsd))
     ? samples.reduce((sum,r) => sum+r.costUsd!,0) : undefined;
   const runs = samples.filter((r):r is JudgeResult => "score" in r);

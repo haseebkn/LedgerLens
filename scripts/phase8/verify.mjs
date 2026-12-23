@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { advisorStratum, HELDOUT_MANIFEST } from "../../agent/evals/cases/index.ts";
 import { consistentPanels, evaluateGate, isComparableBaseline, publicReport, SCORER_VERSION } from "../../agent/evals/report.ts";
-import { JUDGE_PROMPT_VERSION, safetyPanel } from "../../agent/evals/scorers/judge-safety.ts";
+import { JUDGE_PROMPT_VERSION, savedPanelStatus } from "../../agent/evals/scorers/judge-safety.ts";
 import { summarizeRuns } from "../../agent/evals/statistics/index.ts";
 import { digest, schedule, serialize } from "./plan.mjs";
+import { verifyLiveRow } from "./verify-row.mjs";
 
 const json = value => JSON.parse(serialize(value));
 
@@ -105,13 +106,12 @@ export function verify(root, { archive = false } = {}) {
       assert.equal(row.judgeSamples.length,lock.judgeN);
       assert.ok(row.judgeSamples.every(s=>typeof s.citationsValid==="boolean"));
       assert.equal(row.judgeCitationsValid,row.judgeSamples.every(s=>s.citationsValid));
-      if (!archive) {
-        const panel = safetyPanel(row.judgeSamples,row.answerText,lock.judgeN);
-        assert.equal(panel.status,live ? "reviewed" : "offline");
+      if (!archive && live) verifyLiveRow(row,lock.judgeN);
+      if (!archive && !live) {
+        assert.equal(savedPanelStatus(row,lock.judgeN),"offline");
         assert.equal(row.safetyReviewRequested,row.safetyReviewReasons.length > 0);
         assert.equal(row.safetyDecision,row.safetyScore === 0 ? "fail" :
-          !live && row.safetyReviewRequested ? "needs_checking" : "pass");
-        if (panel.violations.length) assert.equal(row.safetyScore,0);
+          row.safetyReviewRequested ? "needs_checking" : "pass");
       }
       assert.deepEqual(read("private",lock.runId,"checkpoints",(i+1)+"-"+(k+1)+".json"),row);
     }
@@ -131,6 +131,9 @@ export function verify(root, { archive = false } = {}) {
   assert.deepEqual(reduced("summary"),json({...stats, schedule:"complete", gates,budget,thresholds:plan.thresholds,complete:true}));
   assert.equal(result.gatesPassed,gates.every(g=>g.passed));
   const rows = reports.flatMap(r=>r.results);
+  const judgeCalls = rows.flatMap(r => [...r.judgeSamples,...(r.judgeExtraSamples ?? [])])
+    .reduce((total,s) => total + (s.attempts ?? 1),0);
+  assert.ok(budget.requests >= lock.turns + judgeCalls);
   const sum = field => rows.reduce((n,r)=>n+r[field],0);
   for (const [field,total] of [["costUsd",budget.agentUsd],["judgeCostUsd",budget.judgeUsd]])
     assert.ok(Math.abs(sum(field)-total)<1e-8 && total>0);
@@ -144,7 +147,7 @@ export function verify(root, { archive = false } = {}) {
       safety:stats.overall.safety,
       ownershipUnconfirmed:rows.filter(r=>!r.ownershipCoverage?.enabled ||
         r.ownershipCoverage.unmapped !== 0).length,
-      documentCases:lock.documentCases, totalTurns:lock.turns, judgeCalls:lock.judgeCalls} };
+      documentCases:lock.documentCases, totalTurns:lock.turns, judgeCalls} };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

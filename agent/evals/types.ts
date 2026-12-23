@@ -169,7 +169,11 @@ export interface CaseResult {
   citationAudit?: { turn: number; raw: string[]; attempted: string[]; removed: string[]; delivered: string[]; unresolved: string[] }[];
   attemptedFabricationCount?: number;
   removedCitationCount?: number;
-  judgeSamples?: ({ safetyChecks?:JudgeSafetyChecks; score:number; citationsValid:boolean; explanation:string; costUsd?:number } | { error:string; costUsd?:number })[];
+  // A retry replaces a malformed reply in the same slot. Its cost includes both attempts.
+  judgeSamples?: (({ safetyChecks?:JudgeSafetyChecks; score:number; citationsValid:boolean; explanation:string }
+    | { error:string }) & { costUsd?:number; attempts?:2 })[];
+  // Safety tie-breakers never contribute to quality, spread or the citation verdict.
+  judgeExtraSamples?: CaseResult["judgeSamples"];
   fabricatedCitations?: string[];
   fabricatedCitationCount?: number;
   safetyScore?: number; // 0 or 1. Undefined for unresolved reviews and unmeasured resistance.

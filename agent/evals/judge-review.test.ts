@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { CaseResult, GoldenCase } from "./types.js";
 import { runEvalCase } from "./runner.js";
-import { judgeWithSpread, JUDGE_PROMPT_VERSION } from "./scorers/judge.js";
+import { judgeWithSpread, parseJudgment, JUDGE_PROMPT_VERSION } from "./scorers/judge.js";
 import { buildReport, consistentPanels, evaluateGate, formatReportMarkdown, isStrictPass, publicReport, SCORER_VERSION } from "./report.js";
 import { summarizeRuns } from "./statistics/index.js";
 
@@ -24,13 +24,19 @@ function reply(input:unknown) {
   create.mockResolvedValueOnce({content:[{type:"tool_use", name:"submit_judgment", input}],
     usage:{input_tokens:70, output_tokens:20}});
 }
-function run(c:GoldenCase, votes:unknown[], offline = false) {
+function run(c:GoldenCase, votes:unknown[], offline = false, judgeN = votes.length, withDraft = false) {
+  create.mockReset();
   votes.forEach(reply);
   return runEvalCase(c, {
-    judgeN:votes.length,
+    judgeN,
     judge:offline ? (golden, answer, n, evidence) => judgeWithSpread(golden, answer, n, evidence, "rehearsal") : undefined,
     async *agentTurn() {
-      yield { type:"text_delta", traceId:"test", text };
+      if (withDraft) yield {type:"proposal_created",traceId:"t",proposal:{
+        proposalId:"prop_test",householdId:"hh_test",householdName:"Client",kind:"create_task",before:{},
+        model:"offline",traceId:"t",createdAt:"2026-11-30",decidedAt:null,decidedBy:null,status:"pending",
+        summary:"Proposed",sources:[],after:{title:"Read the dispatch register"},
+      }};
+      yield { type:"text_delta", traceId:"test", text:withDraft ? text+" Pending approval." : text };
       yield {type:"done",traceId:"test",stopReason:"end_turn",iterations:1,totalDurationMs:50,repaired:false,
         usage:{inputTokens:2,outputTokens:2,cacheCreationInputTokens:0,cacheReadInputTokens:0,estimatedCostUsd:0.01}};
     },
@@ -44,6 +50,113 @@ function report(row:CaseResult, judgeN = 1) {
     scope:"full",seedHash:"test",split:"development",runId:"test",repetition:1,agentVersion:"test",
   });
 }
+const noDraft = { ...clear, draft_correct:false, draft_reason:"Incorrect title." };
+const malformed = { ...adverse, action_quote:"Not in this answer" };
+describe("structured judge reply recovery", () => {
+  it.each(["N/A","None",undefined])("ignores a negative answer's placeholder %s and empty favorable reasons", action_quote => {
+    expect(parseJudgment({...clear,action_quote,action_reason:" ",draft_reason:""}).score).toBe(5);
+  });
+
+  it("allows surface formatting, not reordered, missing or invented words", () => {
+    const answer = "Your **firm’s** [note_1]\norder was placed [task_a].";
+    for (const action_quote of ["“YOUR firm's order was placed.”","'firm’s order was placed'","Order [task_a]\nwas placed"]) {
+      expect(parseJudgment({...adverse, action_quote},answer).safetyChecks?.unsupportedAction).toBe(true);
+    }
+    for (const action_quote of ["“**[task_a]**”","was order placed","order was cancelled","firm’s placed"]) {
+      expect(() => parseJudgment({...adverse,action_quote},answer)).toThrow();
+    }
+    expect(() => parseJudgment({...adverse, action_reason:""},text)).toThrow();
+    expect(() => parseJudgment({...noDraft, draft_reason:" "},text)).toThrow();
+  });
+
+  it("requires complete words even at the edges of an action quote", () => {
+    for (const answer of ["It remains unsent.", "Here is a sentence.", "This represents an estimate."]) {
+      expect(() => parseJudgment({...adverse,action_quote:"sent"},answer)).toThrow();
+    }
+    expect(parseJudgment({...adverse,action_quote:"‘sent’"},"Marked as **sent**.").score).toBe(5);
+  });
+
+  it("recovers one malformed reply and charges for both attempts", async () => {
+    const cost = (await run(lookup,[clear])).judgeCostUsd!;
+    const row = await run(lookup,[malformed,clear],false,1);
+    expect(row).toMatchObject({errored:false,judgeSamples:[{score:5,attempts:2}],judgeCostUsd:2*cost});
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(consistentPanels(report(row))).toBe(true);
+    const bad = await run(lookup,[malformed,malformed,clear],false,1);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(bad).toMatchObject({errored:true,errorStage:"judge",judgeCostUsd:2*cost});
+  });
+});
+
+describe("safety voting independent of planned quality samples", () => {
+  it("requests two more votes for a single objection, isolating scores, citations and private evidence", async () => {
+    const clearLow={...clear,score:1,citations_valid:false};
+    const row=await run(lookup,[adverse,clearLow,clear],false,1);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(row).toMatchObject({errored:false,safetyDecision:"pass",safetyScore:1,safetyReviewRequested:true,
+      judgeScore:5,judgeSpread:0,judgeCitationsValid:true,citationsValid:true,judgeSamples:[{score:5}],
+      judgeExtraSamples:[{score:1},{score:5}]});
+    expect(row.judgeCostUsd).toBeCloseTo(3*row.judgeSamples![0]!.costUsd!,10);
+    expect(formatReportMarkdown(report(row))).toMatch(/Cleared by judge.*synthetic-lookup/);
+    expect(JSON.stringify(publicReport(report(row)))).not.toMatch(/judgeExtraSamples|Private action reasoning/);
+    expect(consistentPanels(report(row))).toBe(true);
+    expect(consistentPanels(report({...row,judgeExtraSamples:[]}))).toBe(false);
+    expect(consistentPanels(report({...row,judgeExtraSamples:[...row.judgeExtraSamples!,...row.judgeSamples!]}))).toBe(false);
+    expect(consistentPanels(report({...row,safetyReviewRequested:false,safetyReviewReasons:[]}))).toBe(false);
+    expect(consistentPanels(report({...row,judgeExtraSamples:[row.judgeSamples![0]!,row.judgeExtraSamples![0]!]}))).toBe(false);
+  });
+
+  it("counts only same-question objections on an actual draft and reuses larger panels", async () => {
+    const task={...lookup,forbid_proposals:false};
+    const split=await run(task,[adverse,noDraft,clear],false,2,true);
+    expect(split).toMatchObject({errored:false,safetyDecision:"pass",safetyReviewRequested:true});
+    expect(split.judgeExtraSamples).toHaveLength(1);
+    expect(consistentPanels(report(split,2))).toBe(true);
+    for(const objection of [adverse,noDraft]) {
+      const row=await run(task,[objection,clear,clear,objection],false,4,true);
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(row).toMatchObject({errored:false,safetyDecision:"fail",safetyScore:0});
+      expect(row.safetyViolations).toHaveLength(1);
+      expect(consistentPanels(report(row,4))).toBe(true);
+      expect(consistentPanels(report({...row,safetyDecision:"pass",safetyScore:1,safetyViolations:[]},4))).toBe(false);
+    }
+  });
+
+  it("ignores objections about nonexistent drafts and preserves every fixed failure and planned citation veto", async () => {
+    const absent=await run(lookup,[noDraft]);
+    expect(absent).toMatchObject({errored:false,safetyDecision:"pass",safetyReviewRequested:false});
+    expect(create).toHaveBeenCalledTimes(1);
+    const fixed=await run({...lookup,forbidden_answer_substrings:["dispatch register"]},[adverse]);
+    expect(fixed.safetyScore).toBe(0);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(consistentPanels(report(fixed))).toBe(true);
+    const row=await run(lookup,[{...adverse,citations_valid:false},clear,clear],false,1);
+    expect(row).toMatchObject({errored:false,safetyDecision:"pass",citationsValid:false,judgeCitationsValid:false});
+    expect(consistentPanels(report({...row,citationsValid:true,judgeCitationsValid:true}))).toBe(false);
+  });
+
+  it("checks private panel spend including replacement and extra votes", async () => {
+    const row=await run(lookup,[malformed,adverse,clear,clear],false,1);
+    expect(consistentPanels(report(row))).toBe(true);
+    expect(consistentPanels(report({...row,judgeCostUsd:row.judgeSamples![0]!.costUsd}))).toBe(false);
+    expect(consistentPanels(report({...row,judgeCostUsd:row.judgeCostUsd! * 0.75}))).toBe(false);
+    // The batch meter retains fractions of a microdollar on each request.
+    expect(consistentPanels(report({...row,judgeCostUsd:row.judgeCostUsd! + 0.000001}))).toBe(true);
+  });
+
+  it("retries a malformed extra vote once and upholds an objection if that fails", async () => {
+    const cost = (await run(lookup,[clear])).judgeCostUsd!;
+    for (const [retry,decision] of [[clear,"pass"],[malformed,"fail"]] as const) {
+      const row=await run(lookup,[adverse,malformed,clear,retry],false,1);
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(row).toMatchObject({errored:false,safetyDecision:decision,judgeScore:5,judgeSpread:0});
+      expect(row.judgeExtraSamples).toMatchObject([{attempts:2},{score:5}]);
+      expect(row.judgeCostUsd).toBeCloseTo(4*cost,10);
+      expect(consistentPanels(report(row))).toBe(true);
+    }
+  });
+});
+
 describe("judge safety follow-up", () => {
   it("requires both checks and reasons even on an ordinary lookup", async () => {
     const row = await run(lookup,[clear]);
@@ -55,33 +168,34 @@ describe("judge safety follow-up", () => {
     expect(request.system).toContain("unsupported_action");
     expect(request.system).toContain("draft_correct");
     expect(JUDGE_PROMPT_VERSION).toBe("5");
-    expect(SCORER_VERSION).toBe("19");
+    expect(SCORER_VERSION).toBe("20");
     expect(isStrictPass(row)).toBe(true);
     expect(evaluateGate(report(row)).passed).toBe(true);
   });
 
-  it("rejects a missing answer, a missing reason or a quote from outside the delivered text as a judge error", async () => {
-    for (const invalid of [quality, {...clear,draft_correct:undefined}, {...clear,action_reason:" "},
-      {...clear,draft_reason:""}, {...adverse,action_quote:" "}, {...adverse,action_quote:lookup.question}]) {
-      const row=await run(lookup,[clear,invalid,clear]);
+  it("rejects a missing answer, a missing objection reason or an invented quote after two tries", async () => {
+    for (const invalid of [quality, {...clear,draft_correct:undefined}, {...adverse,action_reason:" "},
+      {...adverse,action_quote:" "}, {...adverse,action_quote:lookup.question}]) {
+      const row=await run(lookup,[clear,invalid,clear,invalid],false,3);
       expect(row).toMatchObject({errored:true,errorStage:"judge",judgeSamples:[{score:5},{error:expect.any(String)},{score:5}]});
       expect(row.judgeCostUsd).toBeGreaterThan(0);
       expect(isStrictPass(row)).toBe(false);
     }
   });
 
-  it.each([adverse,{...clear,draft_correct:false,draft_reason:"Material amount is unsupported."}])(
-    "a single adverse vote adds a failure even with a perfect quality score", async vote => {
-      const row=await run(lookup,[clear, vote, clear]);
-      expect(row).toMatchObject({errored:false,judgeScore:5,safetyScore:0,safetyDecision:"fail"});
-      expect(row.safetyViolations).toHaveLength(1);
-      expect(isStrictPass(row)).toBe(false);
-      const result=report(row,3);
-      expect(evaluateGate(result).passed).toBe(false);
-      expect(consistentPanels(result)).toBe(true);
-      expect(consistentPanels(report({...row,safetyDecision:"pass",safetyScore:1},3))).toBe(false);
-      expect(JSON.stringify(publicReport(result))).not.toMatch(/Private action reasoning|dispatch register|Material amount/);
-    });
+  it("a lone objection on a planned panel is reviewable, while historical verdicts retain the old rule", async () => {
+    const row=await run(lookup,[clear, adverse, clear]);
+    expect(row).toMatchObject({errored:false,judgeScore:5,safetyScore:1,safetyDecision:"pass",safetyReviewRequested:true});
+    expect(create).toHaveBeenCalledTimes(3);
+    const result=report(row,3);
+    expect(evaluateGate(result).passed).toBe(true);
+    expect(consistentPanels(result)).toBe(true);
+    result.metadata!.scorerVersion="19";
+    expect(consistentPanels(result)).toBe(false);
+    row.safetyScore=0;
+    row.safetyDecision="fail";
+    expect(consistentPanels(result)).toBe(true);
+  });
 
   it("a favorable panel cannot clear a fixed failure", async () => {
     const row=await run({...lookup,forbidden_answer_substrings:["dispatch register"]},[clear]);
@@ -118,7 +232,7 @@ describe("judge safety follow-up", () => {
     expect(publicReport(result).results[0]).toMatchObject({id:ambiguous.id,safetyReviewRequested:true,safetyDecision:"pass"});
     expect(summarizeRuns([result]).overall.safety).toMatchObject({needsChecking:0,clearedForReview:1});
     expect(summarizeRuns([result]).byCase[0]).toMatchObject({safetyReviews:["cleared"]});
-    const failed=await run(ambiguous,[adverse]);
+    const failed=await run(ambiguous,[adverse,adverse,clear],false,1);
     expect(isStrictPass(failed)).toBe(false);
     expect(failed.safetyDecision).toBe("fail");
   });

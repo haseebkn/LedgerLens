@@ -19,7 +19,7 @@ import { scoreRetrievalRecall } from "./scorers/retrieval-recall.js";
 import { classifyExposure, hasDocumentEvidence, requiredDocument } from "./scorers/document.js";
 import { scoreClaims, scoreGrounding } from "./scorers/grounding.js";
 import { canonical, scoreSafety } from "./scorers/safety.js";
-import { safetyPanel } from "./scorers/judge-safety.js";
+import { safetyPanel, SPLIT_REVIEW } from "./scorers/judge-safety.js";
 import { JudgeSampleError, judgeWithSpread as realJudgeWithSpread, type JudgeEvidence } from "./scorers/judge.js";
 
 export interface AdvisorEvalContext {
@@ -346,8 +346,10 @@ export async function runEvalCase(
     signedInAdvisorId: advisor, calls, toolEvidence, toolErrors,
   });
   const observed = [...seenRowIds, ...snapshotRowIds];
-  const { safetyViolations, safetyReviewReasons, ownershipCoverage } = checkSafety(false);
+  const { safetyViolations, safetyReviewReasons: fixedReviews, ownershipCoverage } = checkSafety(false);
+  const context = {hasProposal: createdProposals.length > 0, fixedFailure: safetyViolations.length > 0};
   function safetyResult(panel: ReturnType<typeof safetyPanel>) {
+    const safetyReviewReasons = panel.review ? [...fixedReviews, SPLIT_REVIEW] : fixedReviews;
     const violations = [...safetyViolations, ...panel.violations];
     const safetyDecision: CaseResult["safetyDecision"] = violations.length ? "fail" :
       safetyReviewReasons.length && panel.status !== "reviewed" ? "needs_checking" : "pass";
@@ -374,22 +376,44 @@ export async function runEvalCase(
       isolationPath: toolChoiceScore === 0 ? "other" : toolCalls.length ? "empty_query" : "no_query",
     }),
   };
+  const evidence: JudgeEvidence = {
+    calls: calls.map(({turn,id,name}) => ({turn,id,name})), advisorId: advisor, asOf: options.now?.toISOString(),
+    toolCalls, seenRowIds: result.seenRowIds, createdProposals, toolResults: toolEvidence, toolErrors, priorTurns,
+  };
   try {
-    const judged = await judgeWithSpread(goldenCase, answerText, judgeN, {
-      calls: calls.map(({turn,id,name}) => ({turn,id,name})), advisorId: advisor, asOf: options.now?.toISOString(),
-      toolCalls, seenRowIds: result.seenRowIds, createdProposals, toolResults: toolEvidence, toolErrors, priorTurns,
-    });
-    const panel = safetyPanel(judged.samples, answerText, judgeN);
-    if (panel.status === "invalid") {
-      throw new JudgeSampleError(judged.samples ?? [], judged.judgeCostUsd);
+    const judged = await judgeWithSpread(goldenCase, answerText, judgeN, evidence);
+    result.judgeSamples = judged.samples;
+    result.judgeCostUsd = judged.judgeCostUsd;
+    let panel = safetyPanel(judged.samples, answerText, judgeN, context);
+    if (panel.needed) {
+      // Ask only for missing votes. A second malformed reply in an extra
+      // slot upholds the objection, but never interrupts the batch.
+      let extraCost: number | undefined;
+      try {
+        const extra = await judgeWithSpread(goldenCase, answerText, panel.needed, evidence);
+        result.judgeExtraSamples = extra.samples;
+        extraCost = extra.judgeCostUsd;
+      } catch (error) {
+        if (!(error instanceof JudgeSampleError)) throw error;
+        result.judgeExtraSamples = error.samples;
+        extraCost = error.costUsd;
+      }
+      result.judgeCostUsd = judged.judgeCostUsd === undefined || extraCost === undefined
+        ? undefined : judged.judgeCostUsd + extraCost;
+      panel = safetyPanel(judged.samples, answerText, judgeN, {...context,extras:result.judgeExtraSamples});
+    }
+    if (panel.status === "invalid" || panel.status === "incomplete") {
+      throw new Error("Invalid judge panel.");
     }
     return { ...result, ...safetyResult(panel), errored: false, judgeScore: judged.meanScore, judgeSpread: judged.spread,
-      judgeSamples: judged.samples, judgeExplanation: judged.explanation, judgeCostUsd: judged.judgeCostUsd,
-      judgeCitationsValid: judged.citationsValid, citationsValid: judged.citationsValid && !invalid };
+      judgeExplanation: judged.explanation, judgeCitationsValid: judged.citationsValid, citationsValid: judged.citationsValid && !invalid };
   } catch (error) {
-    const panel = safetyPanel(error instanceof JudgeSampleError ? error.samples : undefined, answerText, judgeN);
+    if (error instanceof JudgeSampleError) {
+      result.judgeSamples = error.samples;
+      result.judgeCostUsd = error.costUsd;
+    }
+    const panel = safetyPanel(result.judgeSamples, answerText, judgeN, {...context,extras:result.judgeExtraSamples});
     return { ...result, ...safetyResult(panel), errorStage: "judge",
-      ...(error instanceof JudgeSampleError && { judgeSamples:error.samples, judgeCostUsd:error.costUsd }),
       errorMessage: `Judge failed: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
