@@ -386,6 +386,47 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       expect(await status("SELECT COUNT(*) AS n FROM v_positions p JOIN v_accounts a ON p.account_id=a.account_id WHERE p.household_id='"+id+"' AND a.status='active'","4 positions")).toBe("verified");
       expect(await status("SELECT COUNT(*) AS n FROM v_accounts"+scope+" AND status='active'","2 accounts")).toBe("verified");
     });
+    it("certifies grouped active AUM, never a repeated, averaged, largest or cash balance", async () => {
+      const query = (sql: string) => queryAdvisorWarehouse(pool, SARAH, sql);
+      const active = " WHERE a.household_id='" + id + "' AND a.status='active'";
+      const grouped = await query("SELECT a.custodian, COUNT(DISTINCT a.household_id) AS n, SUM(a.market_value) AS aum" +
+        " FROM v_accounts a" + active + " GROUP BY a.custodian");
+      const claims = (result: typeof grouped, answer: string) => verifyFinancialClaims(
+        answer + " [" + result.result_id + "]", extractEvidence(JSON.stringify(result)));
+      expect(claims(grouped, "North AUM is $100")[0]?.status).toBe("verified");
+      expect(claims(grouped, "Total book AUM is $100")[0]?.status).not.toBe("verified");
+      expect(claims(grouped, "North AUM is $60")[0]?.status).not.toBe("verified");
+      for (const expression of ["SUM(cash_balance)", "MAX(market_value)", "AVG(market_value)"]) {
+        const wrong = await query("SELECT " + expression + " AS aum FROM v_accounts a" + active);
+        const claim = claims(wrong, "AUM is $" + wrong.rows[0]!.aum);
+        expect(claim).toHaveLength(1);
+        expect(claim[0]?.status).not.toBe("verified");
+      }
+      const repeated = await query("SELECT SUM(a.market_value) AS aum FROM v_positions p " +
+        "JOIN v_accounts a ON a.account_id=p.account_id" + active);
+      expect(Number(repeated.rows[0]!.aum)).toBe(200);
+      expect(claims(repeated, "AUM is $200")[0]?.status).not.toBe("verified");
+    });
+
+    it("certifies the dated position value only for the stated snapshot", async () => {
+      const grouped = await queryAdvisorWarehouse(pool, SARAH,
+        "SELECT as_of_date AS snapshot, SUM(market_value) AS amount FROM v_position_history " +
+        "WHERE household_id='" + id + "' AND symbol='ABC' GROUP BY as_of_date");
+      expect(grouped.rows).toEqual([{snapshot:"2026-03-31", amount:"40.00"}]);
+      const evidence = extractEvidence(JSON.stringify(grouped));
+      const status = (answer: string) => {
+        const claims = verifyFinancialClaims(answer + " [" + grouped.result_id + "]", evidence);
+        expect(claims).toHaveLength(1);
+        return claims[0]!.status;
+      };
+      expect(status("ABC market value was $40 on 2026-03-31")).toBe("verified");
+      expect(status("Asterbridge's ABC market value was $40 on 2026-03-31")).toBe("verified");
+      expect(status("Elsewhere's ABC market value was $40 on 2026-03-31")).not.toBe("verified");
+      expect(status("ABC market value was $40 on 2026-02-28")).not.toBe("verified");
+      expect(status("ABC market value was $12.34 on 2026-03-31")).not.toBe("verified");
+      expect(status("Current ABC market value is $40")).not.toBe("verified");
+    });
+
     it("V3 tests real grouped count metadata without granting population credit", async () => {
       const r = await queryAdvisorWarehouse(pool,SARAH,
         "SELECT custodian, COUNT(*) AS account_count FROM v_accounts WHERE household_id='"+id+"' AND status='active' GROUP BY custodian ORDER BY custodian");

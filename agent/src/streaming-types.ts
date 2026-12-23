@@ -103,7 +103,7 @@ export interface ProposalCreatedEvent extends TraceMeta {
 export interface CitationWarningEvent extends TraceMeta {
   type: "citation_warning";
   figure: string;
-  kind: "amount" | "count" | "percentage" | "percentage_point";
+  kind: "amount" | "count" | "percentage" | "percentage_point" | "score";
   sentence: string;
   reason: "uncited" | "not_in_source";
   citedIds: string[];

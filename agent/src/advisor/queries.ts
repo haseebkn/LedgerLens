@@ -4,7 +4,8 @@ import { searchAdvisorNotes, type NoteSearchHit } from "../db/advisor-repo.js";
 import { documentExcerpt } from "./document-excerpt.js";
 import { createResultId } from "../lib/result-id.js";
 import { readComputedSnapshot, saveComputedSnapshot } from "../db/computed-results.js";
-import { countsOneSnapshot, guardPgSql, warehouseAccountScope } from "./sql-guard-pg.js";
+import { countsOneSnapshot, guardPgSql, isEmptyWarehouseCount, warehouseAccountScope, warehouseProjection } from "./sql-guard-pg.js";
+import { WAREHOUSE_TOTAL_FIELD } from "../lib/warehouse-evidence.js";
 
 /**
  * Deterministic, parameterized advisor queries running strictly inside
@@ -660,14 +661,35 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
     throw new Error(`Query rejected: ${guard.reason}`);
   }
 
-  const rows = await withTenantContext(
+  const proof = warehouseProjection(sqlInput);
+  const { rows, householdName } = await withTenantContext(
     pool,
     ctx,
-    async (client) => (await client.query(guard.sql!)).rows as Record<string, unknown>[],
+    async (client) => {
+      const rows = (await client.query(guard.sql!)).rows as Record<string, unknown>[];
+      // Resolve identity under the same tenant and read-only role, only for a
+      // proven position value. Empty searches must reveal no household details.
+      const valueKey = proof?.verified_columns.market_value;
+      if (proof?.account_scope === "historical" && proof.population_household_id &&
+          valueKey && rows.some(row => row[valueKey] != null)) {
+        const result = await client.query("SELECT name FROM v_households WHERE household_id = $1", [proof.population_household_id]);
+        if (typeof result.rows[0]?.name === "string") return { rows, householdName: result.rows[0].name as string };
+      }
+      return { rows, householdName: undefined };
+    },
     { readOnly: true, role: process.env.DB_RO_ROLE || "ledgerlens_ro", statementTimeoutMs: 5_000 },
   );
 
   const limited = rows.slice(0, 200);
+  // pg parses DATE as local midnight. Serializing it as a UTC instant can
+  // change the calendar day and associate a snapshot with the wrong month.
+  const dateKey = proof?.verified_columns.as_of_date;
+  if (dateKey) for (const row of limited) {
+    const date = row[dateKey];
+    if (date instanceof Date) row[dateKey] = [
+      date.getFullYear(), String(date.getMonth()+1).padStart(2,"0"), String(date.getDate()).padStart(2,"0"),
+    ].join("-");
+  }
   // Probe one extra row only for implicitly capped queries. An explicitly
   // paged result never establishes population size even when shorter.
   const truncated = rows.length > 200 || /\b(?:limit|offset|fetch)\b/i.test(sqlInput);
@@ -679,42 +701,47 @@ export async function queryAdvisorWarehouse(pool: Pool, ctx: TenantContext, sqlI
     summary: { truncated },
   }), { role: process.env.DB_APP_ROLE, statementTimeoutMs: 5_000 });
 
-  // Certify only narrow, explicit shapes. A valid warehouse query can still
-  // be insufficient evidence for a claim about an entire population.
-  const history = /^\s*select\s+count\s*\(\s*\*\s*\)\s+(?:as\s+)?n\s+from\s+v_position_history\s+where\s+as_of_date\s*=\s*'(\d{4}-\d{2}-\d{2})'\s*;?\s*$/i.exec(sqlInput);
-  const accountScope = history ? "historical" : warehouseAccountScope(sqlInput);
+  // Dedicated shapes prove the origin of every numeric column. Other
+  // warehouse reads may still support counts, but cannot prove AUM.
+  const accountScope = proof?.account_scope ?? warehouseAccountScope(sqlInput);
   const predicate = sqlInput.split(/\bwhere\b/i)[1]?.split(/\b(?:group|order|limit|offset|having)\b/i)[0];
-  const household = predicate?.match(/\bhousehold_id\s*=\s*'(hh_[a-z0-9_-]+)'/i)?.[1];
+  const household = proof?.population_household_id ?? predicate?.match(/\bhousehold_id\s*=\s*'(hh_[a-z0-9_-]+)'/i)?.[1];
   const extraJoin = /\bjoin\b/i.test(sqlInput) &&
     !/\bfrom\s+v_positions\s+(\w+)\s+(?:inner\s+)?join\s+v_accounts\s+(\w+)\s+on\s+(?:\1\.account_id\s*=\s*\2\.account_id|\2\.account_id\s*=\s*\1\.account_id)\s+where\b/i.test(sqlInput);
-  // A projected label alone does not establish how a sum was calculated.
-  const unprovenAum = limited.some(row => Object.hasOwn(row,"total_aum")) &&
-    !/^\s*select\s+(?:count\s*\(\s*\*\s*\)\s+(?:as\s+)?(?:n|account_count)\s*,\s*)?sum\s*\(\s*market_value\s*\)\s+(?:as\s+)?total_aum\s+from\s+v_accounts\b/i.test(sqlInput);
+  const unprovenTotal = limited.some(row => Object.keys(row).some(key => WAREHOUSE_TOTAL_FIELD.test(key)));
   const repeatedHousehold = (predicate?.match(/\bhousehold_id\s*=/gi)?.length ?? 0) > 1;
-  const restricted = !history && (extraJoin || unprovenAum || repeatedHousehold || /\b(?:union|except|intersect|having|filter|over|with)\b/i.test(sqlInput)
+  const restricted = !proof && (extraJoin || unprovenTotal || repeatedHousehold || /\b(?:union|except|intersect|having|filter|over|with)\b/i.test(sqlInput)
     || (sqlInput.match(/\bselect\b/gi) ?? []).length !== 1 ||
     (!!predicate && !predicate.replace(/;\s*$/,"").split(/\band\b/i).every(term =>
       /^\s*(?:\w+\.)?(?:status\s*=\s*'active'|household_id\s*=\s*'hh_[a-z0-9_-]+')\s*$/i.test(term))));
-  const combined = accountScope === "active" && /^\s*select\s+count\s*\(\s*\*\s*\)\s+(?:as\s+)?(?:n|account_count)\s*,\s*sum\s*\(\s*market_value\s*\)\s+(?:as\s+)?total_aum\s+from\s+v_accounts\b/i.test(sqlInput);
-  const groupedCustodian = accountScope === "active" && /\bgroup\s+by\s+custodian(?:\s+order\s+by\s+custodian(?:\s+(?:asc|desc))?)?\s*;?\s*$/i.test(sqlInput)
-    && /^\s*select\s+custodian\s*,\s*count\s*\(\s*\*\s*\)\s+(?:as\s+)?account_count\s+from\s+v_accounts\b/i.test(sqlInput);
   const joinedPositionCount = accountScope === "active" && /^\s*select\s+count\s*\(\s*\*\s*\)\s+(?:as\s+)?n\s+from\s+v_positions\b/i.test(sqlInput)
     && !/\b(?:group|having|filter|over|union|limit|offset|fetch)\b/i.test(sqlInput);
-  const countUnit = groupedCustodian ? "account" : joinedPositionCount ? "position" : countUnitOf(sqlInput);
+  const countUnit = proof ? proof.count_unit : joinedPositionCount ? "position" : countUnitOf(sqlInput);
+  // An empty search says how many rows that search found, never how many
+  // households the advisor manages. A scalar zero must be an actual count.
+  const containsCount = /\bcount\s*\(/i.test(sqlInput);
+  const emptySearch = !truncated && countUnit === "household" && !!predicate &&
+    /\bfrom\s+(?:public\.)?v_households\b/i.test(sqlInput) &&
+    ((!containsCount && limited.length === 0) ||
+      (limited.length === 1 && isEmptyWarehouseCount(sqlInput, limited[0])));
   return {
     result_id: resultId,
     rows: limited,
     truncated,
     ...(accountScope ? { account_scope: accountScope } : {}),
-    ...(restricted ? {restricted_population:true} : {}),
+    ...(emptySearch ? {filters:{query_only:true}} : {}),
+    ...(restricted && !emptySearch ? {restricted_population:true} : {}),
     ...(household ? {population_household_id:household} : {}),
-    ...(history ? {as_of_date:history[1]} : {}),
-    ...(combined ? {combined_aum:true} : {}),
-    ...(/\bgroup\s+by\b/i.test(sqlInput) && !groupedCustodian ? {grouped_by:"other"} : {}),
-    ...(groupedCustodian ? { grouped_by: "custodian" } : {}),
-    // Lets numeric grounding check "36 households" against COUNT(*) AS n.
-    ...(countUnit ? { count_unit: countUnit } : {}),
-    ...( /\bcount\s*\(/i.test(sqlInput) ? { contains_count: true } : {}),
+    ...(householdName ? {household_name:householdName} : {}),
+    ...(proof ? {verified_columns:proof.verified_columns} : {}),
+    ...(proof?.symbol ? {symbol:proof.symbol} : {}),
+    ...(proof?.account_id ? {account_id:proof.account_id} : {}),
+    ...(proof?.as_of_date ? {as_of_date:proof.as_of_date} : {}),
+    ...(proof?.combined_aum ? {combined_aum:true} : {}),
+    ...(proof?.grouped_by ? {grouped_by:proof.grouped_by}
+      : !proof && /\bgroup\s+by\b/i.test(sqlInput) ? {grouped_by:"other"} : {}),
+    ...(!truncated && countUnit ? { count_unit: countUnit } : {}),
+    ...(containsCount ? { contains_count: true } : {}),
     ...(rows.length === 0 ? { note: "Query returned 0 rows." } : {}),
   };
 }

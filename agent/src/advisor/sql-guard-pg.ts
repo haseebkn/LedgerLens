@@ -222,10 +222,226 @@ export function countsOneSnapshot(sql: string, column = "as_of_date"): boolean {
   });
 }
 
-/** Only prove active scope for a direct account read or a position-to-account
- * inner join. Other account shapes are useful history, never current proof. */
+function selectStatement(sql: string): AstNode | undefined {
+  try {
+    const parsed = parser.astify(sql, PARSE_OPTS);
+    if (Array.isArray(parsed) && parsed.length !== 1) return;
+    const stmt: unknown = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (isNode(stmt) && stmt.type === "select") return stmt;
+  } catch {
+    // A query must be parseable to contribute evidence.
+  }
+}
+
+function uncastCount(expression: unknown): unknown {
+  // An integer cast preserves COUNT on successful execution.
+  if (isNode(expression) && expression.type === "cast" && isNode(expression.expr) &&
+      expression.expr.name === "COUNT" && Array.isArray(expression.target) &&
+      /^(INT|INTEGER|BIGINT)$/.test(expression.target[0]?.dataType)) return expression.expr;
+  return expression;
+}
+
+function scalarCount(stmt: AstNode): string | undefined {
+  if (stmt.with || stmt._next || stmt.having || stmt.groupby || stmt.window ||
+      (isNode(stmt.limit) && Array.isArray(stmt.limit.value) && stmt.limit.value.length) ||
+      !Array.isArray(stmt.from) || stmt.from.length !== 1 ||
+      !ALLOWED_ADVISOR_VIEWS.has(String(stmt.from[0].table).toLowerCase()) ||
+      !Array.isArray(stmt.columns) || stmt.columns.length !== 1) return;
+  const item = stmt.columns[0];
+  const expr = uncastCount(item.expr);
+  if (!isNode(expr) || expr.type !== "aggr_func" || expr.name !== "COUNT" ||
+      expr.filter || expr.over || !isNode(expr.args) || !isNode(expr.args.expr)) return;
+  const arg = expr.args.expr;
+  // These IDs are non-null on the visible views. COUNT(nullable_column)
+  // can return zero for a nonempty result.
+  if (arg.type !== "star" &&
+      !/^(?:household|member|account|position|transaction|event|task)_id$/.test(columnName(arg) ?? "")) return;
+  return String(item.as ?? "count").toLowerCase();
+}
+
+/** Empty-result evidence for both tool choice and the numeric checker. */
+export function isEmptyWarehouseCount(sql: string, row: unknown): boolean {
+  if (!isNode(row) || Object.keys(row).length !== 1 ||
+      (blankStringLiterals(sql).match(/\bselect\b/gi) ?? []).length !== 1) return false;
+  const stmt = selectStatement(sql);
+  const key = stmt && scalarCount(stmt);
+  return !!key && Object.hasOwn(row, key) && (row[key] === 0 || row[key] === "0");
+}
+
+export interface WarehouseProjection {
+  account_scope: "active" | "historical";
+  /** Canonical meaning -> actual result key. SQL aliases never supply meaning. */
+  verified_columns: Record<string, string>;
+  grouped_by?: "custodian";
+  count_unit?: "account" | "household" | "position";
+  combined_aum?: true;
+  population_household_id?: string;
+  symbol?: string;
+  as_of_date?: string;
+  account_id?: string;
+}
+
+// A many-to-one join to the household primary key is safe. Even an inner
+// join to positions can multiply each account's value once per holding.
+function safeHouseholdJoin(from: AstNode[], base: AstNode): boolean {
+  if (from.length === 1) return true;
+  const household = from.find(ref => String(ref.table).toLowerCase() === "v_households");
+  const join = from[1];
+  if (!household || from.length !== 2 || join?.join !== "INNER JOIN" ||
+      !isNode(join.on) || join.on.operator !== "=") return false;
+  const {left, right} = join.on;
+  if (!isNode(left) || !isNode(right) || columnName(left) !== "household_id" ||
+      columnName(right) !== "household_id") return false;
+  const owners = [left.table, right.table];
+  return owners.includes(base.as ?? base.table) && owners.includes(household.as ?? household.table);
+}
+
+const DATE_LITERAL = /^\d{4}-\d{2}-\d{2}$/;
+function snapshotDate(value: unknown): string | undefined {
+  if (isNode(value) && ["date", "single_quote_string"].includes(String(value.type)) &&
+      typeof value.value === "string" && DATE_LITERAL.test(value.value)) return value.value;
+  return undefined;
+}
+
+/** Prove full active populations and dated positions from the parsed query.
+ * Only recognized conjuncts may narrow the scope. A per-date projection is
+ * required when dates can vary, even when GROUP BY already includes the date.
+ */
+export function warehouseProjection(sql: string): WarehouseProjection | undefined {
+  if (!/\bv_(?:accounts|position_history)\b/i.test(sql)) return;
+  const stmt = selectStatement(sql);
+  if (!stmt) return;
+  const selectCount = (blankStringLiterals(sql).match(/\bselect\b/gi) ?? []).length;
+  if (selectCount === 1) return directProjection(stmt);
+  // Two independent scalar subqueries also preserve each population: all
+  // households and the sum of all active account values, in either order.
+  if (selectCount !== 3 || stmt.from || stmt.with || stmt._next || stmt.where ||
+      stmt.groupby || stmt.having || !Array.isArray(stmt.columns) || stmt.columns.length !== 2) return;
+  const fields: Record<string, string> = {};
+  for (const item of stmt.columns) {
+    const sub = item.expr?.ast;
+    const alias = String(item.as ?? "").toLowerCase();
+    if (!isNode(sub) || !/^[a-z_]\w{0,62}$/.test(alias) || Object.values(fields).includes(alias)) return;
+    if (scalarCount(sub) && !sub.where && Array.isArray(sub.from) &&
+        String(sub.from[0].table).toLowerCase() === "v_households") {
+      fields.household_count = alias;
+    } else {
+      const sum = directProjection(sub);
+      if (!sum?.verified_columns.total_aum || sum.population_household_id || sum.grouped_by) return;
+      fields.total_aum = alias;
+    }
+  }
+  if (fields.total_aum && fields.household_count) {
+    return {account_scope:"active", verified_columns:fields, count_unit:"household", combined_aum:true};
+  }
+}
+
+function directProjection(stmt: AstNode): WarehouseProjection | undefined {
+  if (!Array.isArray(stmt.from) || !Array.isArray(stmt.columns) ||
+      stmt.with || stmt._next || stmt.having || stmt.window ||
+      (isNode(stmt.distinct) && stmt.distinct.type)) return;
+  const from = stmt.from as AstNode[];
+  const base = from.find(ref => /^v_(accounts|position_history)$/i.test(String(ref.table)));
+  if (!base || !safeHouseholdJoin(from, base)) return;
+  const historical = String(base.table).toLowerCase() === "v_position_history";
+  const fields: Record<string, string> = {};
+  const proof: WarehouseProjection = {
+    account_scope: historical ? "historical" : "active", verified_columns: fields,
+  };
+
+  let active = false;
+  function filters(node: unknown): boolean {
+    if (!isNode(node) || node.type !== "binary_expr") return false;
+    if (node.operator === "AND") return filters(node.left) && filters(node.right);
+    const [col, value] = columnName(node.left) ? [node.left, node.right] : [node.right, node.left];
+    const key = columnName(col);
+    if (!isNode(value)) return false;
+    if (historical && key === "as_of_date") {
+      if (node.operator === "=" && !proof.as_of_date) {
+        proof.as_of_date = snapshotDate(value);
+        return !!proof.as_of_date;
+      }
+      // A list or range is not itself a single-date certificate.
+      if (node.operator === "IN" || node.operator === "BETWEEN") {
+        return value.type === "expr_list" && Array.isArray(value.value) && value.value.every(snapshotDate);
+      }
+      return ["<", ">", "<=", ">="].includes(String(node.operator)) && !!snapshotDate(value);
+    }
+    if (node.operator !== "=" || value.type !== "single_quote_string" || typeof value.value !== "string") return false;
+    const literal = value.value;
+    if (key === "status" && !historical && literal === "active") active = true;
+    else if (key === "household_id" && !proof.population_household_id && /^hh_[\w-]+$/.test(literal))
+      proof.population_household_id = literal;
+    else if (historical && key === "symbol" && !proof.symbol && /^[\w.-]+$/.test(literal)) proof.symbol = literal;
+    else if (historical && key === "account_id" && !proof.account_id && /^acct_[\w-]+$/.test(literal)) proof.account_id = literal;
+    else return false;
+    return true;
+  }
+  if ((stmt.where && !filters(stmt.where)) || (!historical && !active)) return;
+
+  const selected = stmt.columns as AstNode[];
+  const group = isNode(stmt.groupby) ? stmt.groupby.columns : stmt.groupby ?? [];
+  if (!Array.isArray(group)) return;
+  const groups = new Set<string>();
+  for (const item of group) {
+    const expr = isNode(item) && item.type === "number" ? selected[Number(item.value)-1]?.expr : item;
+    const key = columnName(expr);
+    if (!key || (historical ? !/^(as_of_date|household_id|account_id|symbol|name)$/.test(key) : key !== "custodian")) return;
+    groups.add(key);
+  }
+
+  const aliases = new Set<string>();
+  let aggregate = false;
+  for (const item of selected) {
+    const expr = uncastCount(item.expr);
+    if (!isNode(expr)) return;
+    const direct = columnName(expr);
+    const alias = String(item.as ?? direct ?? expr.name).toLowerCase();
+    // Postgres truncates identifiers at 63 bytes. Never certify a collision.
+    if (!/^[a-z_]\w{0,62}$/.test(alias) || aliases.has(alias)) return;
+    aliases.add(alias);
+    let key: string;
+    if (direct) {
+      if (!historical && direct !== "custodian") return;
+      if (!/^(custodian|as_of_date|household_id|account_id|position_id|symbol|market_value|cost_basis|market_price|quantity|name)$/.test(direct)) return;
+      key = direct === "name" ? "household_name" : direct;
+    } else {
+      if (expr.type !== "aggr_func" || expr.filter || expr.over || !isNode(expr.args)) return;
+      aggregate = true;
+      const operand = columnName(expr.args.expr);
+      if (expr.name === "SUM" && !expr.args.distinct && operand) {
+        if (historical ? !/^(market_value|cost_basis|quantity)$/.test(operand) : operand !== "market_value") return;
+        key = historical ? operand : "total_aum";
+      } else if (expr.name === "COUNT" && !proof.count_unit) {
+        if (isNode(expr.args.expr) && expr.args.expr.type === "star") proof.count_unit = historical ? "position" : "account";
+        else if (!historical && expr.args.distinct && operand === "household_id") proof.count_unit = "household";
+        else if (!historical && operand === "account_id") proof.count_unit = "account";
+        else return;
+        key = proof.count_unit + "_count";
+      } else return;
+    }
+    if (Object.hasOwn(fields, key)) return;
+    fields[key] = alias;
+  }
+  if (!historical) {
+    if (!aggregate || groups.has("custodian") !== !!fields.custodian) return;
+    if (fields.custodian) proof.grouped_by = "custodian";
+    if (fields.total_aum && proof.count_unit) proof.combined_aum = true;
+  } else {
+    if (!proof.as_of_date && (!fields.as_of_date || (aggregate && !groups.has("as_of_date")))) return;
+    for (const key of groups) {
+      if (!fields[key === "name" ? "household_name" : key]) return;
+    }
+    // Do not silently treat a subset of positions as the entire snapshot.
+    if (proof.count_unit && (proof.symbol || proof.account_id || [...groups].some(k => k !== "as_of_date"))) return;
+    if (aggregate && fields.quantity && !(fields.symbol || proof.symbol)) return;
+  }
+  return proof;
+}
+
+/** Date-qualified position history is never current portfolio evidence. */
 export function warehouseAccountScope(sql: string) {
-  if (/\bv_position_history\b/i.test(sql)) return "unproven";
+  if (/\bv_position_history\b/i.test(sql)) return warehouseProjection(sql)?.account_scope ?? "unproven";
   if (!/\bv_(?:accounts|positions)\b/i.test(sql)) return undefined;
   if ((sql.match(/\bselect\b/gi) ?? []).length !== 1) return "unproven";
   const parsed = parser.astify(sql, PARSE_OPTS);

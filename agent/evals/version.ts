@@ -22,7 +22,8 @@ export function sourceVersions() {
   // Shared scoring inputs belong in the evaluator identity even when their
   // implementation is also used by the agent.
   files.push("../../package-lock.json", "../src/lib/grounding.ts", "../src/lib/citations.ts",
-    "../src/lib/portfolio-arithmetic.ts", "../src/lib/thread-evidence.ts", "../src/advisor/document-excerpt.ts",
+    "../src/lib/claim-arithmetic.ts", "../src/lib/warehouse-evidence.ts",
+    "../src/advisor/queries.ts", "../src/advisor/sql-guard-pg.ts", "../src/lib/portfolio-arithmetic.ts", "../src/lib/thread-evidence.ts", "../src/advisor/document-excerpt.ts",
     "../src/lib/request-context.ts", "../src/config.ts");
   const agentFiles = [...sources(src), "../../package-lock.json", "../package.json"];
   return {
