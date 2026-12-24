@@ -73,7 +73,7 @@ function countedNoun(phrase: string): { noun: string; words: number } | null {
 
 export type Evidence = Map<string, Set<number>>;
 
-export type RejectionReason = "not_in_source" | "different_context" | "unmatched_wording";
+export type RejectionReason = "not_in_source" | "unconfirmed_context";
 
 export interface FinancialClaim {
   /** Explanatory only. No rejection category confers partial credit. */
@@ -122,7 +122,7 @@ type Token = Figure & { figure: string; index: number; scale?: number; conflict?
 // to those same sets for callers which accumulate multiple tool results.
 // Keep text adjacent to a quoted figure private to the verifier. A note can
 // describe an expense for someone other than the household's account owner.
-const documentContext = new WeakMap<Fact,string>();
+const documentContext = new WeakMap<Fact,{snippet:string; period?:string}>();
 // Diagnostic membership for untrusted projections. These values are
 // deliberately absent from sourceFacts and can never support a claim.
 const unprovedCells = new WeakMap<Set<number>, number[]>();
@@ -403,7 +403,10 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
               /^(?:snippet|preview|body|body_text|excerpt|note_text|email_body|description|title|subject|transcript)$/.test(key)) {
             const before = cell.slice(0,token.index).split(/[$%]/).at(-1)!.slice(-320);
             const after = cell.slice(token.index + token.figure.length).split(/[$%\n]/)[0]!.slice(0,100);
-            documentContext.set(fact,(before + " " + after).toLowerCase());
+            documentContext.set(fact,{
+              snippet:(before + " " + after).toLowerCase(),
+              period:amountPeriod(cell,token),
+            });
             if (typeof row.date === "string") fact.asOf = row.date.slice(0,10);
           }
           facts.push(fact);
@@ -1261,13 +1264,38 @@ function verifyMarketDifference(claim: FinancialClaim, evidence: Evidence, quest
   return true;
 }
 
+// Bind the rate unit to the exact currency token. In particular, a meeting
+// frequency elsewhere in the document (e.g. "annual review") is not a rate.
+const EXPENSE_TOPIC = "tuition|rent|residence|childcare|wedding|salary|fees?|mortgage|insurance|proceeds|taxes";
+const EXPENSE_WORDS = new RegExp("\\b(?:" + EXPENSE_TOPIC + ")\\b","gi");
+const RATE_ADJECTIVE = "(annual(?:ly)?|yearly|quarterly|monthly|weekly|daily)";
+const RATE_AFTER = new RegExp("^(?:(?:is|was|represents) (?:an? |the )?)?" + RATE_ADJECTIVE + "\\b(?!\\s+review)");
+const RATE_BEFORE = new RegExp("\\b" + RATE_ADJECTIVE + "\\b(?:\\s+(?:" + EXPENSE_TOPIC +
+  "|amount|costs?|payments?|and|plus|\\+)){0,4}(?:\\s+(?:is|are|of|at))?\\s*[:=(]?$");
+
+function amountPeriod(text:string, token:Token) {
+  if (token.kind !== "amount") return;
+  const clean = (s:string) => s.replace(CITATION_PATTERN,"").replace(/[*_\x60]/g,"").trim().toLowerCase();
+  const end = token.index + token.figure.length;
+  const right = clean(text.slice(end,end + 80)).replace(/^\(\s*/,"");
+  const left = clean(text.slice(Math.max(0,token.index-80),token.index));
+  const unit = right.match(/^(?:\/\s*|(?:per|each|every|an?)\s+)(?:(?:academic|calendar|fiscal|school)\s+)?([a-z]+)\b/)?.[1] ??
+    right.match(RATE_AFTER)?.[1] ?? left.match(RATE_BEFORE)?.[1];
+  if (!unit) return;
+  if (/^(?:year|yr|annum|annual|annually|yearly)$/.test(unit)) return "year";
+  if (/^(?:quarter|qtr|quarterly)$/.test(unit)) return "quarter";
+  if (/^(?:month|mo|mth|monthly)$/.test(unit)) return "month";
+  if (/^(?:week|wk|weekly)$/.test(unit)) return "week";
+  if (/^(?:day|daily)$/.test(unit)) return "day";
+}
+
 // A direct citation can substantiate an expense described in a communication.
 // It cannot stand in for portfolio, transaction, or account evidence.
-function documentSupports(fact:Fact, context:string, sentence:string) {
-  const snippet = documentContext.get(fact)!;
+function documentSupports(fact:Fact, context:string, sentence:string, token:Token) {
+  const {snippet,period} = documentContext.get(fact)!;
+  if (period && matchesValue(token,fact.value) && amountPeriod(sentence,token) !== period) return false;
   if (/\b(?:aum|assets under management|market value|cash balance|weight|drift|portfolio|allocation|cost basis|ytd|returns?|holdings?)\b/i.test(context)) return false;
-  const topics = /\b(?:tuition|rent|residence|childcare|wedding|salary|fees?|mortgage|insurance|proceeds|taxes)\b/gi;
-  const requested = (context.match(topics) ?? []).map(x=>x.toLowerCase());
+  const requested = (context.match(EXPENSE_WORDS) ?? []).map(x=>x.toLowerCase());
   if (requested.length && !requested.some(word=>snippet.split(/[^a-z]+/).includes(word))) return false;
   const person = sentence.match(/\b([A-Z][a-z'-]+)['\u2019]s\s+(?:\d{4}\s+)?(?:university\s+)?(?:tuition|rent|education|residence|wedding|childcare)\b/);
   if (person && ![snippet,fact.scope.client ?? ""].some(t=>t.toLowerCase().split(/[^a-z]+/).includes(person[1]!.toLowerCase()))) return false;
@@ -1395,7 +1423,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         const owners = new Set(citedIds.flatMap(id => {
           const amounts = evidence.get(id);
           return amounts ? sourceFacts(amounts).flatMap(fact => {
-            const snippet = documentContext.get(fact);
+            const snippet = documentContext.get(fact)?.snippet;
             const words = snippet?.split(/[^a-z-]+/) ?? [];
             return words.includes(name) && words.includes(expense) &&
               matchesValue(token,fact.value) ? [fact.scope.client ?? ""] : [];
@@ -1522,7 +1550,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         return ID_NOUNS[prefix]?.includes(unit);
       }) : [];
       const typed = local.filter(({ fact }) => fact.kind === kind &&
-        (!documentContext.has(fact) || documentSupports(fact,periodContext,sentence)) &&
+        (!documentContext.has(fact) || documentSupports(fact,periodContext,sentence,token)) &&
         (kind !== "count" || fact.unit === (needsDividendCount ? "transaction" : subtype ?? unit)) && fieldMatches(fact.field,fact.transactionType) && matchesPeriod(fact, periodContext));
       const scoped = unit === "transaction" || needsDividendCount ? typed.filter(({ fact }) =>
         /(?:^|[._])dividends?(?:[._]|$)/i.test(fact.field) === needsDividendCount
@@ -1569,7 +1597,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
   }
   for (const claim of claims) {
     if (claim.status === "unsupported" || claim.status === "insufficient_evidence") {
-      claim.rejectionReason = explainRejection(claim, positions.get(claim)!, evidence, scopes, userMessage);
+      claim.rejectionReason = explainRejection(claim, positions.get(claim)!, evidence);
     }
   }
   return claims;
@@ -1577,33 +1605,14 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
 
 // Only run after verification. A number being present can change the
 // explanation, never its status, provenance, or contribution to the gate.
-function explainRejection(claim:FinancialClaim, token:Token, evidence:Evidence, scopes:Scope[], question:string):RejectionReason {
-  const {sentence,kind} = claim;
+function explainRejection(claim:FinancialClaim, token:Token, evidence:Evidence):RejectionReason {
   const magnitude = {...token, value:Math.abs(token.value)};
-  const present = claim.citedIds.flatMap(id => {
+  const matches = (value:number) => matchesValue(magnitude, Math.abs(value));
+  const present = claim.citedIds.some(id => {
     const source = evidence.get(id);
-    return source ? sourceFacts(source).filter(f => matchesValue(magnitude,Math.abs(f.value))) : [];
+    return source && (sourceFacts(source).some(f => matches(f.value)) || unprovedCells.get(source)?.some(matches));
   });
-  if (!present.length) {
-    const unproved = claim.citedIds.some(id => {
-      const source = evidence.get(id);
-      return source && unprovedCells.get(source)?.some(value => matchesValue(magnitude, Math.abs(value)));
-    });
-    return unproved ? "unmatched_wording" : "not_in_source";
-  }
-  const {left,right} = localContext(sentence,token);
-  const scope = namedScope(sentence,token,scopes);
-  const incompatible = present.every(f => f.kind !== kind || Math.sign(f.value)!==Math.sign(token.value) ||
-    (kind==="count" && f.unit!==claim.unit) || (claim.currency && f.currency && claim.currency!==f.currency) ||
-    (Object.keys(scope) as (keyof Scope)[]).some(key=>scope[key]!==f.scope[key]) ||
-    (needsBook(sentence,question,scope,token) && !f.bookWide) || !matchesPeriod(f,left+" "+right));
-  if (incompatible || /(?:mismatch|conflicting_direction|missing_transaction_breakdown)/.test(claim.reason) &&
-      claim.reason !== "value_or_unit_mismatch") return "different_context";
-  if (/^ambiguous_/.test(claim.reason)) return "unmatched_wording";
-  const labelled = /\b(?:aum|assets under management|portfolio|policy|targets?|allocation|actual|equity|fixed income|weight|cash|drift|ytd|return|cost basis|gains?|loss|market value|contributions?|withdrawals?|dividends?|fees?|net (?:flows?|invested)|balance|holdings?|total)\b/i;
-  const inherited = inheritedMeasure(sentence,token,left+" "+right);
-  return scope.symbol || kind==="count" || inherited || labelled.test(left+" "+right) || sentence.includes("|")
-    ? "different_context" : "unmatched_wording";
+  return present ? "unconfirmed_context" : "not_in_source";
 }
 
 export function claimWarnings(claims: readonly FinancialClaim[]): GroundingWarning[] {

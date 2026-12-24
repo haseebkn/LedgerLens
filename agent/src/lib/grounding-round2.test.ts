@@ -35,21 +35,21 @@ describe("5 rejection diagnostics",()=>{
     }
     const line = "Net flows were $350 [computed_left], compared with $220 [computed_right].";
     expect(claimWarnings(verifyFinancialClaims(line.replace("$220","$200"),e))).toHaveLength(0);
-    expect(claimWarnings(verifyFinancialClaims(line,e))).toMatchObject([{reason:"different_context"}]);
+    expect(claimWarnings(verifyFinancialClaims(line,e))).toMatchObject([{reason:"unconfirmed_context"}]);
   });
   it("distinguishes present but unproven SQL cells from absent values",()=>{
     const unproven={...sql,verified_columns:undefined,account_scope:"unproven"};
-    for(const [value,reason] of [["13,956,140.29","unmatched_wording"],["10,000","not_in_source"]]){
+    for(const [value,reason] of [["13,956,140.29","unconfirmed_context"],["10,000","not_in_source"]]){
       expect(claimWarnings(check("Total AUM $"+value+" [computed_pgquery_all]",unproven))).toMatchObject([{reason}]);
     }
   });
   it.each([
     ["Total AUM is $911","not_in_source"],
-    ["Total AUM is $50,000","different_context"],
-    ["VTI — $106,580.32","different_context"],
-    ["Equity policy weight is 27.67%","different_context"],
-    ["Net worth adjustment is $231,727.71","unmatched_wording"],
-    ["$231,727.71","unmatched_wording"],
+    ["Total AUM is $50,000","unconfirmed_context"],
+    ["VTI — $106,580.32","unconfirmed_context"],
+    ["Equity policy weight is 27.67%","unconfirmed_context"],
+    ["Net worth adjustment is $231,727.71","unconfirmed_context"],
+    ["$231,727.71","unconfirmed_context"],
   ])("%s",(s,reason)=>{
     const claims=check(s+" [computed_review_test]");
     expect(claimWarnings(claims)).toMatchObject([{reason}]);
@@ -103,7 +103,7 @@ describe("6 structural context",()=>{
       paired("There's a task: Draft Maya's 2027 university tuition drawdown schedule ($28k/yr)", "There's a task: Draft Ann's 2027 university tuition drawdown schedule ($28k/yr)",source,id);
       paired("Draft Maya's 2027 university tuition drawdown schedule ($28k/yr)","Draft Maya's 2027 university tuition drawdown schedule ($29k/yr)",source,id);
       paired("Tuition + residence at $28,000/year for four years","Total AUM: $28,000",source,id);
-      paired("Maya's tuition will cost $28k","Sally's tuition will cost $28k",source,id);
+      paired("Maya's tuition will cost $28k a year","Sally's tuition will cost $28k a year",source,id);
     }
   });
   it("h both filter terms, including the direction of the cutoff, matter",()=>{
@@ -119,8 +119,8 @@ describe("6 structural context",()=>{
   });
   it("g prevents reassigning a quoted expense to a different purpose or instrument",()=>{
     const source = {row_id:"email_send",body:"Tuition will be $7,550 per academic year."};
-    paired("Tuition of $7,550", "Wedding expenses of $7,550",source,source.row_id);
-    paired("Tuition of $7,550", "MSFT weight of 15%",source,source.row_id);
+    paired("Tuition of $7,550 a year", "Wedding expenses of $7,550 a year",source,source.row_id);
+    paired("Tuition of $7,550 a year", "MSFT weight of 15%",source,source.row_id);
   });
   it("g links a beneficiary in an attributed estimate to the cited text",()=>{
     const source={row_id:"note_test",household_name:"Bob Jones",excerpt:"The cost of Mary's school has risen. Tuition is $26,000 per year."};

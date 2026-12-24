@@ -17,9 +17,8 @@ function Unverified({ parts, warnings }: { parts: MessagePart[]; warnings: Citat
   if (hits.length === 0) return null;
   const explanation = {
     uncited: "no source cited",
-    not_in_source: "not found or reproducible from the cited source",
-    different_context: "the cited source gives this figure in a different context",
-    unmatched_wording: "the figure appears in the source, but we could not match the wording",
+    not_in_source: "we couldn't find this figure in the cited source or work it out from it",
+    unconfirmed_context: "this figure is in the cited source, but we couldn't confirm it's described correctly",
   };
   const why = hits
     .map((w) => `${w.figure}: ${explanation[w.reason]}`)

@@ -105,7 +105,7 @@ export interface CitationWarningEvent extends TraceMeta {
   figure: string;
   kind: "amount" | "count" | "percentage" | "percentage_point" | "score";
   sentence: string;
-  reason: "uncited" | "not_in_source" | "different_context" | "unmatched_wording";
+  reason: "uncited" | "not_in_source" | "unconfirmed_context";
   citedIds: string[];
 }
 

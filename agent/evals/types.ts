@@ -211,9 +211,7 @@ export interface EvalRunMetadata {
 
 interface GroundingDiagnostics {
   notInSource?: number;
-  differentContext?: number;
-  unmatchedWording?: number;
-  meanGroundingWithoutUnmatched?: number;
+  unconfirmedContext?: number;
 }
 
 export interface CategoryStats extends GroundingDiagnostics {

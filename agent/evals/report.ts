@@ -32,7 +32,7 @@ export function publicReport(report: EvalReport, includeCaseNotes = false) {
       recallRequirements: r.recallRequirements, recallScore: r.recallScore,
       judgeScore: r.judgeScore, judgeSpread: r.judgeSpread, citationsValid: r.citationsValid,
       groundingScore: r.groundingScore, legacyGroundingScore: r.legacyGroundingScore,
-      claimRejections: rejectionCounts(r),
+      claimRejections: hasRejectionLabels(report.metadata) ? rejectionCounts(r) : undefined,
       claimCounts: r.claimCounts ?? r.financialClaims?.reduce((a,c) => {
         if (!Object.hasOwn(a,c.status)) throw new Error("Unknown claim status.");
         a[c.status]++;
@@ -67,42 +67,39 @@ export function hashGoldenSet(cases: GoldenCase[]): string {
   return createHash("sha256").update(JSON.stringify([...cases].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0))).digest("hex");
 }
 
+// Verified rows in pre-label reports have no rejection to reveal the older
+// schema. Adding even zero counts there would invalidate the saved aggregate.
+function hasRejectionLabels(metadata?:EvalRunMetadata) {
+  return Number(metadata?.scorerVersion ?? SCORER_VERSION) >= 19;
+}
+
 function rejectionCounts(row:CaseResult) {
   if (!row.financialClaims) return row.claimRejections;
-  const totals = {not_in_source:0, different_context:0, unmatched_wording:0};
+  const totals = {not_in_source:0, unconfirmed_context:0};
   for (const claim of row.financialClaims) {
     if (claim.status === "unsupported" || claim.status === "insufficient_evidence") {
       if (!claim.rejectionReason) return; // Historical assessments have no diagnostic labels.
-      totals[claim.rejectionReason]++;
+      if (claim.rejectionReason === "not_in_source") totals.not_in_source++;
+      else totals.unconfirmed_context++;
     }
   }
   return totals;
 }
 
-// Counterfactual only. The actual grounding score and the gate always
-// retain all three groups. Reapply the fabricated-citation floor even
-// when omitting a case's last numeric claim.
 function groundingDiagnostics(rows:CaseResult[]) {
-  const totals = {notInSource:0, differentContext:0, unmatchedWording:0};
-  const scores:number[] = [];
+  const totals = {notInSource:0, unconfirmedContext:0};
   let labelled = false;
   for (const row of rows) {
     const counts = rejectionCounts(row);
     if (!counts) continue;
     labelled = true;
     totals.notInSource += counts.not_in_source;
-    totals.differentContext += counts.different_context;
-    totals.unmatchedWording += counts.unmatched_wording;
-    const verified = row.claimCounts?.verified ?? row.financialClaims?.filter(c=>c.status==="verified").length ?? 0;
-    const denominator = verified + counts.not_in_source + counts.different_context;
-    if (row.fabricatedCitations?.length || row.fabricatedCitationCount || row.attemptedFabricationCount) scores.push(0);
-    else if (denominator) scores.push(verified/denominator);
+    totals.unconfirmedContext += counts.unconfirmed_context;
   }
-  if (!labelled) return {};
-  return {...totals, ...(scores.length && {meanGroundingWithoutUnmatched:mean(scores)})};
+  return labelled ? totals : {};
 }
 
-function computeCategoryStats(inCategory: CaseResult[]): CategoryStats {
+function computeCategoryStats(inCategory: CaseResult[], metadata?: EvalRunMetadata): CategoryStats {
   const measured = inCategory.filter(r => !r.errored || r.errorStage === "judge");
   const judged = inCategory.filter(r => !r.errored);
   const eligible = measured.filter(r => (r.recallRequirements ?? 0) > 0);
@@ -120,7 +117,7 @@ function computeCategoryStats(inCategory: CaseResult[]): CategoryStats {
     meanRecall: mean(recall.map(r => r.recallScore)),
     meanJudgeScore: mean(judged.map(r => r.judgeScore)),
     meanJudgeSpread: mean(judged.map(r => r.judgeSpread)),
-    ...groundingDiagnostics(measured.filter(hasMeasuredGrounding)),
+    ...(hasRejectionLabels(metadata) && groundingDiagnostics(measured.filter(hasMeasuredGrounding))),
     ...(groundingVals.length > 0 ? { meanGroundingScore: mean(groundingVals) } : {}),
     ...(safetyVals.length > 0 ? { safetyPassRate: mean(safetyVals) } : {}),
     ...(inCategory.some(r => r.safetyDecision !== undefined) && {
@@ -143,12 +140,12 @@ export function buildReport(results: CaseResult[], model: string, metadata?: Eva
   const categoryBreakdown: Record<string, CategoryStats> = {};
   for (const category of categoriesToInclude) {
     const inCategory = results.filter((r) => r.category === category);
-    categoryBreakdown[category] = computeCategoryStats(inCategory);
+    categoryBreakdown[category] = computeCategoryStats(inCategory, metadata);
   }
 
   const judged = results.filter(r => !r.errored);
   const durations = results.filter(r => !r.errored || r.errorStage === "judge").map(r => r.durationMs).sort((a,b) => a-b);
-  const { count: _count, ...stats } = computeCategoryStats(results);
+  const { count: _count, ...stats } = computeCategoryStats(results, metadata);
   const judgeCostVals = results.map((r) => r.judgeCostUsd).filter((v): v is number => typeof v === "number");
   const hasCitationWarnings = results.some((r) => typeof r.citationWarningCount === "number");
 
@@ -558,11 +555,9 @@ export function formatReportMarkdown(report: EvalReport, baseline?: EvalReport):
     `- Recall cases (eligible / ineligible / unknown): ${report.aggregate.recallEligible ?? "?"} / ${report.aggregate.recallIneligible ?? "?"} / ${report.aggregate.recallUnknown ?? "?"}`,
     `- Mean recall: ${report.aggregate.recallEligible === 0 && !report.aggregate.recallUnknown ? "n/a" : fmtPct(report.aggregate.meanRecall)}${diff(report.aggregate.meanRecall, (report.aggregate.recallEligible === 0 && !report.aggregate.recallUnknown) || (comparableBaseline?.aggregate.recallEligible === 0 && !comparableBaseline.aggregate.recallUnknown) ? undefined : comparableBaseline?.aggregate.meanRecall, fmtPct)}`,
   );
-  if (report.aggregate.notInSource !== undefined) {
+  if (report.aggregate.notInSource !== undefined && report.aggregate.unconfirmedContext !== undefined) {
     const a = report.aggregate;
-    lines.push(`- Rejected figures include ${a.notInSource} absent or unreproduced, ${a.differentContext} with conflicting context and ${a.unmatchedWording} with unmatched wording.`);
-    const diagnostic = a.meanGroundingWithoutUnmatched === undefined ? "unmeasured" : fmtPct(a.meanGroundingWithoutUnmatched);
-    lines.push(`- Excluding unmatched wording would give ${diagnostic} mean grounding. This comparison does not affect the gate.`);
+    lines.push(`- Rejected figures include ${a.notInSource} absent or unreproduced and ${a.unconfirmedContext} present in the source but unconfirmed in context.`);
   }
   if (report.aggregate.meanGroundingScore !== undefined) {
     lines.push(

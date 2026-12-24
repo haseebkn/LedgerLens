@@ -15,23 +15,24 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
-## Scorer 19
+## Scorer 20
 
-Each rejected figure retains the original technical reason and adds a diagnostic category in `rejectionReason`. A source-free figure also retains the `uncited` marker in the app. The other markers explain why the figure could not be verified.
+The verifier assigns a diagnostic label only after rejecting a financial claim. Neither label earns credit. The report has one grounding score and two rejection counts. The app keeps the separate `uncited` warning when a source citation is missing.
 
-| Category | Interpretation |
-|---|---|
-| `not_in_source` | The cited evidence lacks the number or the verifier cannot reproduce it. Missing citations belong here. |
-| `different_context` | The magnitude occurs, but the stated owner, period, account, sign, measure, unit or population conflicts. |
-| `unmatched_wording` | The magnitude occurs but the verifier cannot establish its meaning. This includes warehouse cells without a trusted projection. |
+| Private reason | Aggregate count | What the check established |
+|---|---|---|
+| `not_in_source` | `notInSource` | The verifier could neither find the magnitude in the cited evidence nor reproduce the calculation. This includes missing citations. |
+| `unconfirmed_context` | `unconfirmedContext` | A matching magnitude occurs in the cited material. The verifier could not confirm its use in this sentence. A wrong label or an unfamiliar description can both have this result. |
 
-These labels explain a decision already made. They are heuristic and never grant credit. The report shows a second mean excluding unmatched wording solely for sensitivity analysis. It recomputes each eligible answer's denominator, omits answers with no remaining observations and retains zeros for fabricated citations. Only the original mean affects the gate. Public reports have counts without the private wording.
+These counts replace the scorer 19 split between context conflicts and unmatched wording. The former sensitivity calculation that excluded the latter group has been removed. Public reports omit the private wording.
+
+When a task, note or email quotes a recurring amount, the answer must carry the same period. The check binds a time unit to that particular currency amount. For example, “per year” in the record and “/yr” in the answer agree. An omitted period or a monthly quote against a yearly record remains unverified. A reference to an annual review elsewhere in the record does not set the rate. Other source, owner and measure checks still apply.
 
 A book-wide total needs evidence of complete population coverage. The question supplies scope for unnamed claims, and an explicitly named household can have its own subtotal. A comparison of custodians may use a verified breakdown across the complete book. A count of a filtered search requires the filters in the claim. Relative review windows use the same local request date as the advisor, with month-end clipping.
 
 The checker resolves holding and account details within clauses, binds policy and actual allocation roles to list items and rounds midpoints away from zero at the displayed precision. A holding weight uses portfolio AUM unless a different supported denominator is stated. A combined portfolio weight requires the named securities and their market values from one review. Comparing net flows or grouped custodian totals requires attributable operands and a consistent direction. A drift is in points. An overall transaction count cannot stand in for a dividend count.
 
-A direct task, note or email citation can substantiate a quoted expense in its text. It cannot establish a portfolio balance. A validated proposal receipt can establish a count and kind of draft across turns. The proposed text cannot substantiate its own figures. Unsupported calculations and unclear matches remain unverified. See [validation and known gaps](round2-validation.md).
+A direct task, note or email citation can substantiate a quoted expense in its text. It cannot establish a portfolio balance. A validated proposal receipt can establish a count and kind of draft across turns. The proposed text cannot substantiate its own figures. Unsupported calculations and unclear matches remain unverified. See the [scorer 19 validation](round2-validation.md) and [scorer 20 validation](round3-validation.md).
 
 ## Financial claim extraction
 
