@@ -63,6 +63,76 @@ describe("warehouse aggregate provenance", () => {
     expect(result.restricted_population).toBeUndefined();
   });
 
+  // Written the way the same question can come back after a rejected sum.
+  const joined = " FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active'";
+  const households = "SELECT COUNT(DISTINCT h.household_id) AS n, ";
+  it.each([
+    households + "SUM(a.market_value) AS aum" + joined,
+    households + "COALESCE(SUM(a.market_value), 0) AS aum" + joined,
+    households + "ROUND(COALESCE(SUM(a.market_value), 0.00), 2) AS aum" + joined,
+    households + "SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON h.household_id = a.household_id WHERE a.status = 'active'",
+    households + "SUM(a.market_value) AS aum FROM v_accounts a LEFT JOIN v_households h ON h.household_id = a.household_id WHERE 'active' = a.status",
+    households + "ROUND(SUM(a.market_value), 2) AS aum FROM v_accounts a JOIN v_households h ON a.status = 'active' AND h.household_id = a.household_id",
+  ])("certifies the household count and active AUM in %s", async sql => {
+    const result = await query(sql, {n:"4", aum:"100"});
+    expect(result).toMatchObject({
+      account_scope:"active", count_unit:"household", combined_aum:true, verified_columns:{household_count:"n", total_aum:"aum"},
+    });
+    expect(result.restricted_population).toBeUndefined();
+  });
+
+  it("uses the column name Postgres returns when a total has no alias", async () => {
+    for (const [expression, name] of [["SUM(market_value)", "sum"], ["COALESCE(SUM(market_value), 0)", "coalesce"], ["ROUND(SUM(market_value), 2)", "round"]]) {
+      const result = await query("SELECT " + expression + active, {[name!]:"100"});
+      expect(result).toMatchObject({verified_columns:{total_aum:name}});
+    }
+  });
+
+  it("counts accounts through an outer join only when its empty rows are excluded", async () => {
+    const shape = {account_scope:"active", count_unit:"account", verified_columns:{account_count:"n", total_aum:"aum"}};
+    const row = {n:"5", aum:"100"};
+    expect(await query("SELECT COUNT(a.account_id) AS n, SUM(a.market_value) AS aum" + joined, row)).toMatchObject(shape);
+    expect(await query("SELECT COUNT(*) AS n, SUM(a.market_value) AS aum" + joined + " WHERE a.status = 'active'", row)).toMatchObject(shape);
+    // A household without an active account is one more row here, not one more account.
+    expect(await query("SELECT COUNT(*) AS n, SUM(a.market_value) AS aum" + joined, row)).toMatchObject({restricted_population:true});
+  });
+
+  it.each(["custodian IN ('West', 'East')", "a.custodian = 'West'"])("keeps named custodians whole with %s", async filter => {
+    const result = await query("SELECT custodian, SUM(market_value) AS aum, COUNT(*) AS n" + active + " AND " + filter +
+      " GROUP BY custodian ORDER BY aum DESC", {custodian:"West", aum:"100", n:"5"});
+    expect(result).toMatchObject({
+      account_scope:"active", grouped_by:"custodian", count_unit:"account", combined_aum:true,
+      verified_columns:{custodian:"custodian", total_aum:"aum", account_count:"n"},
+    });
+    expect(result.restricted_population).toBeUndefined();
+    const status = (claim: string) => verifyFinancialClaims(claim + " [" + result.result_id + "]",
+      extractEvidence(JSON.stringify(result))).map(c => c.status);
+    expect(status("West AUM is $100")).toEqual(["verified"]);
+    expect(status("West holds 5 active accounts")).toEqual(["verified"]);
+    // The filter leaves out other custodians, so its rows never describe the book.
+    for (const claim of ["Total book AUM is $100", "The book has 5 active accounts", "Total AUM is $100"]) {
+      expect(status(claim), claim).toHaveLength(1);
+      expect(status(claim), claim).not.toContain("verified");
+    }
+  });
+
+  it("certifies cash beside the total that already contains it", async () => {
+    const result = await query("SELECT COUNT(DISTINCT household_id) AS n, SUM(market_value) AS aum, SUM(cash_balance) AS cash" + active,
+      {n:"4", aum:"100.00", cash:"15.00"});
+    expect(result).toMatchObject({verified_columns:{household_count:"n", total_aum:"aum", total_cash_balance:"cash"}});
+    const status = (claim: string) => verifyFinancialClaims(claim + " [" + result.result_id + "]",
+      extractEvidence(JSON.stringify(result))).map(c => c.status);
+    expect(status("Total book AUM is $100.00")).toEqual(["verified"]);
+    expect(status("The total cash balance across the book is $15.00")).toEqual(["verified"]);
+    // Neither the overstated sum nor a swapped label may pass.
+    for (const claim of ["Total book AUM is $115.00", "Total book AUM is $15.00", "The total cash balance across the book is $100.00",
+      "Total AUM including cash is $115.00", "Total assets across the book are $115.00"]) {
+      expect(status(claim), claim).toHaveLength(1);
+      expect(status(claim), claim).not.toContain("verified");
+    }
+    expect(status("Total book AUM is $100.00 + $15.00 = $115.00").at(-1)).not.toBe("verified");
+  });
+
   it("does not turn a count of accounts into a count of households", async () => {
     const result = await query("SELECT COUNT(*) AS household_count, SUM(market_value) AS aum" + active, {household_count:"5",aum:"100"});
     expect(result).toMatchObject({count_unit:"account", verified_columns:{account_count:"household_count"}});
@@ -80,6 +150,33 @@ describe("warehouse aggregate provenance", () => {
     "SELECT SUM(market_value) AS aum" + active + " AND custodian = 'West'",
     "SELECT SUM(market_value) AS aum" + active + " GROUP BY account_type",
     "SELECT SUM(market_value) AS aum, SUM(cash_balance) AS aum" + active,
+    "SELECT custodian, SUM(cash_balance) AS aum" + active + " GROUP BY custodian",
+    // A filter on some custodians is complete only when each one has its own row.
+    "SELECT SUM(market_value) AS aum" + active + " AND custodian IN ('West', 'East')",
+    "SELECT SUM(market_value) AS aum" + active + " AND custodian IN ('West') GROUP BY account_type",
+    "SELECT custodian, SUM(market_value) AS aum" + active + " AND custodian NOT IN ('West') GROUP BY custodian",
+    "SELECT custodian, SUM(market_value) AS aum" + active + " AND custodian IN (SELECT custodian FROM v_accounts) GROUP BY custodian",
+    "SELECT custodian, SUM(market_value) AS aum" + active + " AND (custodian = 'West' OR market_value > 5) GROUP BY custodian",
+    // Rounding away cents or defaulting to an amount changes the total.
+    "SELECT ROUND(SUM(market_value)) AS aum" + active,
+    "SELECT ROUND(SUM(market_value), -3) AS aum" + active,
+    "SELECT ROUND(SUM(market_value), 1) AS aum" + active,
+    "SELECT COALESCE(SUM(market_value), 100) AS aum" + active,
+    "SELECT COALESCE(SUM(market_value), SUM(cash_balance)) AS aum" + active,
+    "SELECT COALESCE(MAX(market_value), 0) AS aum" + active,
+    "SELECT COALESCE(SUM(market_value) FILTER (WHERE custodian = 'West'), 0) AS aum" + active,
+    "SELECT ABS(SUM(market_value)) AS aum" + active,
+    // The status in ON limits only the joined side, and never the first table.
+    "SELECT SUM(a.market_value) AS aum FROM v_accounts a LEFT JOIN v_households h ON h.household_id = a.household_id AND a.status = 'active'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'closed'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id OR a.status = 'active'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON a.status = 'active'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h RIGHT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active' AND a.custodian = 'West'",
+    "SELECT SUM(a.market_value) AS aum FROM v_households h JOIN v_accounts a ON a.household_id = a.household_id AND a.status = 'active'",
+    "SELECT a.custodian, SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active' GROUP BY a.custodian",
+    "SELECT SUM(a.market_value) AS aum FROM v_accounts a LEFT JOIN v_positions p ON p.account_id = a.account_id WHERE a.status = 'active'",
     "SELECT SUM(market_value) AS aum FROM v_transactions",
     "SELECT SUM(market_value) AS aum FROM v_accounts",
   ])("does not certify an ambiguous or mislabeled total in %s", async sql => {

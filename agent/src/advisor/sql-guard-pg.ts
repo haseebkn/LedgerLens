@@ -1,4 +1,6 @@
 import pkg from "node-sql-parser";
+import { countsAssetsTwice } from "./double-count.js";
+import { columnName, isNode, items, label, outputName, type AstNode } from "./sql-ast.js";
 const { Parser } = pkg;
 
 /**
@@ -25,6 +27,11 @@ export const ALLOWED_ADVISOR_VIEWS = new Set([
 const BANNED_PG_PATTERN =
   /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_sleep|dblink|lo_import|lo_export|copy|set_config|current_setting|pg_catalog|information_schema)\w*/i;
 
+const DOUBLE_COUNT_REASON =
+  "This adds the same money twice. An account's market_value already includes its cash_balance and its positions. " +
+  "For AUM or account value use market_value from v_accounts on its own, for example SUM(market_value) with " +
+  "status = 'active'. If cash is also needed, return cash_balance in a separate column.";
+
 const DEFAULT_ROW_LIMIT = 200;
 const MAX_ROW_LIMIT = 1000;
 
@@ -32,11 +39,6 @@ export interface PgGuardResult {
   ok: boolean;
   sql?: string;
   reason?: string;
-}
-
-type AstNode = Record<string, unknown>;
-function isNode(value: unknown): value is AstNode {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function blankStringLiterals(sql: string): string {
@@ -170,16 +172,14 @@ export function guardPgSql(sqlInput: string, probeNextRow = false): PgGuardResul
     };
   }
 
+  // This is the one rule about meaning rather than access. The sum below runs
+  // without an error and returns a wrong total that looks properly sourced.
+  if (countsAssetsTwice(stmt as unknown as AstNode)) {
+    return { ok: false, reason: DOUBLE_COUNT_REASON };
+  }
+
   const finalSql = hasExplicitLimit(stmt as unknown as AstNode) ? sql : `${sql}\nLIMIT ${DEFAULT_ROW_LIMIT + Number(probeNextRow)}`;
   return { ok: true, sql: finalSql };
-}
-
-function columnName(node: unknown): string | undefined {
-  if (!isNode(node) || node.type !== "column_ref") return undefined;
-  const column = node.column;
-  if (typeof column === "string") return column.toLowerCase();
-  if (isNode(column) && isNode(column.expr) && typeof column.expr.value === "string") return column.expr.value.toLowerCase();
-  return undefined;
 }
 
 /** `as_of_date = <value>` inside an AND-only WHERE clause; OR, ranges and column-to-column tests do not count. */
@@ -281,19 +281,61 @@ export interface WarehouseProjection {
   account_id?: string;
 }
 
+/** The column and text of `column = 'text'`, written in either order. */
+function textTest(node: AstNode): [string, string] | undefined {
+  if (node.operator !== "=") return;
+  const [col, value] = columnName(node.left) ? [node.left, node.right] : [node.right, node.left];
+  const key = columnName(col);
+  if (key && isNode(value) && value.type === "single_quote_string" && typeof value.value === "string") return [key, value.value];
+}
+
+interface HouseholdJoin {
+  /** The ON clause itself keeps only active accounts. */
+  active?: boolean;
+  /** A household with no such account still returns a row of nulls. */
+  unmatched?: boolean;
+}
+
 // A many-to-one join to the household primary key is safe. Even an inner
 // join to positions can multiply each account's value once per holding.
-function safeHouseholdJoin(from: AstNode[], base: AstNode): boolean {
-  if (from.length === 1) return true;
+function householdJoin(from: AstNode[], base: AstNode): HouseholdJoin | undefined {
+  if (from.length === 1) return {};
   const household = from.find(ref => String(ref.table).toLowerCase() === "v_households");
   const join = from[1];
-  if (!household || from.length !== 2 || join?.join !== "INNER JOIN" ||
-      !isNode(join.on) || join.on.operator !== "=") return false;
-  const {left, right} = join.on;
-  if (!isNode(left) || !isNode(right) || columnName(left) !== "household_id" ||
-      columnName(right) !== "household_id") return false;
-  const owners = [left.table, right.table];
-  return owners.includes(base.as ?? base.table) && owners.includes(household.as ?? household.table);
+  if (!household || from.length !== 2 || !join) return;
+  const accounts = String(base.table).toLowerCase() === "v_accounts";
+  const left = accounts && join.join === "LEFT JOIN";
+  if (join.join !== "INNER JOIN" && !left) return;
+  let keys = 0;
+  let active = false;
+  function conditions(node: unknown): boolean {
+    if (!isNode(node)) return false;
+    if (node.operator === "AND") return conditions(node.left) && conditions(node.right);
+    const [column, text] = textTest(node) ?? [];
+    if (accounts && column === "status" && text === "active") return active = true;
+    const sides = [node.left, node.right];
+    if (node.operator !== "=" || !sides.every(side => columnName(side) === "household_id")) return false;
+    const owners = sides.map(side => (side as AstNode).table);
+    keys++;
+    return owners.includes(base.as ?? base.table) && owners.includes(household!.as ?? household!.table);
+  }
+  if (!conditions(join.on) || keys !== 1) return;
+  // A LEFT JOIN keeps every row of its first table, whatever ON requires.
+  if (left && active && join !== base) return;
+  return { active, unmatched: left && join === base };
+}
+
+/** Money columns are NUMERIC(14,2) and add up exactly, so a zero default or
+ * rounding to cents returns the sum itself. Coarser rounding does not. */
+function exactSum(expression: unknown): AstNode | undefined {
+  if (!isNode(expression)) return;
+  if (expression.type === "aggr_func") return expression.name === "SUM" ? expression : undefined;
+  if (expression.type !== "function" || !isNode(expression.args)) return;
+  const [value, option, ...rest] = items(expression.args.value);
+  if (rest.length || !isNode(option) || option.type !== "number") return;
+  const wrapper = label(expression.name);
+  const exact = wrapper === "coalesce" ? Number(option.value) === 0 : wrapper === "round" && Number(option.value) >= 2;
+  return exact ? exactSum(value) : undefined;
 }
 
 const DATE_LITERAL = /^\d{4}-\d{2}-\d{2}$/;
@@ -342,7 +384,8 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
       (isNode(stmt.distinct) && stmt.distinct.type)) return;
   const from = stmt.from as AstNode[];
   const base = from.find(ref => /^v_(accounts|position_history)$/i.test(String(ref.table)));
-  if (!base || !safeHouseholdJoin(from, base)) return;
+  const join = base && householdJoin(from, base);
+  if (!join) return;
   const historical = String(base.table).toLowerCase() === "v_position_history";
   const fields: Record<string, string> = {};
   const proof: WarehouseProjection = {
@@ -350,6 +393,7 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
   };
 
   let active = false;
+  let someCustodians = false;
   function filters(node: unknown): boolean {
     if (!isNode(node) || node.type !== "binary_expr") return false;
     if (node.operator === "AND") return filters(node.left) && filters(node.right);
@@ -367,9 +411,13 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
       }
       return ["<", ">", "<=", ">="].includes(String(node.operator)) && !!snapshotDate(value);
     }
-    if (node.operator !== "=" || value.type !== "single_quote_string" || typeof value.value !== "string") return false;
-    const literal = value.value;
+    if (!historical && key === "custodian" && node.operator === "IN" && value.type === "expr_list") {
+      return someCustodians = items(value.value).every(name => isNode(name) && name.type === "single_quote_string");
+    }
+    const literal = textTest(node)?.[1];
+    if (literal === undefined) return false;
     if (key === "status" && !historical && literal === "active") active = true;
+    else if (key === "custodian" && !historical) someCustodians = true;
     else if (key === "household_id" && !proof.population_household_id && /^hh_[\w-]+$/.test(literal))
       proof.population_household_id = literal;
     else if (historical && key === "symbol" && !proof.symbol && /^[\w.-]+$/.test(literal)) proof.symbol = literal;
@@ -377,7 +425,9 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
     else return false;
     return true;
   }
-  if ((stmt.where && !filters(stmt.where)) || (!historical && !active)) return;
+  if ((stmt.where && !filters(stmt.where)) || (!historical && !active && !join.active)) return;
+  // Only WHERE removes the empty row of a household without an active account.
+  const emptyRows = join.unmatched && !active;
 
   const selected = stmt.columns as AstNode[];
   const group = isNode(stmt.groupby) ? stmt.groupby.columns : stmt.groupby ?? [];
@@ -389,14 +439,17 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
     if (!key || (historical ? !/^(as_of_date|household_id|account_id|symbol|name)$/.test(key) : key !== "custodian")) return;
     groups.add(key);
   }
+  // Each named custodian's own row is complete. Without the grouping, the
+  // same filter would leave one partial total that reads like the whole book.
+  if (groups.has("custodian") ? emptyRows : someCustodians) return;
 
   const aliases = new Set<string>();
   let aggregate = false;
   for (const item of selected) {
-    const expr = uncastCount(item.expr);
+    const expr = !historical && exactSum(item.expr) || uncastCount(item.expr);
     if (!isNode(expr)) return;
     const direct = columnName(expr);
-    const alias = String(item.as ?? direct ?? expr.name).toLowerCase();
+    const alias = String(item.as ?? outputName(item.expr)).toLowerCase();
     // Postgres truncates identifiers at 63 bytes. Never certify a collision.
     if (!/^[a-z_]\w{0,62}$/.test(alias) || aliases.has(alias)) return;
     aliases.add(alias);
@@ -410,11 +463,13 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
       aggregate = true;
       const operand = columnName(expr.args.expr);
       if (expr.name === "SUM" && !expr.args.distinct && operand) {
-        if (historical ? !/^(market_value|cost_basis|quantity)$/.test(operand) : operand !== "market_value") return;
-        key = historical ? operand : "total_aum";
+        if (historical ? !/^(market_value|cost_basis|quantity)$/.test(operand) : !/^(market_value|cash_balance)$/.test(operand)) return;
+        key = historical ? operand : operand === "cash_balance" ? "total_cash_balance" : "total_aum";
       } else if (expr.name === "COUNT" && !proof.count_unit) {
-        if (isNode(expr.args.expr) && expr.args.expr.type === "star") proof.count_unit = historical ? "position" : "account";
-        else if (!historical && expr.args.distinct && operand === "household_id") proof.count_unit = "household";
+        if (isNode(expr.args.expr) && expr.args.expr.type === "star") {
+          if (emptyRows) return;
+          proof.count_unit = historical ? "position" : "account";
+        } else if (!historical && expr.args.distinct && operand === "household_id") proof.count_unit = "household";
         else if (!historical && operand === "account_id") proof.count_unit = "account";
         else return;
         key = proof.count_unit + "_count";
@@ -425,6 +480,8 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
   }
   if (!historical) {
     if (!aggregate || groups.has("custodian") !== !!fields.custodian) return;
+    // Cash is certified beside the total that contains it, never as a total.
+    if (fields.total_cash_balance && !fields.total_aum) return;
     if (fields.custodian) proof.grouped_by = "custodian";
     if (fields.total_aum && proof.count_unit) proof.combined_aum = true;
   } else {

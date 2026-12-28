@@ -1,6 +1,6 @@
 # Phase 8 advisor evaluation rules
 
-For scorer 20 see [judge and fixed rules](phase8.md), [financial checks](financial-reliability.md#scorer-20) and [offline validation](round3-validation.md). No question or rubric changed for scorer 20. See [the previous safety and case changes](round2-safety.md) for scorer 19. The comparison below records scorer 18.
+For scorer 22 see [judge and fixed rules](phase8.md), [financial checks](financial-reliability.md#scorer-22) and [offline validation](scorer22-validation.md). For scorer 20 see [its financial checks](financial-reliability.md#scorer-20) and [offline validation](round3-validation.md). No question or rubric changed for either. See [the previous safety and case changes](round2-safety.md) for scorer 19. The comparison below records scorer 18.
 
 Scorer 18 changes the evaluation of protected notes, approval requests, follow-up citations and cross-advisor lookups. The comparison below uses commit `7851347`. The same 95 development questions remain in scope. Eighteen case definitions changed. No gate threshold changed.
 

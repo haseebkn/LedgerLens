@@ -364,7 +364,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
           if (key === "rows" && fact.kind === "count" && fact.unit !== "share" &&
               (partial || (row.contains_count && (!unit || fact.unit !== unit)))) continue;
           if (key === "rows" && row.contains_count && fact.kind === "amount" &&
-              !(row.verified_columns && (row.account_scope === "historical" || row.combined_aum && fact.field.endsWith(".total_aum")))) continue;
+              !(row.verified_columns && (row.account_scope === "historical" || row.combined_aum && /\.total_(?:aum|cash_balance)$/.test(fact.field)))) continue;
           if (grouped && fact.kind === "amount" && row.grouped_by) fact.grouped = true;
           if (grouped && fact.kind === "count" && fact.unit !== "share") fact.grouped = true;
           facts.push(fact);
@@ -611,7 +611,7 @@ function* claimsWithSources(text: string) {
     const kind = blockType(lines[start]!);
     let end = start + 1;
     let sources: string[] = [];
-    let listMeasure = "";
+    let listMeasure = "", heading = "";
     if (kind) {
       while (end < lines.length && blockType(lines[end]!) === kind) end++;
       let next = end;
@@ -620,7 +620,7 @@ function* claimsWithSources(text: string) {
       if (/^(?:All figures per\s+)?(?:\[[\w,; -]+\]\s*)+[.]?$/i.test(footer)) sources = idsIn(footer);
       let before = start - 1;
       while (before >= 0 && !lines[before]!.trim()) before--;
-      const heading = lines[before]?.trim() ?? "";
+      heading = lines[before]?.trim() ?? "";
       if (kind === "list" && /^(?:account )?cash balances?(?:, excluding cash[- ]equivalent securities)?\s*:$/i.test(heading.replace(/[*#]/g,"").trim())) {
         listMeasure = "cash balance";
       }
@@ -641,7 +641,7 @@ function* claimsWithSources(text: string) {
             listed.push(...ids);
           }
         }
-        yield { sentence, listed, listMeasure, headers: kind === "table" && lines[start+1]?.match(/^\s*\|\s*:?-{2,}/) ? lines[start]!.split("|") : [], citedIds: inline.length ? inline : sources };
+        yield { sentence, listed, listMeasure, heading, headers: kind === "table" && lines[start+1]?.match(/^\s*\|\s*:?-{2,}/) ? lines[start]!.split("|") : [], citedIds: inline.length ? inline : sources };
       }
     }
     start = end;
@@ -758,11 +758,65 @@ function qualifiedPrefix(before: string, last: string) {
   return start < parts.length ? parts.slice(start).join(",") + "," + last : last;
 }
 
+// "Market value $150 with cash balance $40" gives one record two measures. Each
+// label names the figure it touches. Reading the neighbour's label instead both
+// rejects a correct cash balance and accepts a market value stated as cash.
+const ASSET_LABEL = "equity|equities|fixed[ -]income|cash";
+const AMOUNT_LABEL = "cost basis|(?:market|holding|account|portfolio) value|aum|assets under management|worth|cash balances?|" + ASSET_LABEL +
+  "|gains?|loss(?:es)?|dividends?|fees?|contributions?|withdrawals?|(?:cash )?(?:in|out)?flows?";
+const ROUGHLY = "\\s*(?:about|approximately|around|nearly|roughly|~)?\\s*";
+const labelled = (labels: string) => {
+  const name = "\\b(?:(?:an?|the|its|their|total|current|overall|combined|account|portfolio|household|unrealized|net|external|actual|target|policy)\\s+){0,4}" +
+    "(?:" + labels + ")(?:\\s+(?:weight|allocation|target|policy))?";
+  return {
+    before: new RegExp(name + "\\s*(?:of|is|was|at|totall?ing|[:=\u2013\u2014-])?" + ROUGHLY + "$", "i"),
+    after: new RegExp("^\\s*\\(?(?:of (?:it|that|this|which)\\s+)?(?:(?:is|are|was|were)\\s+)?(?:(?:held|kept|sitting)\\s+)?(?:(?:in|of|as)\\s+)?" + name + "\\b", "i"),
+  };
+};
+const OWN_LABEL = { amount: labelled(AMOUNT_LABEL), percentage: labelled(ASSET_LABEL), percentage_point: labelled(ASSET_LABEL) };
+// Cash is part of a market value. "Including fees" would alter what is measured.
+const JOINER = new RegExp("(?:[(\u2013\u2014]|\\s-|\\b(?:with|on|over|within|alongside|while|of which)\\b)" + ROUGHLY + "$", "i");
+const INCLUDING = new RegExp("\\binclud(?:es|ing)\\b" + ROUGHLY + "$", "i");
+const listed = (joint: string, label: string) => JOINER.test(joint) || INCLUDING.test(joint) && /\bcash\b/i.test(label);
+const words = (text: string) => text.replace(CITATION_PATTERN, "").replace(/\s+/g, " ");
+
+/** The words around a figure, without a label that touches the figure beside it.
+ * Only a plain list settles which label is whose ("with", not "after" or
+ * "excluding"). Otherwise the caller requires both readings to agree. */
+function ownMeasure(kind: Token["kind"], left: string, right: string) {
+  if (kind === "count" || kind === "score") return;
+  const label = OWN_LABEL[kind];
+  // Only the text up to the neighbouring figure matters.
+  const before = words(left).slice(-240), after = words(right).slice(0, 240);
+  // A label straight after a figure is that figure's own: "$40 cash - $150 market value".
+  const attached = (gap: string) => {
+    const match = label.before.exec(gap);
+    return match && gap.slice(0, match.index).trim() ? match : null;
+  };
+  const prior = [...financialFigures(before)].reduce((end, t) => Math.max(end, t.index + t.figure.length), 0);
+  const next = [...financialFigures(after)].reduce((start, t) => Math.min(start, t.index), Infinity);
+  const own = { left, right, plain: true };
+  const theirs = next < Infinity ? attached(after.slice(0, next)) : null;
+  if (theirs) {
+    own.right = after.slice(0, theirs.index);
+    own.plain = listed(own.right, theirs[0]);
+  }
+  const between = before.slice(prior);
+  const prefix = prior ? attached(between) : null;
+  const mine = prefix ?? (prior ? label.after.exec(theirs ? own.right : after) : null);
+  if (mine) {
+    own.left = prefix?.[0] ?? "";
+    own.plain &&= listed(between.slice(0, prefix?.index), mine[0]);
+  }
+  return mine || theirs ? own : undefined;
+}
+
 // Only carry a metric over a coordinated comparison. A new label overrides
 // the old one, and dates and citations never travel with a metric.
 const FLOW_LABEL = /\b(?:net (?:cash )?(?:(?:in|out)?flows?|invested|investment)|contributions?|withdrawals?|dividends?|fees?|cash balances?|market value|worth|aum|ytd returns?)\b/gi;
-function inheritedMeasure(sentence: string, token: Token, context: string) {
-  if (token.kind === "count" || context.match(FLOW_LABEL)) return "";
+function inheritedMeasure(sentence: string, token: Token, left: string, right: string) {
+  if (token.kind === "count" || (left + " " + right).match(FLOW_LABEL)) return "";
+  if (token.kind !== "score" && (OWN_LABEL[token.kind].before.test(words(left)) || OWN_LABEL[token.kind].after.test(words(right)))) return "";
   const prefix = sentence.slice(0, token.index).split(/[|;]/).at(-1)!;
   const previous = [...financialFigures(prefix)].filter(t => t.kind === token.kind).at(-1);
   if (!previous || !/\b(?:and|but|versus|vs|against|compared (?:to|with))\b/i.test(prefix.slice(previous.index))) return "";
@@ -996,6 +1050,22 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
   return () => true;
 }
 
+// "Harbour Clearing: $150 across 3 active accounts" states that custodian's AUM,
+// as a ticker with a bare amount states its market value. Any other word leaves
+// the measure unstated, and so does another measure in the sentence or heading.
+const OTHER_MEASURE = /\b(?:cash|equity|equities|fixed income|basis|gains?|loss(?:es)?|dividends?|fees?|contributions?|withdrawals?|flows?|returns?|average|per account)\b/i;
+function bareCustodian(sentence: string, token: Token, left: string, right: string, scope: Scope) {
+  if (token.kind !== "amount" || !scope.custodian || scope.account || scope.accountType || scope.symbol ||
+      OTHER_MEASURE.test(sentence.replace(CITATION_PATTERN, ""))) return false;
+  const name = scope.custodian.toLowerCase();
+  const plain = (text: string) => text.toLowerCase().replace(CITATION_PATTERN, " ").replaceAll(name, " @ ")
+    .replaceAll(name.replace(/\s+(?:clearing|custody)$/, ""), " @ ").replace(/['\u2019]s\b/g, " ");
+  const before = plain(left).split(/\$[\d,.]+/).at(-1)!, after = plain(right).split(/[$[;|]|\s[\u2013\u2014-]\s/)[0]!;
+  return (before + after).includes("@") &&
+    before.split(/[^a-z\d@]+/).every(w => /^(?:|@|is|has|holds?|held|holding|with|at|of|about|approximately|roughly|total|aum|leads|trails|ahead|close|behind|more|than)$/.test(w)) &&
+    after.split(/[^a-z\d@]+/).every(w => /^(?:|@|\d+|at|for|across|in|total|aum|active|accounts?)$/.test(w));
+}
+
 // Detect explicit subjects even when no tool looked that person up. Compare
 // complete name spans before allowing a unique short form ("Ivy", "Dales").
 function explicitOwner(local: string, scopes: Scope[]): string | undefined {
@@ -1032,6 +1102,8 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
   return undefined;
 }
 
+const VERSUS = /^\W*(?:vs|versus|compared (?:to|with)|against)\W+\$/i;
+
 // Known names are used only to narrow the cited evidence. They cannot provide
 // a number, grant access to an uncited source, or substitute for a citation.
 function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
@@ -1049,7 +1121,7 @@ function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
   const segment = bracket ? clean.slice(0,open).split(boundary).at(-1)! + clean.slice(open) : qualifiedPrefix(clean,last);
   // Markdown rows carry their entity keys in separate cells.
   const suffix = masked.slice(index + figure.length);
-  const detail = suffix.search(/\bacross\s+(?:[\w-]+\s+)?(?:custodians|accounts)\b/i);
+  const detail = suffix.search(/\bacross\s+(?:[\w-]+\s+)?(?:active\s+)?(?:custodians|accounts)\b/i);
   const local = /^\s*\|/.test(masked) ? masked : " ".repeat(prefix.length - segment.length) + segment + figure
     + (detail < 0 ? suffix : suffix.slice(0,detail)).split(boundary)[0]!.split(/\(\s*(?=[a-z]+:?\s+\$)|\$/i)[0]!;
   const text = local
@@ -1073,13 +1145,17 @@ function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
       if (key === "accountType") continue; // parsed above without following breakdowns
       if (key === "custodian" && (token.unit === "custodian" ||
           /\bacross\b/i.test(sentence.slice(index + figure.length).split(/[;|]/)[0]!) &&
-          !/\bacross\s+\d+\s+accounts?\b/i.test(sentence.slice(index + figure.length)))) continue;
+          !/\bacross\s+\d+\s+(?:active\s+)?accounts?\b/i.test(sentence.slice(index + figure.length)))) continue;
       if (key === "symbol" && token.kind === "count" && token.unit !== "share") continue;
       const name = scope[key]?.toLowerCase();
       if (!name || name.length < 2) continue;
       const label = key === "custodian" ? name.replace(/\s+(?:clearing|custody)$/i, "") : name;
       const start = text.lastIndexOf(label);
       const tail = text.slice(start + label.length);
+      // In "A holds more ($7) than B ($5)" and "A holds more than B: $7 vs. $5", the $7 is A's.
+      if (key === "custodian" && /\b(?:than|ahead of|behind|leads?|trails?)\s+(?:the\s+)?[*_]*$/.test(text.slice(0,start)) &&
+          (start > index || VERSUS.test(suffix) || /^(?:\s+(?:clearing|custody))?[*_]*\s*(?:[:,\u2013\u2014-]|with\b)\W*(?:(?:at|with|holding|about|approximately|roughly)\W+)*$/
+            .test(text.slice(start + label.length,index)))) continue;
       if (start < 0 || /\w/.test(text[start - 1] ?? "") || (/^\w/.test(tail) && !(key === "client" && /^(?:s|es)\b/.test(tail)))) continue;
       const distance = start <= index ? index - start - label.length : start - index - figure.length;
       if (distance < (distances.get(key) ?? Infinity)) {
@@ -1087,6 +1163,12 @@ function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
         distances.set(key, distance);
       }
     }
+  }
+  // The second figure of that pair has no name beside it. It is B's.
+  if (token.kind === "amount" && !selected.custodian) {
+    const object = /\bthan\s+(?:the\s+)?([^$;|]*)\$[\d,.]+\W*(?:vs|versus|compared (?:to|with)|against)\W*$/i.exec(prefix.slice(-240))?.[1]?.replace(/^[*_]+/,"").toLowerCase();
+    const named = object && scopes.find(s => s.custodian && object.startsWith(s.custodian.toLowerCase()));
+    if (named) selected.custodian = named.custodian;
   }
   // A named institution can include an account word ("Shore Trust").
   // Mask only that matched phrase. Keep independent qualifiers on either side.
@@ -1215,6 +1297,9 @@ function reviewCutoff(text:string, asOf?:string) {
   if (Number.isFinite(date.getTime())) return date.toISOString().slice(0,10);
 }
 
+// "6 months prior to today, 2026-11-30" states the request date, not another cutoff.
+const TODAY = /\btoday(?:['\u2019]s date)?\s*(?:is\b|[,:(])?\s*(\d{4}-\d{2}-\d{2})\b/gi;
+
 function matchesClientFilters(filters: Record<string,unknown>, text: string, asOf?:string) {
   for (const [key,value] of Object.entries(filters)) {
     if (value == null) continue;
@@ -1224,7 +1309,7 @@ function matchesClientFilters(filters: Record<string,unknown>, text: string, asO
         && /\b(?:hold|holding|own|with|holders)\b/i.test(text)) continue;
     if (key==="last_review_before") {
       const normalized = text.replace(CITATION_PATTERN,"").replace(/[*_]/g,"");
-      const dates = normalized.replace(/\btoday (?:is )?\d{4}-\d{2}-\d{2}/gi,"").match(/\b\d{4}-\d{2}-\d{2}\b/g);
+      const dates = normalized.replace(TODAY,(stated,day) => !asOf || day === asOf ? "" : stated).match(/\b\d{4}-\d{2}-\d{2}\b/g);
       if (!dates && reviewCutoff(normalized,asOf) === value) continue;
       if (!dates && /\b(?:overdue|stale)\b/i.test(normalized)) continue;
       if (dates?.length === 1 && dates[0] === value &&
@@ -1330,7 +1415,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
     const source = factsBySource.get(amounts);
     return source ? [source.scope, ...source.facts.map(f => f.scope)] : [];
   }))];
-  for (const { sentence, listed, listMeasure, headers, citedIds: lineSources } of claimsWithSources(answerText)) {
+  for (const { sentence, listed, listMeasure, heading, headers, citedIds: lineSources } of claimsWithSources(answerText)) {
     const figures = [...tokens(sentence)].sort((a,b)=>a.index-b.index);
     const operator = figures.length === 3 && figures[0]!.kind === "amount" && figures[1]!.kind === "amount" &&
       /^\s*=\s*$/.test(sentence.slice(figures[1]!.index + figures[1]!.figure.length,figures[2]!.index))
@@ -1360,7 +1445,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         ? (/\btotal\b/i.test(context.left) ? "total " : "") + listMeasure : "";
       const qualifier = [listLabel, dateColumn < 0 ? "" : cells[dateColumn], rowLabel,
         allocationColumn ? assets[0] : "", portfolioColumn ? "portfolio market value" : ""].join(" ");
-      const inherited = operand ? "" : inheritedMeasure(sentence, raw, context.left + " " + context.right);
+      const inherited = operand ? "" : inheritedMeasure(sentence, raw, context.left, context.right);
       const left = operand ? operand + " net flows" : [qualifier, column.replace(/\((target|policy)\)/gi,"$1"), inherited,
         listMeasure ? context.left.replace(/^\s*[-*+]\s+/, "") : context.left].join(" ");
       const right = operand ? "" : context.right;
@@ -1371,8 +1456,9 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         const values = evidence.get(id);
         return values && sourceFacts(values).some(fact => fact.transactionType !== undefined);
       });
+      const own = operand ? undefined : ownMeasure(raw.kind, left, right);
       const token = /\bcontributions and withdrawals together\b[^$]*$/i.test(sentence.slice(0,raw.index))
-        ? raw : applyDirection(raw, left, right, trades);
+        ? raw : own?.plain ? applyDirection(raw, own.left, own.right, trades) : applyDirection(raw, left, right, trades);
       const { figure, kind, value, unit, currency } = token;
       const claim: FinancialClaim = {
         figure, kind, value, unit, currency, sentence, citedIds, sourceIds: [],
@@ -1445,7 +1531,10 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         (Object.keys(scope) as (keyof Scope)[]).every(k => k === "client" || scope[k] === candidate[k]);
       const requireBook = needsBook(sentence,userMessage,scope,token);
       if (!requireBook && verifyMarketDifference(claim, evidence, userMessage)) continue;
-      const semantic = fieldFilter(token, left, right, sentence, scope);
+      const read = fieldFilter(token, left, right, sentence, scope);
+      const alone = own && fieldFilter(token, own.left, own.right, sentence, scope);
+      const semantic = !operand && bareCustodian(heading + " " + sentence, raw, left, right, scope) ? (field:string) => field.endsWith(".total_aum")
+        : !alone ? read : own.plain ? alone : (field:string,type?:string) => read(field,type) && alone(field,type);
       const measure = tableMeasure(headers,sentence,column,token);
       const taskStatus = unit === "task" ? figure.toLowerCase()
         .match(/\b(open|completed|closed|cancelled|canceled|pending)\b/)?.[1]?.replace("canceled","cancelled") : undefined;
@@ -1459,7 +1548,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       // Resolve arithmetic against cited, attributable operands only. Do not
       // pre-filter the second account or custodian out of a comparison.
       const eligible = candidates.filter(({fact}) => matchesOwner(fact.scope) &&
-        (!requireBook || fact.bookWide && (!fact.grouped || !!scope.custodian) ||
+        (!requireBook || fact.bookWide && (!fact.grouped || !!(scope.custodian || fact.scope.custodian)) ||
           // An explicitly described search is a subset, never a total.
           kind === "count" && fact.filteredClients && !/\b(?:all|total|entire|whole)\b/i.test(sentence) &&
             matchesClientFilters(fact.filteredClients,sentence,asOf)) &&
@@ -1487,6 +1576,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       const useAllocation = /\bportfolio cash\b(?! balance)/i.test(left) &&
         candidates.some(({fact}) => inScope(fact.scope) && fact.field.endsWith("allocation.actual.cash_value"));
       const portfolioLevel = (/\b(?:household|portfolio|overall)\b/i.test(left + " " + right)
+        || (!!own && /\b(?:aum|assets under management)\b/i.test(left + " " + right))
         || (!!scope.client && /\b(?:cash balance|has|assets|worth|total|aum)\b/i.test(left)))
         && !/\bshares?\s+worth\b/i.test(left)
         && !scope.symbol && !scope.account && !scope.accountType && !scope.custodian;
@@ -1509,9 +1599,11 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       }
       if (compareFlows(claim, left, right, local)) continue;
       if (kind === "amount" && MONTH.test(left) && /^\s*(?:higher|lower|more|less)\b/i.test(right)) {
-        const prior = previous.slice(-2);
-        if (prior.length === 2 && prior.every(p => p.fact.field === "totals.net_flows" &&
-            local.some(c => c.fact === p.fact))) {
+        // A breakdown may separate the two net flows. They support a comparison
+        // of net flows only, never one that names contributions or dividends.
+        const prior = (left.match(FLOW_LABEL) ?? []).every(l => /^net\b/i.test(l))
+          ? previous.filter(p => p.fact.field === "totals.net_flows").slice(-2) : [];
+        if (prior.length === 2 && prior.every(p => local.some(c => c.fact === p.fact))) {
           const other = prior.filter(p => !matchesPeriod(p.fact, left));
           const period = other.length === 1 && other[0]!.fact.period;
           if (period && compareFlows(claim, left + " net flows", right + " than " + period.month + " " + period.year, prior)) continue;

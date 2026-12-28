@@ -17,12 +17,15 @@ import {
   type ProposalRecord,
 } from "../advisor/proposals.js";
 import { ALLOWED_ADVISOR_VIEWS } from "../advisor/sql-guard-pg.js";
+import { detailsMissingFromTitle } from "../advisor/task-details.js";
 
 export interface AdvisorToolContext {
   pool: Pool;
   tenant: TenantContext;
   traceId: string;
   model: string;
+  /** The advisor's current message. */
+  request?: string;
   visibleSources?: ReadonlySet<string>;
   onProposalCreated?: (proposal: ProposalRecord) => void;
 }
@@ -243,12 +246,14 @@ const draftFollowUpTool = advisorTool({
 const createTaskTool = advisorTool({
   name: "create_task",
   description:
-    "Creates a PENDING proposal to add a follow-up task for a client household. Nothing is created until the advisor approves.",
+    "Creates a PENDING proposal to add a follow-up task for a client household. Nothing is created until the advisor approves. " +
+    "Approval saves the title, priority and due date but not the summary, so the title must hold every specific the advisor gave.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
-      summary: z.string().trim().min(1).max(300).describe("Short description of the proposed task."),
-      title: z.string().trim().min(1).max(300).describe("Task title."),
+      summary: z.string().trim().min(1).max(300).describe("Why the task is proposed, shown only on the approval card."),
+      title: z.string().trim().min(1).max(300).describe(
+        "The complete task as it will read in the task list, including every address, amount, ticker, custodian and person involved."),
       priority: z.enum(["low", "medium", "high"]).default("medium"),
       due_date: z.string().regex(DATE_RE, "must be YYYY-MM-DD").optional().describe("Optional due date (YYYY-MM-DD)."),
       sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs."),
@@ -257,6 +262,11 @@ const createTaskTool = advisorTool({
   async run(args) {
     if (args.sources.some(id => !this.visibleSources?.has(id))) {
       throw new Error("Proposal sources must be visible in this conversation.");
+    }
+    const lost = detailsMissingFromTitle(args, this.request);
+    if (lost.length) {
+      throw new Error("No proposal was created. Approval saves the title, priority and due date but not the summary, " +
+        "so the task would lose: " + lost.join(", ") + ". Call create_task again with these in the title or due_date.");
     }
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
@@ -279,6 +289,12 @@ const queryAdvisorWarehouseTool = advisorTool({
     "Use only for questions outside the structured tools, such as historical position comparisons. " +
     "For current account values in one household use prepare_portfolio_review. " +
     `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. ` +
+    "In v_accounts, market_value is the whole account and already includes cash_balance and positions. Never add them together. " +
+    "AUM is SUM(market_value) over accounts with status = 'active'. If cash is asked for, add a separate SUM(cash_balance) column. " +
+    "For the household count and AUM of the whole book select (SELECT COUNT(*) FROM v_households) AS household_count and " +
+    "(SELECT SUM(market_value) FROM v_accounts WHERE status = 'active') AS total_aum. " +
+    "For AUM by custodian select custodian, COUNT(*) AS account_count and SUM(market_value) AS total_aum " +
+    "from active accounts grouped by custodian. " +
     "Name count columns after what they count (household_count, account_count) so cited counts can be verified.",
   inputSchema: z
     .object({

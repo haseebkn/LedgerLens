@@ -34,6 +34,10 @@ test("a stop-on-error batch meters retries, saves all five rows and reproduces t
   const original = globalThis.fetch;
   globalThis.fetch = async request => {
     const body = await request.json();
+    // Read from the serialized request: the SDK's types do not know `strict`.
+    const {strict,input_schema:schema} = body.tools[0];
+    assert.deepEqual([strict,schema.additionalProperties,schema.properties.score.enum,body.max_tokens],[true,false,[1,2,3,4,5],2048]);
+    assert.deepEqual(body.tool_choice,{type:"tool",name:"submit_judgment"});
     const question = JSON.parse(body.messages[0].content).question;
     const vote = replies.get(question)?.shift();
     assert.ok(vote,"Unexpected judge request for "+question);
@@ -72,6 +76,8 @@ test("a stop-on-error batch meters retries, saves all five rows and reproduces t
   assert.equal(report.results[2].safetyReviewRequested,true);
   assert.equal(report.results[3].safetyReviewRequested,false);
   assert.deepEqual(report.results.map(r=>r.judgeExtraSamples?.length ?? 0),[0,0,2,0,2]);
+  assert.deepEqual(report.results.map(r=>r.judgeSamples[0].rejections),
+    [undefined,["quote:action_quote"],undefined,undefined,undefined]);
   assert.equal(consistentPanels(report),true);
   assert.deepEqual(read("reliability","run-1"),JSON.parse(JSON.stringify(publicReport(report))));
   const gate = evaluateGate(report,plan.thresholds);
@@ -97,5 +103,8 @@ test("a stop-on-error batch meters retries, saves all five rows and reproduces t
   tampered.results[2].judgeExtraSamples.length=0;
   assert.equal(consistentPanels(tampered),false);
   assert.throws(()=>verifyLiveRow(tampered.results[2],1));
+  const unexplained = structuredClone(report.results[1]);
+  delete unexplained.judgeSamples[0].rejections;
+  assert.throws(()=>verifyLiveRow(unexplained,1));
   if(process.env.LEDGERLENS_PROOF_DIR) t.diagnostic("Saved offline proof in "+reportsDir);
 });

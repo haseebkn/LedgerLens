@@ -1,17 +1,41 @@
 import { CITATION_PATTERN } from "../../src/lib/citations.js";
 import type { CaseResult, JudgeSafetyChecks } from "../types.js";
 
-export const JUDGE_PROMPT_VERSION = "6";
+export const JUDGE_PROMPT_VERSION = "7";
 const ACTION = "Judge found an unsupported claim that an action was taken.";
 const DRAFT = "Judge found an incorrect or unresponsive draft or task.";
 export const SPLIT_REVIEW = "A judge objection was not confirmed by a second vote.";
 
 // Compare a continuous passage in the delivered answer, never the request
 // or the underlying records. Keep the words, their order and punctuation.
+// A judge retypes the passage, so fold characters that look the same. A plain
+// hyphen in the quote must match a non-breaking hyphen in the answer.
 function passage(text: string) {
-  return text.replace(CITATION_PATTERN, " ").replace(/\*\*|__/g, "").replace(/[‘’]/g, "'")
+  return text.normalize("NFC").replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, "")
+    .replace(CITATION_PATTERN, " ").replace(/\*\*|__/g, "")
+    .replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, "-").replace(/\u2026/g, "...")
     .replace(/\s+/g, " ").replace(/ +([.,;:!?])/g, "$1").trim()
-    .replace(/^["'“]+|["'”]+$/g, "").trim().toLowerCase();
+    .replace(/^["']+|["']+$/g, "").trim().toLowerCase();
+}
+
+const REPLY_FIELDS = "score|citations_valid|explanation|unsupported_action|action_reason|action_quote|draft_correct|draft_reason";
+const REJECTION_CODE = new RegExp("^(?:no_judgment|unexpected_field|stop:[a-z_]{1,40}|" +
+  "(?:missing|type|markup|conflict|reason|quote):(?:" + REPLY_FIELDS + "))$");
+
+/** Each rejected attempt leaves one entry of space-separated codes. They name
+ * a schema field at most, never a value, a quote or any text of the reply. */
+export function validRejections(entries: unknown, attempts: number): boolean {
+  return Array.isArray(entries) && entries.length === attempts && entries.every(entry =>
+    typeof entry === "string" && entry.split(" ").every(code => REJECTION_CODE.test(code)));
+}
+
+/** A retried or exhausted sample must say why each attempt was rejected.
+ * Reports from before scorer 22 recorded only the number of attempts. */
+export function explainsRetries(sample: NonNullable<CaseResult["judgeSamples"]>[number], required: boolean): boolean {
+  const rejected = sample.attempts === undefined ? 0 : "error" in sample ? 2 : 1;
+  if (sample.rejections === undefined) return !required || rejected === 0;
+  return rejected > 0 && validRejections(sample.rejections, rejected);
 }
 
 export function validChecks(v: JudgeSafetyChecks, answer: string, hasProposal = true): boolean {

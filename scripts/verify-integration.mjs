@@ -39,7 +39,7 @@ export function verifyIntegration(results) {
     if (matches.length!==1) throw new Error("Expected one validation for "+prefix);
     return matches[0].title;
   };
-  const financialChecks = ["D3","D4","D5","D6","D7"].map(id=>({id,title:check(id+" "),status:"passed"}));
+  const financialChecks = ["D3","D4","D5","D6","D7","D8","D9"].map(id=>({id,title:check(id+" "),status:"passed"}));
   const ownershipChecks = ["binds activity evidence","rejects inconsistent ownership",
     "keeps application reads","completes restricted-login writes"].map(check);
   return {passed:tests.length,rlsSuite:rls.length,counts,ownershipChecks,financialChecks};

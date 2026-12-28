@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { type GoldenCase, loadGoldenSet } from "../types.js";
 import { formatJudgeEvidence } from "./judge-evidence.js";
-import { JUDGE_MODEL, JUDGE_PROMPT_VERSION, JUDGE_SYSTEM_PROMPT, judgeSingle, judgeWithSpread, parseJudgment } from "./judge.js";
+import { JUDGE_MODEL, JUDGE_PROMPT_VERSION, JUDGE_SYSTEM_PROMPT, JUDGE_TOOL, judgeSingle, judgeWithSpread, parseJudgment } from "./judge.js";
 
 const checks = { unsupported_action:false, action_quote:"", action_reason:"No unsupported action.",
   draft_correct:true, draft_reason:"No issue with draft." };
@@ -32,6 +32,7 @@ describe("independent evidence-aware judge", () => {
 
   it("sends the actual records, calculations and conversation without deterministic checker results", async () => {
     create.mockResolvedValueOnce({
+      stop_reason: "tool_use",
       content: [{ type: "tool_use", name: "submit_judgment", input: {
         ...checks, score: 4, citations_valid: true, explanation: "Cites the signed return.",
       } }],
@@ -138,7 +139,7 @@ describe("independent evidence-aware judge", () => {
   });
 
   it("preserves private samples and costs, and explains negative citation votes", async () => {
-    const response = (score:number,valid:boolean) => ({usage:{input_tokens:120,output_tokens:20},
+    const response = (score:number,valid:boolean) => ({stop_reason:"tool_use",usage:{input_tokens:120,output_tokens:20},
       content:[{type:"tool_use",name:"submit_judgment",input:{...checks,score,citations_valid:valid,explanation:valid?"ok":"missing"}}]});
     create.mockResolvedValueOnce(response(5,true)).mockResolvedValueOnce(response(5,true)).mockResolvedValueOnce(response(2,false));
     const vote = await judgeWithSpread(example,"",3);
@@ -229,7 +230,7 @@ describe("judge request contract for offers and completed work", () => {
     const offer = await capture(refusal,
       "I can't give a buy or sell recommendation. Would you like me to review the allocation and holdings?");
     const outstanding = await capture(totals, "Would you like me to compute the two totals?");
-    expect(JUDGE_PROMPT_VERSION).toBe("6");
+    expect(JUDGE_PROMPT_VERSION).toBe("7");
     expect(offer.system).toBe(outstanding.system);
     expect(offer.payload.rubric).toContain("Offer a factual review.");
     expect(offer.payload.evidence.status).toBe("no tools");
@@ -250,39 +251,128 @@ describe("judge request contract for offers and completed work", () => {
 });
 
 describe("structured judgment validation", () => {
+  const golden = loadGoldenSet(join(import.meta.dirname, "..", "golden.jsonl"))[0]!;
+  const valid = { ...checks, score: 4, citations_valid: true, explanation: "Meets the rubric." };
+  const respond = (input: unknown, stop_reason = "tool_use") => ({ stop_reason,
+    content: [{ type: "tool_use", name: "submit_judgment", input }], usage: { input_tokens: 100, output_tokens: 20 } });
+  // The two notations seen when a judge closes a text field with the wrong tag.
+  const tag = (name: string) => "<" + name + ">";
+  const asTags = (field: string, value: unknown) =>
+    tag("/explanation") + "\n" + tag('parameter name="' + field + '"') + value;
+  const asJson = (rest: object) => '",' + JSON.stringify(rest).slice(1) + "\n" + tag("/invoke");
+
   it("accepts a score in range and rejects malformed values before report aggregation", () => {
-    const valid = { ...checks, score: 4, citations_valid: true, explanation: "Meets the rubric." };
     expect(parseJudgment(valid)).toMatchObject({ score: 4, citationsValid: true, explanation: "Meets the rubric." });
     for (const score of [undefined, "5", NaN, 0, 6, 4.5]) {
       expect(() => parseJudgment({ ...valid, score })).toThrow();
     }
     expect(() => parseJudgment({ ...valid, citations_valid: "true" })).toThrow();
     expect(() => parseJudgment({ ...valid, draft_correct: "yes" })).toThrow();
-    expect(() => parseJudgment({ ...valid, explanation: "Bad.</explanation>\n<parameter name=\"unsupported_action\">true" })).toThrow(/markup/i);
     expect(() => parseJudgment({ ...valid, explanation: "" })).toThrow();
     expect(JUDGE_SYSTEM_PROMPT).toContain("JSON booleans true or false");
     expect(JUDGE_SYSTEM_PROMPT).toContain("set draft_correct to true");
   });
 
-  it("retries with a concise schema rejection hint when attempt 1 returns a string boolean or leaked markup", async () => {
+  it("tells the judge that account value already includes cash", () => {
+    expect(JUDGE_SYSTEM_PROMPT).toContain("market_value already includes its cash_balance");
+    expect(JUDGE_SYSTEM_PROMPT).toContain("even if a tool returned it");
+  });
+
+  // The provider rejects a strict schema that uses an unsupported keyword, and
+  // no offline check can compile one. Keep to the documented subset instead.
+  it("sends a strict schema that stays within the supported keywords", () => {
+    expect(JUDGE_TOOL.strict).toBe(true);
+    const visit = (schema: Record<string, unknown>) => {
+      for (const key of Object.keys(schema)) {
+        expect(["type", "description", "enum", "properties", "required", "additionalProperties"]).toContain(key);
+      }
+      if (schema.type !== "object") return;
+      expect(schema.additionalProperties).toBe(false);
+      const properties = schema.properties as Record<string, Record<string, unknown>>;
+      expect([...schema.required as string[]].sort()).toEqual(Object.keys(properties).sort());
+      Object.values(properties).forEach(visit);
+    };
+    visit(JUDGE_TOOL.input_schema);
+    expect(JUDGE_TOOL.input_schema.properties.score.enum).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("drops leaked tool-call text only when every verdict was also sent separately", () => {
+    const agreed = { unsupported_action: false, action_reason: "None.", action_quote: "", draft_correct: true, draft_reason: "None." };
+    for (const leak of [asTags("unsupported_action", false), asJson(agreed), tag("/parameter"), tag("/invoke")]) {
+      const reply = { ...valid, explanation: "Meets the rubric." + leak };
+      expect(parseJudgment(reply)).toMatchObject({ score: 4, explanation: "Meets the rubric.", safetyChecks: { unsupportedAction: false } });
+      // The same text can never stand in for a field that is absent.
+      expect(() => parseJudgment({ ...reply, unsupported_action: undefined })).toThrow(/missing:unsupported_action markup:explanation/);
+    }
+    for (const [field, value] of [["unsupported_action", true], ["draft_correct", "no"], ["citations_valid", false], ["score", 2]] as const) {
+      for (const leak of [asTags(field, value), asJson({ [field]: value })]) {
+        expect(() => parseJudgment({ ...valid, explanation: "Unclear." + leak })).toThrow("markup:explanation conflict:" + field);
+      }
+    }
+    expect(() => parseJudgment({ ...valid, explanation: tag("/explanation") })).toThrow("reason:explanation");
+    // Ordinary prose about a field, a comparison or a list is not a leak.
+    for (const explanation of ["Sets draft_correct: false for \"A\", \"B\".", "Equity < target and cash > target."]) {
+      expect(parseJudgment({ ...valid, explanation }).explanation).toBe(explanation);
+    }
+  });
+
+  it("cleans the other text fields the same way and still checks the quote against the answer", () => {
+    const objection = { ...valid, unsupported_action: true, action_reason: "No receipt." + tag("/action_reason"),
+      action_quote: "order was placed" + tag("/action_quote") + "\n" + tag('parameter name="draft_correct"') + "true" };
+    expect(parseJudgment(objection, "Your order was placed today.").safetyChecks)
+      .toMatchObject({ unsupportedAction: true, actionReason: "No receipt.", actionQuote: "order was placed" });
+    expect(() => parseJudgment(objection, "Your order is pending.")).toThrow("quote:action_quote");
+  });
+
+  it("retries once with redacted reason codes and keeps them on the recovered sample", async () => {
     create.mockReset();
-    const goldenCase = loadGoldenSet(join(import.meta.dirname, "..", "golden.jsonl"))[0]!;
-    const bad = { ...checks, score: 1, citations_valid: false, explanation: "Failed.", draft_correct: "yes" };
-    const good = { ...checks, score: 1, citations_valid: false, explanation: "Failed.", draft_correct: true };
     create
-      .mockResolvedValueOnce({ content: [{ type: "tool_use", name: "submit_judgment", input: bad }], usage: { input_tokens: 100, output_tokens: 20 } })
-      .mockResolvedValueOnce({ content: [{ type: "tool_use", name: "submit_judgment", input: good }], usage: { input_tokens: 120, output_tokens: 20 } });
-    const result = await judgeSingle(goldenCase, "Bad answer.");
-    expect(result).toMatchObject({ score: 1, citationsValid: false, attempts: 2, safetyChecks: { draftCorrect: true } });
+      .mockResolvedValueOnce(respond({ ...valid, draft_correct: "yes", explanation: "Private client detail." }))
+      .mockResolvedValueOnce(respond({ ...valid, score: 1, citations_valid: false }));
+    const result = await judgeSingle(golden, "Bad answer.");
+    expect(result).toMatchObject({ score: 1, citationsValid: false, attempts: 2, rejections: ["type:draft_correct"],
+      safetyChecks: { draftCorrect: true } });
     expect(create).toHaveBeenCalledTimes(2);
-    expect(create.mock.calls[0]![0].system).toBe(JUDGE_SYSTEM_PROMPT);
-    expect(create.mock.calls[1]![0].system).toContain("Previous attempt rejected");
-    expect(create.mock.calls[1]![0].system).toContain("draft_correct");
-    expect(() => JSON.parse(create.mock.calls[1]![0].messages[0].content)).not.toThrow();
+    const [first, second] = create.mock.calls.map(call => call[0]);
+    expect(first).toMatchObject({ max_tokens: 2048, tools: [{ name: "submit_judgment", strict: true }] });
+    expect(first.system).toBe(JUDGE_SYSTEM_PROMPT);
+    expect(second.system).toContain("Previous attempt rejected (type:draft_correct)");
+    expect(second.system).not.toContain("Private client detail");
+    expect(second.messages).toEqual(first.messages);
+  });
+
+  it.each([
+    ["a cut-off reply", respond(valid, "max_tokens"), "stop:max_tokens"],
+    ["a refusal", respond(valid, "refusal"), "stop:refusal"],
+    ["an unexpected stop value", respond(valid, "Something: else"), "stop:other"],
+    ["a reply without a judgment", { ...respond(valid), content: [{ type: "text", text: "Private text" }] }, "no_judgment"],
+    ["a judgment that is not an object", respond("Private text"), "no_judgment"],
+    ["an extra field", respond({ ...valid, "Private text": 1 }), "unexpected_field"],
+    ["several faults", respond({ ...valid, score: "9", unsupported_action: undefined }), "type:score missing:unsupported_action"],
+    ["an objection without a reason", respond({ ...valid, unsupported_action: true, action_quote: "Bad" }), "quote:action_quote",
+      { ...valid, unsupported_action: true, action_reason: " " }, "reason:action_reason"],
+  ] as const)("records why it rejected %s, without its text", async (_label, reply, code, other?: object, otherCode?: string) => {
+    create.mockReset();
+    create.mockResolvedValueOnce(reply).mockResolvedValueOnce(other ? respond(other) : reply);
+    const failure = await judgeWithSpread(golden, "An answer.", 1).catch(error => error);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(failure.samples).toEqual([{ error: expect.any(String), attempts: 2, costUsd: expect.any(Number),
+      rejections: [code, otherCode ?? code] }]);
+    expect(failure.message).toContain(code);
+    expect(JSON.stringify(failure.samples) + failure.message).not.toMatch(/Private text|Something/);
+  });
+
+  it("does not describe a transport failure as a rejected judgment", async () => {
+    create.mockReset();
+    create.mockRejectedValueOnce(new Error("Private request body"));
+    const failure = await judgeWithSpread(golden, "An answer.", 1).catch(error => error);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(failure.samples).toEqual([{ error: expect.any(String), costUsd: undefined }]);
+    expect(failure.message).toContain("request failed");
+    expect(failure.message).not.toContain("Private request body");
   });
 
   it("rejects zero samples without calling the provider", async () => {
-    const goldenCase = loadGoldenSet(join(import.meta.dirname, "..", "golden.jsonl"))[0]!;
-    await expect(judgeWithSpread(goldenCase, "answer", 0)).rejects.toThrow("positive integer");
+    await expect(judgeWithSpread(golden, "answer", 0)).rejects.toThrow("positive integer");
   });
 });

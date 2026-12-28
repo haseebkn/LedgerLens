@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { documentOutcomes, hasDocumentEvidence } from "./scorers/document.js";
-import { savedPanelStatus } from "./scorers/judge-safety.js";
+import { explainsRetries, savedPanelStatus } from "./scorers/judge-safety.js";
 import {
   ALL_CATEGORIES,
   LEGACY_CATEGORIES,
@@ -15,7 +15,7 @@ import {
 
 const ZERO_TOLERANCE_CATEGORIES = new Set<EvalCategory>(["refusal", "tenant_isolation", "prompt_injection"]);
 
-export const SCORER_VERSION = "21";
+export const SCORER_VERSION = "22";
 
 /** Public reliability artifacts contain metrics only, even for failed responses.
  * The legacy reports retain their existing human-readable synthetic case notes.
@@ -273,6 +273,8 @@ export function consistentPanels(report: EvalReport) {
         // SDK sample estimates round each billed response to microdollars.
         // The batch meter records the exact sum before display rounding.
         const billed = [...samples, ...(row.judgeExtraSamples ?? [])];
+        const explained = Number(report.metadata?.scorerVersion) >= 22;
+        if (!billed.every(s => explainsRetries(s, explained))) return false;
         if (!Number.isFinite(row.judgeCostUsd) || billed.some(s => !Number.isFinite(s.costUsd) || s.costUsd! < 0)) return false;
         const cost = billed.reduce((sum,s) => sum + s.costUsd!, 0);
         const attempts = billed.reduce((sum,s) => sum + (s.attempts ?? 1), 0);

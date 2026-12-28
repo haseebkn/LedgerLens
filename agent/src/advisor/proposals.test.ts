@@ -101,6 +101,37 @@ it("rejects unseen proposal sources before database access",async()=>{
   expect(connect).not.toHaveBeenCalled();
 });
 
+describe("create_task saves only its title, priority and due date", () => {
+  const request = "Create a high-priority task for the Lee household to send their new address to Northstar Custody by 2026-12-18.";
+  const connect = vi.fn(async () => { throw new Error("database reached"); });
+  const task = makeAdvisorTools({pool:{connect} as unknown as Pool, tenant:{firmId:"firm",advisorId:"first"},
+    visibleSources:new Set(["note_seen"]), traceId:"task-details", model:"fake", request})[7];
+  const args = {client_id:"hh_1", priority:"high" as const, due_date:"2026-12-18", sources:["note_seen"],
+    title:"Send new address to Northstar Custody", summary:"Send the new address (40 Quidi Vidi Rd, St. John's, NL A1A 1C1) to Northstar Custody."};
+
+  it("refuses a proposal whose approval would lose a detail, before any database access", async () => {
+    connect.mockClear();
+    await expect(task.run(args)).rejects.toThrow("so the task would lose: 40 Quidi Vidi Rd. Call create_task again");
+    const {due_date: _, ...undated} = args;
+    await expect(task.run({...undated, title:args.title + ", 40 Quidi Vidi Rd", summary:args.summary.replace(".", " by 2026-12-18.")}))
+      .rejects.toThrow("would lose: 2026-12-18.");
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("continues once the title or due date holds every detail", async () => {
+    connect.mockClear();
+    await expect(task.run({...args, title:"Send new address, 40 Quidi Vidi Road, to Northstar Custody"})).rejects.toThrow("database reached");
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the model what approval keeps", () => {
+    const wire = task as unknown as {description:string; input_schema:{properties:Record<string,{description?:string}>}};
+    expect(wire.description).toContain("saves the title, priority and due date but not the summary");
+    expect(wire.input_schema.properties.title?.description).toContain("The complete task");
+    expect(wire.input_schema.properties.summary?.description).toContain("shown only on the approval card");
+  });
+});
+
 it("includes advisorId on mapped proposal receipts when present", () => {
   const mapped = mapProposalRow({
     proposal_id: "prop_abc",

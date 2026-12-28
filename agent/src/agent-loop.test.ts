@@ -124,6 +124,23 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(second.messages.at(-1)).toEqual({ role: "user", content: correction });
   });
 
+  it("checks a proposed task against the advisor's own message", async () => {
+    configureRunner([makeStream({ texts: ["Pending."] })]);
+    const connect = vi.fn(async () => { throw new Error("database reached"); });
+    for await (const _event of runAgentTurn({
+      history: [], userMessage: "Add a task for the Lee household to move $25,000 into the RRSP.",
+      advisorContext: { pool: { connect } as unknown as Pool, tenant: { firmId: "firm", advisorId: "adv_one", advisorName: "One" } },
+    })) { /* consume the stream */ }
+    const tools = toolRunner.mock.calls[0]![0].tools as { name: string; parse(input: unknown): unknown; run(input: unknown): Promise<string> }[];
+    const task = tools.find(tool => tool.name === "create_task")!;
+    connect.mockClear();
+    const run = (title: string) => task.run(task.parse(
+      { client_id: "hh_lee", title, summary: "Move $25,000 into the RRSP. It holds $90,000 today." }));
+    await expect(run("Fund the RRSP")).rejects.toThrow("would lose: $25,000.");
+    expect(connect).not.toHaveBeenCalled();
+    await expect(run("Move $25k into the RRSP")).rejects.toThrow("database reached");
+  });
+
   it("keeps the cited row and summary from oversized evidence without treating a sample as a whole list", async () => {
     const captured = collectThreadEvidence();
     const accounts = Array.from({length: 340}, (_, i) => ({

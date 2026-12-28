@@ -90,8 +90,11 @@ export async function runBatch(plan: Plan, settings: {
         const invalidMeter = after.stopped || after.reservedUsd > 0 || after.requests === before.requests ||
           (!result.errored && (result.costUsd <= 0 || result.judgeCostUsd <= 0));
         if (settings.stopOnError && (invalidMeter || result.errored)) {
+          // Redacted codes, so a stop can be diagnosed without the private reply.
+          const judgeRejections = (result.judgeSamples ?? []).flatMap(s => "error" in s ? s.rejections ?? [] : []);
           const interrupted = { complete: false, schedule: "incomplete", expected: plan.repetitions,
-            recorded: reports.length, stoppedAt: { repetition, index: index + 1, stage: invalidMeter ? "meter" : result.errorStage },
+            recorded: reports.length, stoppedAt: { repetition, index: index + 1, stage: invalidMeter ? "meter" : result.errorStage,
+              ...(judgeRejections.length && { judgeRejections }) },
             gates, budget: after, thresholds: plan.thresholds, overall: null };
           save(publicDir, "summary", interrupted);
           if (!invalidMeter) return interrupted;

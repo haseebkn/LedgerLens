@@ -98,6 +98,7 @@ export async function* runAgentTurn(params: {
         tenant: params.advisorContext.tenant,
         traceId,
         model: toolModel,
+        request: params.userMessage,
         visibleSources: seenRowIds,
         onProposalCreated: (p) => {
           if (emittedProposalIds.has(p.proposalId)) return;

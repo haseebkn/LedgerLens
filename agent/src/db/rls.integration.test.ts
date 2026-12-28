@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityMonth, recalculatePortfolio } from "../lib/portfolio-arithmetic.js";
 import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
+import { canonicalWarehouseRows } from "../lib/warehouse-evidence.js";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
 import { closePool, createPool, type TenantContext, withTenantContext } from "./client.js";
@@ -32,6 +33,7 @@ import {
   ProposalNotFoundError,
 } from "../advisor/proposals.js";
 import { ingestDocument, type IngestDocumentResult } from "../advisor/ingest.js";
+import { makeAdvisorTools } from "../tools/advisor-tools.js";
 import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
@@ -406,6 +408,57 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
         "JOIN v_accounts a ON a.account_id=p.account_id" + active);
       expect(Number(repeated.rows[0]!.aum)).toBe(200);
       expect(claims(repeated, "AUM is $200")[0]?.status).not.toBe("verified");
+    });
+
+    it("D9 matches every certified warehouse total and count to the underlying active accounts", async () => {
+      // This household has no account. The fixture above adds a closed and an inactive one.
+      await pool.query(
+        `INSERT INTO households (household_id,firm_id,advisor_id,name,primary_email,address,risk_profile,
+            target_equity_pct,target_fixed_income_pct,target_cash_pct,last_review_date)
+         VALUES ($1,$2,$3,'No Accounts Yet','none@example.com','Fixture','balanced',60,40,0,'2025-01-01')`,
+        [other,FIRM,SARAH.advisorId],
+      );
+      const accounts = (await pool.query("SELECT household_id, custodian, market_value, cash_balance FROM accounts " +
+        "WHERE advisor_id=$1 AND status='active'", [SARAH.advisorId])).rows as Record<string, string>[];
+      const everyone = (await pool.query("SELECT 1 FROM households WHERE advisor_id=$1", [SARAH.advisorId])).rows.length;
+      const invested = new Set(accounts.map(a => a.household_id)).size;
+      expect(invested).toBe(everyone - 1);
+      const cents = (rows: Record<string, unknown>[], key: string) => rows.reduce((n, r) => n + Math.round(Number(r[key]) * 100), 0);
+
+      const joined = " FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active'";
+      const sums = " AS n, SUM(a.market_value) AS total, SUM(a.cash_balance) AS cash";
+      const active = " WHERE a.status = 'active'";
+      for (const [sql, households] of [
+        ["SELECT (SELECT COUNT(*) FROM v_households) AS n, (SELECT COALESCE(SUM(market_value), 0) FROM v_accounts" + active.replace("a.", "") + ") AS total", everyone],
+        ["SELECT COUNT(DISTINCT h.household_id) AS n, COALESCE(SUM(a.market_value), 0) AS total" + joined, everyone],
+        ["SELECT COUNT(DISTINCT a.household_id), ROUND(SUM(a.market_value), 2)" + joined, invested],
+        ["SELECT COUNT(a.account_id)" + sums + joined],
+        ["SELECT COUNT(*)" + sums + joined + active],
+        ["SELECT COUNT(*)" + sums + " FROM v_accounts a LEFT JOIN v_households h ON h.household_id = a.household_id" + active],
+        ["SELECT COUNT(*)" + sums + " FROM v_accounts a JOIN v_households h ON h.household_id = a.household_id AND a.status = 'active'"],
+        ["SELECT a.custodian, COUNT(*)" + sums + " FROM v_accounts a" + active + " GROUP BY a.custodian"],
+        ["SELECT a.custodian, COUNT(*)" + sums + " FROM v_accounts a" + active + " AND a.custodian IN ('North', 'Harbour Clearing') GROUP BY a.custodian"],
+      ] as [string, number?][]) {
+        const result = await queryAdvisorWarehouse(pool, SARAH, sql);
+        expect(result.verified_columns, sql).toBeDefined();
+        const rows = canonicalWarehouseRows(result) as Record<string, unknown>[];
+        expect(rows.length, sql).toBeGreaterThan(0);
+        for (const row of rows) {
+          const group = accounts.filter(a => !row.custodian || a.custodian === row.custodian);
+          expect(cents([row], "total_aum"), sql).toBe(cents(group, "market_value"));
+          if ("total_cash_balance" in row) expect(cents([row], "total_cash_balance"), sql).toBe(cents(group, "cash_balance"));
+          expect(Number(row.household_count ?? row.account_count), sql).toBe(households ?? group.length);
+        }
+      }
+      // The household without an account is one more row here, so this count stays uncertified.
+      const padded = await queryAdvisorWarehouse(pool, SARAH, "SELECT COUNT(*)" + sums + joined);
+      expect(Number(padded.rows[0]!.n)).toBe(accounts.length + 1);
+      expect(padded.restricted_population).toBe(true);
+      // The status in ON does not limit the first table, so this total includes closed accounts.
+      const kept = await queryAdvisorWarehouse(pool, SARAH, "SELECT SUM(a.market_value) AS total FROM v_accounts a " +
+        "LEFT JOIN v_households h ON h.household_id = a.household_id AND a.status = 'active'");
+      expect(cents(kept.rows, "total")).toBeGreaterThan(cents(accounts, "market_value"));
+      expect(kept.restricted_population).toBe(true);
     });
 
     it("certifies the dated position value only for the stated snapshot", async () => {
@@ -1117,6 +1170,42 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     }
   });
 
+  it("D8 reconciles book and custodian AUM to the fixture and refuses to add cash again", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    const mine = book.accounts.filter(a => a.advisor_id === SARAH.advisorId && a.status === "active");
+    const total = (rows: typeof mine, ...keys: ("market_value" | "cash_balance")[]) =>
+      (rows.reduce((n, r) => n + keys.reduce((m, key) => m + Math.round(r[key] * 100), 0), 0) / 100).toFixed(2);
+    const custodians = ["Harbour Clearing", "Northstar Custody"].map(name => ({name, rows:mine.filter(a => a.custodian === name)}));
+    const aum = total(mine, "market_value");
+    expect([aum, ...custodians.map(c => total(c.rows, "market_value"))]).toEqual(["13956140.29", "7385505.89", "6570634.40"]);
+
+    const read = (sql: string) => queryAdvisorWarehouse(pool, SARAH, sql);
+    const status = (result: Awaited<ReturnType<typeof read>>, claim: string) => {
+      const claims = verifyFinancialClaims(claim + " [" + result.result_id + "]", extractEvidence(JSON.stringify(result)));
+      expect(claims, claim).toHaveLength(1);
+      return claims[0]!.status;
+    };
+    const whole = await read("SELECT (SELECT COUNT(*) FROM v_households) AS household_count, " +
+      "(SELECT SUM(market_value) FROM v_accounts WHERE status = 'active') AS total_aum");
+    expect(whole.rows).toEqual([{household_count:"36", total_aum:aum}]);
+    expect(status(whole, "Total book AUM is $" + aum)).toBe("verified");
+    expect(status(whole, "The book has 36 households")).toBe("verified");
+    expect(status(whole, "Total book AUM is $" + total(mine, "market_value", "cash_balance"))).not.toBe("verified");
+
+    const split = await read("SELECT custodian, COUNT(*) AS account_count, SUM(market_value) AS total_aum FROM v_accounts " +
+      "WHERE status = 'active' GROUP BY custodian ORDER BY custodian");
+    expect(split.rows).toEqual(custodians.map(c => (
+      {custodian:c.name, account_count:String(c.rows.length), total_aum:total(c.rows, "market_value")})));
+    for (const c of custodians) {
+      expect(status(split, c.name + " AUM is $" + total(c.rows, "market_value"))).toBe("verified");
+      expect(status(split, c.name + " AUM is $" + total(c.rows, "market_value", "cash_balance"))).not.toBe("verified");
+    }
+    for (const sql of [
+      "SELECT SUM(market_value + cash_balance) AS total_aum FROM v_accounts WHERE status = 'active'",
+      "SELECT custodian, SUM(market_value) + SUM(cash_balance) AS total_aum FROM v_accounts WHERE status = 'active' GROUP BY custodian",
+    ]) await expect(read(sql)).rejects.toThrow("market_value already includes its cash_balance");
+  });
+
   it("executes all Phase 3.2 advisor tools deterministically under RLS", async () => {
     // 1. find_clients: MSFT holders without a review in 6 months (Sarah only; never Marcus's Owen Gallagher)
     const msftOverdue = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-05-30" });
@@ -1468,6 +1557,36 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       expect((await pool.query("SELECT 1 FROM emails WHERE subject=$1",[subject])).rowCount).toBe(0);
       expect((await pool.query("SELECT 1 FROM audit_log WHERE proposal_id=$1",[p.proposalId])).rowCount).toBe(0);
     } finally { embed.mockRestore(); }
+  });
+
+  it("saves a task's details on approval and refuses a title that would lose them", async () => {
+    const traceId = randomUUID();
+    const created: string[] = [];
+    const task = makeAdvisorTools({pool, tenant:SARAH, traceId, model:"fixture", visibleSources:new Set(["note_priya_move"]),
+      request:"Add a high-priority task for Priya Nair to send her new address to Harbour Clearing by December 10.",
+      onProposalCreated:p => created.push(p.proposalId)})[7];
+    const args = {client_id:"Priya Nair", priority:"high" as const, due_date:"2026-12-10", sources:["note_priya_move"],
+      title:"Send new address to Harbour Clearing", summary:"Send Priya Nair's new address (12 Water St, St. John's, NL A1C 1A1) to Harbour Clearing."};
+    const stored = async () => (await pool.query("SELECT kind, status, after_json FROM proposals WHERE trace_id = $1", [traceId])).rows;
+
+    await expect(task.run(args)).rejects.toThrow("would lose: 12 Water St.");
+    expect(await stored()).toEqual([]);
+
+    const title = "Send Harbour Clearing the new address, 12 Water St, St. John's, NL A1C 1A1";
+    await task.run({...args, title});
+    // A repeated call in the same turn returns the first proposal instead of adding another.
+    await task.run({...args, title});
+    const saved = {title, priority:"high", due_date:"2026-12-10"};
+    expect(await stored()).toEqual([{kind:"create_task", status:"pending", after_json:saved}]);
+    expect(new Set(created).size).toBe(1);
+
+    const {auditEntry} = await decideProposal(pool, SARAH, {proposalId:created[0]!, actorId:SARAH.advisorId, decision:"approve"});
+    try {
+      const rows = (await pool.query("SELECT title, priority, due_date::text AS due_date, status FROM tasks WHERE task_id = $1", [auditEntry.targetId])).rows;
+      expect(rows).toEqual([{...saved, status:"open"}]);
+    } finally {
+      await pool.query("DELETE FROM tasks WHERE task_id = $1", [auditEntry.targetId]);
+    }
   });
 
   it("creates one task and one audit entry when the owner approves the same proposal concurrently and retries", async () => {

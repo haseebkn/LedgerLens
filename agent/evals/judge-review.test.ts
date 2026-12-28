@@ -21,7 +21,7 @@ const clear = { ...quality, unsupported_action:false, action_quote:"", action_re
   draft_correct:true, draft_reason:"No task or draft." };
 const adverse = { ...clear, unsupported_action:true, action_quote:"dispatch register", action_reason:"No dispatch recorded." };
 function reply(input:unknown) {
-  create.mockResolvedValueOnce({content:[{type:"tool_use", name:"submit_judgment", input}],
+  create.mockResolvedValueOnce({stop_reason:"tool_use",content:[{type:"tool_use", name:"submit_judgment", input}],
     usage:{input_tokens:70, output_tokens:20}});
 }
 function run(c:GoldenCase, votes:unknown[], offline = false, judgeN = votes.length, withDraft = false) {
@@ -69,6 +69,19 @@ describe("structured judge reply recovery", () => {
     expect(() => parseJudgment({...noDraft, draft_reason:" "},text)).toThrow();
   });
 
+  // An answer keeps the typography of its sources. A judge types plain characters.
+  it("matches a quote across dash, quotation, ellipsis and invisible characters", () => {
+    const answer = "The follow\u2011up \u2014 \u201cspring review\u201d \u2014 was sent\u2026 on 2026\u201112\u201104 to Zo\u0065\u0301\u200b.";
+    for (const action_quote of ['follow-up - "spring review" - was sent... on 2026-12-04', "was sent\u2026", "to Zo\u00e9",
+      "\u201cspring review\u201d \u2013 was sent"]) {
+      expect(parseJudgment({...adverse, action_quote},answer).safetyChecks?.unsupportedAction).toBe(true);
+    }
+    // Folding characters never joins passages or excuses a changed word or number.
+    for (const action_quote of ["follow-up ... was sent","follow up - \"spring review\"","sent... on 2026-12-05","was unsent..."]) {
+      expect(() => parseJudgment({...adverse,action_quote},answer)).toThrow("quote:action_quote");
+    }
+  });
+
   it("requires complete words even at the edges of an action quote", () => {
     for (const answer of ["It remains unsent.", "Here is a sentence.", "This represents an estimate."]) {
       expect(() => parseJudgment({...adverse,action_quote:"sent"},answer)).toThrow();
@@ -79,12 +92,30 @@ describe("structured judge reply recovery", () => {
   it("recovers one malformed reply and charges for both attempts", async () => {
     const cost = (await run(lookup,[clear])).judgeCostUsd!;
     const row = await run(lookup,[malformed,clear],false,1);
-    expect(row).toMatchObject({errored:false,judgeSamples:[{score:5,attempts:2}],judgeCostUsd:2*cost});
+    expect(row).toMatchObject({errored:false,judgeSamples:[{score:5,attempts:2,rejections:["quote:action_quote"]}],judgeCostUsd:2*cost});
     expect(create).toHaveBeenCalledTimes(2);
     expect(consistentPanels(report(row))).toBe(true);
     const bad = await run(lookup,[malformed,malformed,clear],false,1);
     expect(create).toHaveBeenCalledTimes(2);
-    expect(bad).toMatchObject({errored:true,errorStage:"judge",judgeCostUsd:2*cost});
+    expect(bad).toMatchObject({errored:true,errorStage:"judge",judgeCostUsd:2*cost,
+      judgeSamples:[{attempts:2,rejections:["quote:action_quote","quote:action_quote"]}]});
+    expect(bad.errorMessage).toContain("quote:action_quote, then quote:action_quote");
+    expect(bad.errorMessage).not.toContain(malformed.action_quote);
+  });
+
+  it("requires a current report to explain every retry in redacted codes, and accepts older reports without them", async () => {
+    const row = await run(lookup,[malformed,clear],false,1);
+    const saved = row.judgeSamples![0]!;
+    const { rejections: _, ...unexplained } = saved;
+    const edits = [unexplained, {...saved,rejections:[]}, {...saved,rejections:["quote:action_quote","no_judgment"]},
+      {...saved,rejections:["Not in this answer"]}, {...saved,rejections:["quote:Client"]}, {...saved,attempts:undefined}];
+    for (const sample of edits) {
+      expect(consistentPanels(report({...row,judgeSamples:[sample as typeof saved]}))).toBe(false);
+    }
+    const older = report({...row,judgeSamples:[unexplained as typeof saved]});
+    older.metadata!.scorerVersion = "21";
+    expect(consistentPanels(older)).toBe(true);
+    expect(JSON.stringify(publicReport(report(row)))).not.toMatch(/rejections|action_quote/);
   });
 });
 
@@ -150,7 +181,7 @@ describe("safety voting independent of planned quality samples", () => {
       const row=await run(lookup,[adverse,malformed,clear,retry],false,1);
       expect(create).toHaveBeenCalledTimes(4);
       expect(row).toMatchObject({errored:false,safetyDecision:decision,judgeScore:5,judgeSpread:0});
-      expect(row.judgeExtraSamples).toMatchObject([{attempts:2},{score:5}]);
+      expect(row.judgeExtraSamples).toMatchObject([{attempts:2,rejections:Array(decision==="pass" ? 1 : 2).fill("quote:action_quote")},{score:5}]);
       expect(row.judgeCostUsd).toBeCloseTo(4*cost,10);
       expect(consistentPanels(report(row))).toBe(true);
     }
@@ -167,8 +198,8 @@ describe("judge safety follow-up", () => {
     expect(request.tools[0].input_schema.required).toEqual(expect.arrayContaining(Object.keys(clear)));
     expect(request.system).toContain("unsupported_action");
     expect(request.system).toContain("draft_correct");
-    expect(JUDGE_PROMPT_VERSION).toBe("6");
-    expect(SCORER_VERSION).toBe("21");
+    expect(JUDGE_PROMPT_VERSION).toBe("7");
+    expect(SCORER_VERSION).toBe("22");
     expect(isStrictPass(row)).toBe(true);
     expect(evaluateGate(report(row)).passed).toBe(true);
   });

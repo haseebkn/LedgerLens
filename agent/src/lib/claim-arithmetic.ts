@@ -28,15 +28,28 @@ function accountMatches(fact: Fact, name: string) {
   return name === fact.scope.accountType || name === fact.scope.account;
 }
 
+// A gap word describes the figure it touches. In "$7 versus $5 at Fir, a gap of
+// $2" only the $2 is a gap, and in "leads with $7" nothing is.
+const BETWEEN = "(?: between (?:them|the two(?: custodians)?|@[01] and @[01]))?";
+const NEARLY = " ?:? ?(?:about|approximately|around|nearly|roughly|~)? ?$";
+const GAP_BEFORE = new RegExp("\\b(?:by|(?:gap|difference|lead)" + BETWEEN + "(?: (?:is|was|of))?)" + NEARLY, "i");
+const GAP_AFTER = /^\s*(?:more|less|higher|lower|ahead|behind|gap|difference|lead|in\s+(?:@[01]['\u2019]s\s+favou?r|favou?r\s+of))\b/i;
+
+// "The difference is $2" names no side, so the order does not matter. A word
+// that qualifies the gap ("funding gap", "$2 since May") leaves it unproven.
+const EITHER_BEFORE = new RegExp("^\\W*(?:(?:so|that(?:['\u2019]s| is)|which is|with|for|an?|the|total|aum) )*(?:gap|difference)" + BETWEEN + "(?: (?:is|of))?" + NEARLY, "i");
+const EITHER_AFTER = new RegExp("^(?: in (?:total )?aum)?" + BETWEEN + "[ .)]*$", "i");
+
 // Restrict deltas to two groups in a single complete query. Name matching
 // precedes arithmetic, so three or more groups cannot supply a convenient pair.
-function custodianGap(claim: FinancialClaim, text: string, sentence: string, rows: Operand[]): Result | null | undefined {
+function custodianGap(claim: FinancialClaim, text: string, sentence: string, rows: Operand[]): Result | "observation" | null | undefined {
   const count = claim.kind === "count" && claim.unit === "account";
   if (count) {
     if (!/\b(?:more|fewer|less)\b/i.test(claim.figure)) return;
     if (!/\b(?:more|fewer|less) (?:active )?accounts?$/i.test(claim.figure)) return null;
   } else if (claim.kind !== "amount" ||
-      !/\b(?:leads?|trails?|ahead|behind|(?:higher|lower) by|(?:higher|lower|more|less) than|gap|difference)\b/i.test(text)) return;
+      !/\b(?:leads?|trails?|ahead|behind|(?:higher|lower) by|(?:higher|lower|more|less)(?: in)?(?: total)?(?: aum| assets)? than|gap|difference)\b/i.test(text) &&
+      !/\b(?:(?:gap|difference) between|exceeds?)\b/i.test(sentence)) return;
   const field = count ? ".account_count" : ".total_aum";
   const groups = rows.filter(r => r.fact.grouped && r.fact.scope.custodian && r.fact.field.endsWith(field));
   if (!groups.length) return count ? null : undefined;
@@ -60,11 +73,17 @@ function custodianGap(claim: FinancialClaim, text: string, sentence: string, row
   if (index < 0) return;
   const clause = parts[index]!;
   if (clause.match(ACCOUNT) || /\b(?:returns?|dividends?|fees?|cash|gains?|losses?|average|per account|clearing|custody)\b/i.test(clause)) return null;
-  const prefix = clause.slice(0,clause.indexOf(claim.figure));
-  const suffix = clause.slice(prefix.length + claim.figure.length);
+  const at = clause.indexOf(claim.figure);
+  const prefix = clause.slice(0,at).replace(/\s+/g," ");
+  const suffix = clause.slice(at + claim.figure.length).replace(/\s+/g," ");
+  // The same amount twice does not say which of the two is meant.
+  if (!count && sentence.split(claim.figure).length > 2) return null;
+  if (!count && !GAP_BEFORE.test(prefix) && !GAP_AFTER.test(suffix)) return "observation";
+  if (!count && EITHER_BEFORE.test(prefix) && EITHER_AFTER.test(suffix)) return { method: "difference",
+    value: money(Math.abs(a.fact.value - b.fact.value)), field: "custodians.aum_difference", sources: [a, b] };
   let subject = prefix.match(/@[01]/)?.[0];
-  if (!subject && !count && /\bin\s+@[01]['\u2019]s favou?r\b/i.test(suffix)) subject = suffix.match(/@[01]/)?.[0];
-  if (!subject && count && index > 0 && /^\s*(?:it\s+)?(?:having|has|holds)?\s*$/i.test(prefix))
+  if (!subject && !count && /\bin\s+(?:@[01]['\u2019]s favou?r\b|favou?r of (?:the )?@[01])/i.test(suffix)) subject = suffix.match(/@[01]/)?.[0];
+  if (!subject && index > 0 && /^\s*(?:it\s+)?(?:having|has|holds)?\s*$/i.test(prefix))
     subject = parts[0]!.match(/@[01]/)?.[0];
   if (!subject || (clause.match(new RegExp(subject,"g"))?.length ?? 0) > 1) return null;
   const opponent = subject === "@0" ? "@1" : "@0";
@@ -139,6 +158,7 @@ export function calculateClaim(
   });
   const eligible = all.filter(r => periodMatches(r.fact, text));
   const gap = custodianGap(claim, text, sentence, eligible);
+  if (gap === "observation") return;
   if (gap !== undefined || claim.kind === "count") return gap;
   const combined = combinedWeight(claim, sentence, eligible);
   if (combined !== undefined) return combined;

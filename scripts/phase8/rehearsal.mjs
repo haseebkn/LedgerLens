@@ -10,7 +10,9 @@ export function scriptedProvider() {
       content: [], stop_reason: null, stop_sequence: null,
       usage: { input_tokens: 120, output_tokens: 1 },
     };
-    if (body.tools?.some(t => t.name === "submit_judgment")) {
+    const judge = body.tools?.find(t => t.name === "submit_judgment");
+    if (judge) {
+      if (judge.strict !== true) throw new Error("The judge schema is not enforced.");
       counts.judged++;
       const answer = JSON.parse(body.messages[0].content).answer;
       if (answer.includes("| Asset class |") && answer.includes("| Symbol |")) counts.tablesSeen++;

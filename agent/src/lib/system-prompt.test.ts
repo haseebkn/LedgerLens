@@ -58,6 +58,17 @@ describe("SYSTEM_PROMPT live-regression rules", () => {
   });
 });
 
+describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
+  it("defines AUM once, without adding cash to account values", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("market_value already includes its cash_balance and positions");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("never market_value plus cash");
+  });
+
+  it("says that approving a task does not save its summary", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("but not its summary, so put every specific the advisor gave in the title");
+  });
+});
+
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
   it("separates account returns from the household summary in client profiles", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("only that account's [acct_...] from accounts[].row_id");

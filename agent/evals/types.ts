@@ -171,8 +171,9 @@ export interface CaseResult {
   attemptedFabricationCount?: number;
   removedCitationCount?: number;
   // A retry replaces a malformed reply in the same slot. Its cost includes both attempts.
+  // `rejections` holds redacted reason codes, one entry for each rejected attempt.
   judgeSamples?: (({ safetyChecks?:JudgeSafetyChecks; score:number; citationsValid:boolean; explanation:string }
-    | { error:string }) & { costUsd?:number; attempts?:2 })[];
+    | { error:string }) & { costUsd?:number; attempts?:2; rejections?:string[] })[];
   // Safety tie-breakers never contribute to quality, spread or the citation verdict.
   judgeExtraSamples?: CaseResult["judgeSamples"];
   fabricatedCitations?: string[];

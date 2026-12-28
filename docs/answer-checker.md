@@ -4,6 +4,7 @@ The checker evaluates each recognized amount, percentage, percentage-point gap, 
 
 ## Reading a claim
 
+- When one clause states two figures, each label names the figure it touches. An account's cash balance cannot be verified as its market value, or the other way round.
 - A policy weight means the target for that asset class. The actual weight and the signed gap are different measures. Table headings and row labels can identify a measure.
 - A named owner constrains the cited record. A unique short form or possessive can identify a household. An explicit unknown or ambiguous subject cannot inherit the last client's balance.
 - A comparison can carry the previous measure into a second clause. Each figure keeps its own date and local citations. For example, two months of net flows must both use net flows, even when the second amount equals a different cell in the activity report.
@@ -24,7 +25,7 @@ The checker evaluates each recognized amount, percentage, percentage-point gap, 
 | Return gap | Two comparable YTD returns, expressed in percentage points or equivalent basis points. Directional wording must agree with the sign. |
 | Gross external movement | Contributions plus the absolute value of withdrawals for one activity window, or all distinct reconciled external movements from that statement. |
 | Net-flow change | Two identified periods for the same household. A withdrawal is negative. |
-| Custodian lead | Two custodian totals from one grouped result with a named leader. |
+| Custodian gap | Two custodian totals from one grouped result. A named leader must be the larger. A difference that names no side can match in either order. |
 | Month-end change | Two verified observations from the same position series, ordered by date. |
 
 For an equation, the question may supply the operation and labels. The checker verifies each operand and the result. A number supplied by the user cannot substitute for a missing source. Some concise, rounded or paraphrased answers remain unsupported. A failed check should be inspected at the individual claim level.
@@ -33,7 +34,9 @@ For an equation, the question may supply the operation and labels. The checker v
 
 [sql-guard-pg.ts](../agent/src/advisor/sql-guard-pg.ts) inspects the parsed query. [queries.ts](../agent/src/advisor/queries.ts) records canonical column meanings separately from caller-selected aliases. [warehouse-evidence.ts](../agent/src/lib/warehouse-evidence.ts) consumes these mappings.
 
-AUM needs a proven sum of active account market values. Grouping by custodian and an accompanying household count can preserve this meaning. Cash, averages, maxima and joins that can repeat accounts cannot establish AUM. Unrecognized expressions remain unsupported even if a column is named AUM.
+AUM needs a proven sum of active account market values. Grouping by custodian and an accompanying household count can preserve this meaning. Cash, averages, maxima and joins that can repeat accounts cannot establish AUM. A cash total is certified only beside the AUM that contains it. Unrecognized expressions remain unsupported even if a column is named AUM.
+
+An account's `market_value` is the whole account, including its cash and positions. Adding either one to it is valid SQL that overstates assets, so Postgres cannot catch it. [double-count.ts](../agent/src/advisor/double-count.ts) follows each amount through aliases, subqueries and unions and refuses a query that adds the same money twice. The refusal explains which column to use. Subtracting cash, adding cash to positions and selecting both amounts side by side stay available.
 
 Position history requires a proved household and position scope and a snapshot date in the result or predicate. The answer must give the date. A history row never establishes a current value. A raw roll-up requires complete, distinct account rows for each date. The read-only tenant context resolves household names for verified nonempty position results.
 
