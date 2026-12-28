@@ -325,10 +325,19 @@ function householdJoin(from: AstNode[], base: AstNode): HouseholdJoin | undefine
   return { active, unmatched: left && join === base };
 }
 
-/** Money columns are NUMERIC(14,2) and add up exactly, so a zero default or
- * rounding to cents returns the sum itself. Coarser rounding does not. */
+function exactNumericCast(target: unknown): boolean {
+  if (!Array.isArray(target) || target.length !== 1) return false;
+  const type = target[0] as { dataType?: string; length?: number | null; scale?: number | null };
+  if (!/^(?:NUMERIC|DECIMAL|DOUBLE PRECISION|FLOAT8)$/i.test(String(type?.dataType ?? ""))) return false;
+  return type.length == null ? type.scale == null : Number(type.scale) >= 2;
+}
+
+/** Money columns are NUMERIC(14,2) and add up exactly, so a zero default,
+ * exact numeric cast or rounding to cents returns the sum itself. Coarser
+ * rounding or integer truncation does not. */
 function exactSum(expression: unknown): AstNode | undefined {
   if (!isNode(expression)) return;
+  if (expression.type === "cast") return exactNumericCast(expression.target) ? exactSum(expression.expr) : undefined;
   if (expression.type === "aggr_func") return expression.name === "SUM" ? expression : undefined;
   if (expression.type !== "function" || !isNode(expression.args)) return;
   const [value, option, ...rest] = items(expression.args.value);
@@ -336,6 +345,19 @@ function exactSum(expression: unknown): AstNode | undefined {
   const wrapper = label(expression.name);
   const exact = wrapper === "coalesce" ? Number(option.value) === 0 : wrapper === "round" && Number(option.value) >= 2;
   return exact ? exactSum(value) : undefined;
+}
+
+function sumOperand(node: unknown): string | undefined {
+  if (!isNode(node)) return;
+  const col = columnName(node);
+  if (col) return col;
+  if (node.type === "cast") return exactNumericCast(node.target) ? sumOperand(node.expr) : undefined;
+  if (node.type === "function" && label(node.name) === "coalesce" && isNode(node.args)) {
+    const [value, fallback, ...rest] = items(node.args.value);
+    if (!rest.length && isNode(fallback) && fallback.type === "number" && Number(fallback.value) === 0) {
+      return sumOperand(value);
+    }
+  }
 }
 
 const DATE_LITERAL = /^\d{4}-\d{2}-\d{2}$/;
@@ -355,26 +377,72 @@ export function warehouseProjection(sql: string): WarehouseProjection | undefine
   if (!stmt) return;
   const selectCount = (blankStringLiterals(sql).match(/\bselect\b/gi) ?? []).length;
   if (selectCount === 1) return directProjection(stmt);
-  // Two independent scalar subqueries also preserve each population: all
-  // households and the sum of all active account values, in either order.
-  if (selectCount !== 3 || stmt.from || stmt.with || stmt._next || stmt.where ||
-      stmt.groupby || stmt.having || !Array.isArray(stmt.columns) || stmt.columns.length !== 2) return;
+  // SELECT COUNT(*) AS household_count, (SELECT SUM(market_value) FROM v_accounts WHERE status='active') AS total_aum FROM v_households
+  if (selectCount === 2 && !stmt.with && !stmt._next && !stmt.where && !stmt.groupby && !stmt.having && !stmt.window &&
+      !(isNode(stmt.limit) && Array.isArray(stmt.limit.value) && stmt.limit.value.length) &&
+      Array.isArray(stmt.from) && stmt.from.length === 1 &&
+      String(stmt.from[0].table).toLowerCase() === "v_households" &&
+      Array.isArray(stmt.columns) && stmt.columns.length === 2) {
+    const fields: Record<string, string> = {};
+    for (const item of stmt.columns) {
+      const sub = item.expr?.ast;
+      if (isNode(sub)) {
+        const alias = String(item.as ?? "").toLowerCase();
+        if (!/^[a-z_]\w{0,62}$/.test(alias) || Object.values(fields).includes(alias)) return;
+        const sum = directProjection(sub);
+        if (!sum?.verified_columns.total_aum || Object.keys(sum.verified_columns).length !== 1 ||
+            sum.population_household_id || sum.grouped_by || fields.total_aum) return;
+        fields.total_aum = alias;
+      } else {
+        const expr = uncastCount(item.expr);
+        if (!isNode(expr) || expr.type !== "aggr_func" || expr.name !== "COUNT" ||
+            expr.filter || expr.over || !isNode(expr.args) || !isNode(expr.args.expr)) return;
+        const arg = expr.args.expr;
+        if (arg.type !== "star" && columnName(arg) !== "household_id") return;
+        const alias = String(item.as ?? "count").toLowerCase();
+        if (!/^[a-z_]\w{0,62}$/.test(alias) || Object.values(fields).includes(alias) || fields.household_count) return;
+        fields.household_count = alias;
+      }
+    }
+    if (fields.total_aum && fields.household_count) {
+      return { account_scope: "active", verified_columns: fields, count_unit: "household", combined_aum: true };
+    }
+    return;
+  }
+  // Independent scalar subqueries preserve each population: all households,
+  // active account count, and the sum of all active account values, in any order.
+  if (selectCount < 3 || selectCount > 4 || stmt.from || stmt.with || stmt._next || stmt.where ||
+      stmt.groupby || stmt.having || !Array.isArray(stmt.columns) ||
+      stmt.columns.length < 2 || stmt.columns.length > 3 || selectCount !== stmt.columns.length + 1) return;
   const fields: Record<string, string> = {};
+  const countUnits: ("household" | "account")[] = [];
   for (const item of stmt.columns) {
     const sub = item.expr?.ast;
     const alias = String(item.as ?? "").toLowerCase();
     if (!isNode(sub) || !/^[a-z_]\w{0,62}$/.test(alias) || Object.values(fields).includes(alias)) return;
     if (scalarCount(sub) && !sub.where && Array.isArray(sub.from) &&
         String(sub.from[0].table).toLowerCase() === "v_households") {
+      if (fields.household_count) return;
       fields.household_count = alias;
+      countUnits.push("household");
     } else {
       const sum = directProjection(sub);
-      if (!sum?.verified_columns.total_aum || sum.population_household_id || sum.grouped_by) return;
-      fields.total_aum = alias;
+      if (!sum || sum.population_household_id || sum.grouped_by || sum.account_scope !== "active") return;
+      const keys = Object.keys(sum.verified_columns);
+      if (keys.length !== 1) return;
+      const key = keys[0]!;
+      if (!["total_aum", "account_count", "household_count"].includes(key) || Object.hasOwn(fields, key)) return;
+      fields[key] = alias;
+      if (key === "account_count") countUnits.push("account");
+      if (key === "household_count") countUnits.push("household");
     }
   }
-  if (fields.total_aum && fields.household_count) {
-    return {account_scope:"active", verified_columns:fields, count_unit:"household", combined_aum:true};
+  if (fields.total_aum && countUnits.length > 0) {
+    return {
+      account_scope: "active", verified_columns: fields,
+      ...(countUnits.length === 1 ? { count_unit: countUnits[0] } : {}),
+      combined_aum: true,
+    };
   }
 }
 
@@ -444,6 +512,7 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
   if (groups.has("custodian") ? emptyRows : someCustodians) return;
 
   const aliases = new Set<string>();
+  const countUnits: ("account" | "household" | "position")[] = [];
   let aggregate = false;
   for (const item of selected) {
     const expr = !historical && exactSum(item.expr) || uncastCount(item.expr);
@@ -461,36 +530,39 @@ function directProjection(stmt: AstNode): WarehouseProjection | undefined {
     } else {
       if (expr.type !== "aggr_func" || expr.filter || expr.over || !isNode(expr.args)) return;
       aggregate = true;
-      const operand = columnName(expr.args.expr);
+      const operand = expr.name === "SUM" && !historical ? sumOperand(expr.args.expr) : columnName(expr.args.expr);
       if (expr.name === "SUM" && !expr.args.distinct && operand) {
         if (historical ? !/^(market_value|cost_basis|quantity)$/.test(operand) : !/^(market_value|cash_balance)$/.test(operand)) return;
         key = historical ? operand : operand === "cash_balance" ? "total_cash_balance" : "total_aum";
-      } else if (expr.name === "COUNT" && !proof.count_unit) {
+      } else if (expr.name === "COUNT") {
+        let unit: "account" | "household" | "position";
         if (isNode(expr.args.expr) && expr.args.expr.type === "star") {
           if (emptyRows) return;
-          proof.count_unit = historical ? "position" : "account";
-        } else if (!historical && expr.args.distinct && operand === "household_id") proof.count_unit = "household";
-        else if (!historical && operand === "account_id") proof.count_unit = "account";
+          unit = historical ? "position" : "account";
+        } else if (!historical && expr.args.distinct && operand === "household_id") unit = "household";
+        else if (!historical && operand === "account_id") unit = "account";
         else return;
-        key = proof.count_unit + "_count";
+        key = unit + "_count";
+        countUnits.push(unit);
       } else return;
     }
     if (Object.hasOwn(fields, key)) return;
     fields[key] = alias;
   }
+  if (countUnits.length === 1) proof.count_unit = countUnits[0];
   if (!historical) {
     if (!aggregate || groups.has("custodian") !== !!fields.custodian) return;
     // Cash is certified beside the total that contains it, never as a total.
     if (fields.total_cash_balance && !fields.total_aum) return;
     if (fields.custodian) proof.grouped_by = "custodian";
-    if (fields.total_aum && proof.count_unit) proof.combined_aum = true;
+    if (fields.total_aum && countUnits.length > 0) proof.combined_aum = true;
   } else {
     if (!proof.as_of_date && (!fields.as_of_date || (aggregate && !groups.has("as_of_date")))) return;
     for (const key of groups) {
       if (!fields[key === "name" ? "household_name" : key]) return;
     }
     // Do not silently treat a subset of positions as the entire snapshot.
-    if (proof.count_unit && (proof.symbol || proof.account_id || [...groups].some(k => k !== "as_of_date"))) return;
+    if (countUnits.length > 0 && (proof.symbol || proof.account_id || [...groups].some(k => k !== "as_of_date"))) return;
     if (aggregate && fields.quantity && !(fields.symbol || proof.symbol)) return;
   }
   return proof;

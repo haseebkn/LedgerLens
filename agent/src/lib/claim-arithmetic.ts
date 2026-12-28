@@ -44,12 +44,15 @@ const EITHER_AFTER = new RegExp("^(?: in (?:total )?aum)?" + BETWEEN + "[ .)]*$"
 // precedes arithmetic, so three or more groups cannot supply a convenient pair.
 function custodianGap(claim: FinancialClaim, text: string, sentence: string, rows: Operand[]): Result | "observation" | null | undefined {
   const count = claim.kind === "count" && claim.unit === "account";
+  const isTable = sentence.trimStart().startsWith("|");
+  const firstCell = isTable ? (sentence.split("|").map(c => c.trim()).find(Boolean) ?? "") : "";
+  const tableDiff = isTable && !count && /^(?:gap|difference)(?:\s*\(([^()]+)\))?$/i.exec(firstCell);
   if (count) {
     if (!/\b(?:more|fewer|less)\b/i.test(claim.figure)) return;
     if (!/\b(?:more|fewer|less) (?:active )?accounts?$/i.test(claim.figure)) return null;
-  } else if (claim.kind !== "amount" ||
+  } else if (!tableDiff && (claim.kind !== "amount" ||
       !/\b(?:leads?|trails?|ahead|behind|(?:higher|lower) by|(?:higher|lower|more|less)(?: in)?(?: total)?(?: aum| assets)? than|gap|difference)\b/i.test(text) &&
-      !/\b(?:(?:gap|difference) between|exceeds?)\b/i.test(sentence)) return;
+      !/\b(?:(?:gap|difference) between|exceeds?)\b/i.test(sentence))) return;
   const field = count ? ".account_count" : ".total_aum";
   const groups = rows.filter(r => r.fact.grouped && r.fact.scope.custodian && r.fact.field.endsWith(field));
   if (!groups.length) return count ? null : undefined;
@@ -66,6 +69,32 @@ function custodianGap(claim: FinancialClaim, text: string, sentence: string, row
     const label = short[0] === short[1] ? escaped : escaped.replace(/\s+(clearing|custody)$/, "(?: $1)?");
     return s.replace(new RegExp("\\b" + label + "\\b", "gi"), "@" + i);
   }, sentence);
+  if (tableDiff) {
+    if (/\b(?:returns?|dividends?|fees?|cash|gains?|losses?|average|per account|target|forecast|projected|prior|last year)\b/i.test(text + " " + sentence)) return null;
+    if (sentence.split(claim.figure).length > 2) return null;
+    const maskedLabel = names.reduce((s, name, i) => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const label = short[0] === short[1] ? escaped : escaped.replace(/\s+(clearing|custody)$/, "(?: $1)?");
+      return s.replace(new RegExp("\\b" + label + "\\b", "gi"), "@" + i);
+    }, tableDiff[1] ?? "");
+    if (!tableDiff[1]) {
+      return { method: "difference", value: money(Math.abs(a.fact.value - b.fact.value)), field: "custodians.aum_difference", sources: [a, b] };
+    }
+    const ordered = /^\s*(@[01])\s*(?:[-−\u2013\u2014]|minus)\s*(@[01])\s*$/i.exec(maskedLabel);
+    if (ordered && ordered[1] !== ordered[2]) {
+      const [first, second] = ordered[1] === "@0" ? [a, b] : [b, a];
+      const gap = money(first.fact.value - second.fact.value);
+      return gap > 0 ? { value: gap, method: "difference", field: "custodians.aum_difference", sources: [first, second] } : null;
+    }
+    const favor = /^\s*(?:in\s+(@[01])['\u2019]s\s+favou?r|in\s+favou?r\s+of\s+(?:the\s+)?(@[01]))\s*$/i.exec(maskedLabel);
+    if (favor) {
+      const side = favor[1] ?? favor[2];
+      const [first, second] = side === "@0" ? [a, b] : [b, a];
+      const gap = money(first.fact.value - second.fact.value);
+      return gap > 0 ? { value: gap, method: "difference", field: "custodians.aum_difference", sources: [first, second] } : null;
+    }
+    return null;
+  }
   const parts = masked.split(/,(?!\d{3}\b)|[;\u2014]|\b(?:despite|though|whereas|but|with)\b/i);
   // In "A leads B, despite having fewer accounts", the comparative subject
   // is A. An explicit new subject in the second clause takes precedence.
@@ -142,6 +171,7 @@ function combinedWeight(claim: FinancialClaim, sentence: string, rows: Operand[]
 export function calculateClaim(
   claim: FinancialClaim, scope: Scope, context: string, candidates: Operand[],
   previous: readonly Operand[], question: string, equation: {op: string; index: number} | undefined, periodMatches: (fact: Fact, context: string) => boolean,
+  multiAccounts?: readonly string[],
 ): Result | null | undefined {
   if (claim.kind === "score") return;
   const equationIndex = equation?.index ?? -1;
@@ -162,6 +192,34 @@ export function calculateClaim(
   if (gap !== undefined || claim.kind === "count") return gap;
   const combined = combinedWeight(claim, sentence, eligible);
   if (combined !== undefined) return combined;
+  if (amount && multiAccounts?.length) {
+    // Multi-account activity sum: require one complete, reconciled single-month
+    // activity result matching household, period, transaction type, and every
+    // named account type. Never fall back to a single-row match.
+    if (new Set(multiAccounts).size !== multiAccounts.length || multiAccounts.length < 2) return null;
+    const isContrib = /\b(?:contribut(?:ions?|ed|ing)|deposits?|deposited|depositing)\b/i.test(text);
+    const isWithdraw = /\b(?:withdraw(?:als?|ing)|withdrew)\b/i.test(text);
+    if (isContrib === isWithdraw || scope.account || scope.accountType || scope.custodian || scope.symbol) return null;
+    const txnType = isContrib ? "contribution" : "withdrawal";
+    const bySource = new Map<string, Operand[]>();
+    for (const row of eligible) {
+      if (!row.id.startsWith("computed_activity_") || !row.fact.movementGroup || !row.fact.period) continue;
+      if (row.fact.transactionType !== txnType) continue;
+      const list = bySource.get(row.id) ?? [];
+      list.push(row);
+      bySource.set(row.id, list);
+    }
+    if (bySource.size !== 1) return null;
+    const [rows] = bySource.values();
+    if (!rows?.length || rows.some(r => !r.fact.scope.accountType ||
+        (claim.currency && claim.currency !== r.fact.currency) ||
+        r.fact.currency !== rows[0]!.fact.currency)) return null;
+    const types = new Set(multiAccounts);
+    const matched = rows.filter(r => types.has(r.fact.scope.accountType!));
+    if (!multiAccounts.every(t => matched.some(r => r.fact.scope.accountType === t))) return null;
+    const cents = matched.reduce((sum, r) => sum + Math.round(r.fact.value * 100), 0);
+    return { value: cents / 100, method: "sum", field: "transactions.amount", sources: matched };
+  }
   const scoped = (f: Fact) => (!scope.account || f.scope.account === scope.account) &&
     (!scope.accountType || f.scope.accountType === scope.accountType) &&
     (!scope.custodian || f.scope.custodian === scope.custodian) && (!scope.symbol || f.scope.symbol === scope.symbol);

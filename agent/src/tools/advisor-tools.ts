@@ -77,7 +77,8 @@ const getClientProfileTool = advisorTool({
   description:
     "Returns a household's full profile: CRM details (address, risk profile, targets, review dates), members, " +
     "accounts across custodians, recent meeting notes, and open tasks. " +
-    "Cite each account's figures with its own accounts[].row_id in brackets. Reserve the top-level row_id for household facts.",
+    "Cite each account's figures with its own accounts[].row_id in brackets. Reserve the top-level row_id for household facts. " +
+    "Verify any contribution or withdrawal amount mentioned in recent_meetings with get_client_activity before quoting it, or omit the amount.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID (e.g. 'hh_priya_nair') or client name (e.g. 'Priya Nair')."),
@@ -167,7 +168,8 @@ const preparePortfolioReviewTool = advisorTool({
   description:
     "Use first to compare or reconcile one household's current active accounts, including individual market values " +
     "and cash balances. Returns account IDs, types, custodians, valuation dates, total AUM (cash already included), actual vs. target " +
-    "allocation and drift, weighted YTD return, top holdings with unrealized gains, 12-month cash flows, recent notes, and open tasks.",
+    "allocation and drift, weighted YTD return, top holdings with unrealized gains, 12-month cash flows, recent notes, and open tasks. " +
+    "Verify any contribution or withdrawal amount mentioned in recent_meetings with get_client_activity before quoting it, or omit the amount.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),

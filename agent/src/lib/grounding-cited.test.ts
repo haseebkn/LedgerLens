@@ -162,6 +162,76 @@ describe("subjects in profiles and cited documents",()=>{
     for(const s of ["The client mentioned contributing $600 in April","The client contributed $600","There was a $600 contribution"])
       expect(verifyFinancialClaims(s+" [note_a]",evidence)[0]?.status,s).not.toBe("verified");
   });
+
+  it("verifies multi-account contributions and withdrawals only against complete reconciled ledger activity",()=>{
+    const note={row_id:"note_checkin",household_id:"hh_park",household_name:"Ari Park",
+      meeting_date:"2026-06-12",title:"Pre-Review Check-In",
+      excerpt:"Ari Park: I put $900 across my RRSP and TFSA in May."};
+    const may={
+      household_id:"hh_park",household_name:"Ari Park",result_id:"computed_activity_may2",
+      period:{start:"2026-05-01",end:"2026-06-01",end_inclusive:false},
+      totals:{contributions:900,withdrawals:-300,net_flows:600},
+      transactions_truncated:false,
+      transactions:[
+        {row_id:"txn_1",transaction_id:"txn_1",txn_type:"contribution",amount:650,account_type:"RRSP",txn_date:"2026-05-04"},
+        {row_id:"txn_2",transaction_id:"txn_2",txn_type:"contribution",amount:250,account_type:"TFSA",txn_date:"2026-05-19"},
+        {row_id:"txn_3",transaction_id:"txn_3",txn_type:"withdrawal",amount:-200,account_type:"Taxable",txn_date:"2026-05-11"},
+        {row_id:"txn_4",transaction_id:"txn_4",txn_type:"withdrawal",amount:-100,account_type:"RRSP",txn_date:"2026-05-25"},
+      ],
+    };
+    const ev=extractEvidence(JSON.stringify(may),extractEvidence(JSON.stringify(note)));
+    const verify=(s:string, data=ev)=>verifyFinancialClaims(s,data,"Review Ari Park's profile.","2026-06-30");
+
+    // Positive controls: contributing/withdrawing gerunds, multi-account sums, verified meeting date header
+    for (const good of [
+      "Ari mentioned contributing $900 in May [computed_activity_may2].",
+      "Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin][computed_activity_may2].",
+      "Ari mentioned contributing $900 across **RRSP and TFSA** in May 2026 [computed_activity_may2].",
+      "Ari mentioned contributing $900 across RRSP/TFSA in May [note_checkin][computed_activity_may2].",
+      "Ari noted a combined $900 contribution across RRSP and TFSA in May [computed_activity_may2].",
+      "Ari noted $900 in May 2026 contributions across RRSP and TFSA [computed_activity_may2].",
+      "RRSP and TFSA contributions of $900 in May 2026 [computed_activity_may2].",
+      "- 2026-06-12 Pre-Review Check-In: Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin][computed_activity_may2].",
+      "Ari mentioned withdrawing $300 across her Taxable and RRSP accounts in May [computed_activity_may2].",
+    ]) {
+      const claims=verify(good);
+      expect(claims,good).toHaveLength(1);
+      expect(claims[0]?.status,good).toBe("verified");
+      expect(claims[0]?.sourceIds,good).toEqual(["computed_activity_may2"]);
+    }
+
+    // Negative controls: note-only, wrong month, wrong amount, wrong/missing/duplicate account type,
+    // wrong meeting date, missing period on dated bullet, conflicting sign, truncated/null account_type
+    for (const bad of [
+      "Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin].",
+      "- 2026-06-12 Pre-Review Check-In: Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin].",
+      "Ari mentioned contributing $900 across her RRSP and TFSA in April [computed_activity_may2].",
+      "Ari mentioned contributing $900 across her RRSP and Taxable accounts in May [computed_activity_may2].",
+      "Ari mentioned contributing $900 across her RRSP and RRSP in May [computed_activity_may2].",
+      "Ari mentioned contributing $900 in her RRSP in May [computed_activity_may2].",
+      "Ari mentioned contributing $901 across her RRSP and TFSA in May [computed_activity_may2].",
+      "Ari mentioned contributing -$900 across her RRSP and TFSA in May [computed_activity_may2].",
+      "Ari mentioned withdrawing $900 across her RRSP and TFSA in May [computed_activity_may2].",
+      "Ari mentioned withdrawing +$300 across her Taxable and RRSP accounts in May [computed_activity_may2].",
+      "- 2026-06-13 Pre-Review Check-In: Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin][computed_activity_may2].",
+      "- 2026-06-12 Pre-Review Check-In: Ari mentioned contributing $900 across her RRSP and TFSA [note_checkin][computed_activity_may2].",
+      "Ben Young mentioned contributing $900 across his RRSP and TFSA in May [computed_activity_may2].",
+    ]) {
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+    }
+
+    // Truncated or missing account_type on ledger rows must reject multi-account sum
+    for (const badActivity of [
+      {...may, transactions_truncated:true},
+      {...may, transactions:may.transactions.map((t,i)=>i===1 ? {...t, account_type:null} : t)},
+      {...may, totals:{...may.totals, contributions:1000}, transactions:[...may.transactions,
+        {row_id:"txn_5",transaction_id:"txn_5",txn_type:"contribution",amount:100,account_type:"Taxable",txn_date:"2026-05-22"}]},
+    ]) {
+      const target = badActivity.totals.contributions === 1000 ? "$1,000" : "$900";
+      const badEv=extractEvidence(JSON.stringify(badActivity),extractEvidence(JSON.stringify(note)));
+      expect(verify("Ari mentioned contributing " + target + " across her RRSP and TFSA in May [computed_activity_may2].", badEv)[0]?.status).not.toBe("verified");
+    }
+  });
 });
 
 describe("largest absolute allocation gap",()=>{

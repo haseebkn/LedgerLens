@@ -43,6 +43,20 @@ describe("warehouse aggregate provenance", () => {
     expect(verify(final).at(-1)).toMatchObject({status:"verified",method:"difference",field:"custodians.aum_difference"});
     for (const bad of [answer.replace("497.65","497.66"),answer.replace("780.89","780.87"),answer.replace(cite,""),
       answer.replace("in Larch","in Bay"), answer.replace("a difference","a projected difference")]) expect(fix(bad),bad).toBe(bad);
+    // Additional natural uncited custodian gap phrasings
+    const pair = "Larch Custody holds $780.89 across 8 active accounts " + cite + ". Bay Clearing holds $283.24 across 9 active accounts " + cite + ".";
+    for (const tail of [
+      "That's a difference of $497.65 in favor of Larch Custody.",
+      "Larch Custody leads Bay Clearing by $497.65.",
+      "Larch Custody holds $497.65 more in total AUM than Bay Clearing.",
+    ]) {
+      const fixed = fix(pair + "\n" + tail);
+      expect(fixed.endsWith(cite + "."), tail).toBe(true);
+      expect(verify(fixed).at(-1), tail).toMatchObject({status:"verified", method:"difference", field:"custodians.aum_difference"});
+      expect(fix(pair + "\n" + tail.replace("497.65","497.66")), tail).toBe(pair + "\n" + tail.replace("497.65","497.66"));
+      const swapped = tail.replace("Larch Custody","__T__").replace("Bay Clearing","Larch Custody").replace("__T__","Bay Clearing");
+      expect(fix(pair + "\n" + swapped), swapped).toBe(pair + "\n" + swapped);
+    }
     for (const change of [{grouped_by:"other"},{truncated:true},{account_scope:"all"},{population_household_id:"hh_2"},
       {verified_columns:undefined},{rows:[...rows,{custodian:"Other",assets:"400",n:"2"}]},
       {restricted_population:true,verified_columns:undefined,grouped_by:"other"}]) expect(turn(change).fix(answer)).toBe(answer);
@@ -97,7 +111,13 @@ describe("warehouse aggregate provenance", () => {
   it.each([
     households + "SUM(a.market_value) AS aum" + joined,
     households + "COALESCE(SUM(a.market_value), 0) AS aum" + joined,
+    households + "SUM(COALESCE(a.market_value, 0)) AS aum" + joined,
     households + "ROUND(COALESCE(SUM(a.market_value), 0.00), 2) AS aum" + joined,
+    households + "ROUND(SUM(a.market_value)::numeric, 2) AS aum" + joined,
+    households + "SUM(a.market_value)::numeric(14,2) AS aum" + joined,
+    households + "CAST(SUM(a.market_value) AS NUMERIC(14,2)) AS aum" + joined,
+    households + "SUM(a.market_value)::double precision AS aum" + joined,
+    "SELECT COUNT(*) AS n, (SELECT SUM(market_value)" + active + ") AS aum FROM v_households",
     households + "SUM(a.market_value) AS aum FROM v_households h LEFT JOIN v_accounts a ON h.household_id = a.household_id WHERE a.status = 'active'",
     households + "SUM(a.market_value) AS aum FROM v_accounts a LEFT JOIN v_households h ON h.household_id = a.household_id WHERE 'active' = a.status",
     households + "ROUND(SUM(a.market_value), 2) AS aum FROM v_accounts a JOIN v_households h ON a.status = 'active' AND h.household_id = a.household_id",
@@ -107,6 +127,40 @@ describe("warehouse aggregate provenance", () => {
       account_scope:"active", count_unit:"household", combined_aum:true, verified_columns:{household_count:"n", total_aum:"aum"},
     });
     expect(result.restricted_population).toBeUndefined();
+  });
+
+  it("certifies both household and account counts alongside active AUM", async () => {
+    const queries = [
+      "SELECT COUNT(DISTINCT h.household_id) AS hh, COUNT(a.account_id) AS accts, ROUND(SUM(a.market_value)::numeric, 2) AS aum " +
+        "FROM v_households h JOIN v_accounts a ON a.household_id = h.household_id WHERE a.status = 'active'",
+      "SELECT (SELECT COUNT(*) FROM v_households) AS hh, (SELECT COUNT(*)" + active + ") AS accts, (SELECT SUM(market_value)" + active + ") AS aum",
+    ];
+    for (const sql of queries) {
+      const result = await query(sql, {hh:"36", accts:"73", aum:"13956140.29"});
+      expect(result).toMatchObject({
+        account_scope:"active", combined_aum:true,
+        verified_columns:{household_count:"hh", account_count:"accts", total_aum:"aum"},
+      });
+      expect(result.restricted_population).toBeUndefined();
+      const ev = extractEvidence(JSON.stringify(result));
+      const good = `You manage 36 households with 73 active accounts and total AUM of $13,956,140.29 [${result.result_id}].`;
+      expect(verifyFinancialClaims(good, ev).map(c => [c.status, c.field])).toEqual([
+        ["verified", "rows.0.household_count"], ["verified", "rows.0.account_count"], ["verified", "rows.0.total_aum"],
+      ]);
+      // Swapping household and account counts must fail
+      const swapped = `You manage 73 households with 36 active accounts and total AUM of $13,956,140.29 [${result.result_id}].`;
+      expect(verifyFinancialClaims(swapped, ev).slice(0, 2).every(c => c.status !== "verified")).toBe(true);
+    }
+    const grouped = await query("SELECT custodian, COUNT(*) AS accts, COUNT(DISTINCT household_id) AS hh, SUM(market_value) AS aum" + active + " GROUP BY custodian",
+      [{custodian:"West", accts:"14", hh:"9", aum:"812400.55"}]);
+    expect(grouped).toMatchObject({
+      account_scope:"active", grouped_by:"custodian", combined_aum:true,
+      verified_columns:{custodian:"custodian", account_count:"accts", household_count:"hh", total_aum:"aum"},
+    });
+    expect(grouped.restricted_population).toBeUndefined();
+    // Double-counting inside numeric casts or COALESCE is still rejected by the guard
+    await expect(query("SELECT ROUND(SUM(market_value + cash_balance)::numeric, 2) AS aum" + active, {aum:"100"})).rejects.toThrow();
+    await expect(query("SELECT SUM(COALESCE(market_value, 0) + COALESCE(cash_balance, 0)) AS aum" + active, {aum:"100"})).rejects.toThrow();
   });
 
   it("uses the column name Postgres returns when a total has no alias", async () => {
@@ -189,6 +243,15 @@ describe("warehouse aggregate provenance", () => {
     "SELECT ROUND(SUM(market_value)) AS aum" + active,
     "SELECT ROUND(SUM(market_value), -3) AS aum" + active,
     "SELECT ROUND(SUM(market_value), 1) AS aum" + active,
+    "SELECT SUM(market_value)::numeric(14, 1) AS aum" + active,
+    "SELECT SUM(market_value)::numeric(14, 0) AS aum" + active,
+    "SELECT SUM(market_value)::numeric(14) AS aum" + active,
+    "SELECT SUM(market_value)::int AS aum" + active,
+    "SELECT SUM(COALESCE(market_value, 1)) AS aum" + active,
+    "SELECT SUM(COALESCE(market_value, cash_balance)) AS aum" + active,
+    "SELECT COUNT(*) AS n, (SELECT SUM(market_value)" + active + ") AS aum FROM v_households WHERE name = 'Other'",
+    "SELECT (SELECT COUNT(*) FROM v_households) AS hh, (SELECT COUNT(*) FROM v_accounts) AS accts, (SELECT SUM(market_value)" + active + ") AS aum",
+    "SELECT COUNT(DISTINCT h.household_id) AS hh, COUNT(*) AS accts, SUM(a.market_value) AS aum" + joined,
     "SELECT COALESCE(SUM(market_value), 100) AS aum" + active,
     "SELECT COALESCE(SUM(market_value), SUM(cash_balance)) AS aum" + active,
     "SELECT COALESCE(MAX(market_value), 0) AS aum" + active,

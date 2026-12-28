@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import type { Pool } from "pg";
+import { makeAdvisorTools } from "../tools/advisor-tools.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./advisor-prompt.js";
 import { SYSTEM_PROMPT } from "./system-prompt.js";
 
@@ -73,6 +75,11 @@ describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
   it("requires ledger evidence for transaction amounts repeated from a meeting", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("even in a meeting recap, check get_client_activity");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("If the ledger does not confirm it, omit the amount");
+    const tools = makeAdvisorTools({ pool: {} as Pool, tenant: { firmId: "f", advisorId: "a" }, traceId: "t", model: "m" });
+    for (const name of ["get_client_profile", "prepare_portfolio_review"]) {
+      const tool = tools.find(t => t.name === name);
+      expect(tool && "description" in tool ? tool.description : "").toContain("recent_meetings with get_client_activity");
+    }
   });
 
   it("requires repeated figures, differences and ambiguous match counts to carry their own evidence", () => {

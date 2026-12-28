@@ -63,6 +63,11 @@ describe("custodian totals", () => {
     `Cedar Clearing: ${C} in fees ${cite}`,
     `Cedar Clearing: ${C} average per account ${cite}`,
     `Last year Cedar Clearing had ${C} ${cite}`,
+    `Last year Cedar Clearing AUM was ${C} ${cite}`,
+    `Prior year total AUM at Cedar Clearing was ${C} ${cite}`,
+    `Target AUM for Cedar Clearing is ${C} ${cite}`,
+    `Forecast Cedar Clearing AUM: ${C} ${cite}`,
+    `Projected Cedar Clearing total AUM is ${C} ${cite}`,
     `As of 2025-01-01, Cedar Clearing: ${C} across 14 active accounts ${cite}`,
     `Cedar Clearing: ${C} across 14 closed accounts ${cite}`,
     `Cedar Clearing RRSP accounts: ${C} ${cite}`,
@@ -114,6 +119,39 @@ describe("the gap between two custodians", () => {
 
   it("reads a gap across uneven spacing", () => {
     expect(verified(`Cedar Clearing leads Birch Custody by  about   ${GAP} ${cite}.`)).toEqual([GAP]);
+  });
+
+  it("verifies a comma-separated custodian account count and rejects swapped or book counts", () => {
+    expect(verified(`- Cedar Clearing: ${C}, 14 active accounts ${cite}\n- Birch Custody: ${B}, 17 active accounts ${cite}`))
+      .toEqual([C, "14 active accounts", B, "17 active accounts"]);
+    expect(verified(`- Cedar Clearing: ${C}, 17 active accounts ${cite}`)).toEqual([C]);
+    expect(verified(`- Cedar Clearing: ${C}, 31 active accounts ${cite}`)).toEqual([C]);
+    expect(verified(`- Cedar Clearing: ${C}, 14 active accounts total ${cite}`)).toEqual([C]);
+    expect(verified(`- Cedar Clearing: ${C}, 14 active accounts across the book ${cite}`)).not.toContain("14 active accounts");
+  });
+
+  it("verifies a Difference row in a two-custodian table and rejects wrong values, directions, measures or extra custodians", () => {
+    const header = "| Custodian | Total AUM | Source |\n|---|---|---|\n| Cedar Clearing | " + C + " | " + cite + " |\n| Birch Custody | " + B + " | " + cite + " |\n";
+    for (const row of [
+      `| Difference | ${GAP} | ${cite} |`,
+      `| **Difference** | ${GAP} | ${cite} |`,
+      `| Difference (Cedar Clearing − Birch Custody) | ${GAP} | ${cite} |`,
+      `| Difference (in Cedar's favor) | ${GAP} | ${cite} |`,
+    ]) {
+      expect(verified(header + row), row).toEqual([C, B, GAP]);
+    }
+    for (const bad of [
+      `| Difference | $122,280.26 | ${cite} |`,
+      `| Difference | -${GAP} | ${cite} |`,
+      `| Difference (Birch Custody − Cedar Clearing) | ${GAP} | ${cite} |`,
+      `| Difference (in Birch's favor) | ${GAP} | ${cite} |`,
+    ]) {
+      expect(verified(header + bad), bad).not.toContain(GAP);
+    }
+    expect(verified(header.replace("Total AUM", "Cash") + `| Difference | ${GAP} | ${cite} |`)).not.toContain(GAP);
+    expect(verified(header.replace("Total AUM", "Target AUM") + `| Difference | ${GAP} | ${cite} |`)).not.toContain(GAP);
+    const three = { ...totals, rows: [...totals.rows, { custodian: "Oak Trust", total_aum: "100.00", n: "1" }] };
+    expect(verified(header + `| Difference | ${GAP} | ${cite} |`, three)).not.toContain(GAP);
   });
 
   it("stays fast on long runs of whitespace", () => {

@@ -116,6 +116,7 @@ describe("two measures of one record in one phrase", () => {
     ["another client's account", "Ruth Arnold: market value $150,453.75 with cash balance $41,413.35 [acct_a]", "$41,413.35"],
     ["an earlier valuation date", "As of 2025-01-01, the RRSP had market value $150,453.75 with cash balance $41,413.35 [acct_a]", "$41,413.35"],
     ["an earlier period", "RRSP: market value $150,453.75 with last year's cash balance $41,413.35 [acct_a]", "$41,413.35"],
+    ["a prior-year balance", "Last year, the RRSP had a market value of $150,453.75 [acct_a]", "$150,453.75"],
     ["a projection", "RRSP: market value $150,453.75 with a projected cash balance of $41,413.35 [acct_a]", "$41,413.35"],
     ["a value that excludes cash", "RRSP: market value $150,453.75 excluding cash of $41,413.35 [acct_a]", "$150,453.75"],
     ["a gain that includes dividends", "VTI: unrealized gain $14,533.68 including dividends of $318.60 [computed_review_r]", "$14,533.68"],

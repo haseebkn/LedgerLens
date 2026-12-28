@@ -1,8 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
 import { assetKey, checkedInsertion, currentRequest, type CitationContext } from "./answer-citations.js";
 import { subjectPattern } from "./lookup-evidence.js";
 import { verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
-import { currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
+import { activityMonth, currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
 import { canonicalWarehouseRows } from "./warehouse-evidence.js";
 
 type Row = Record<string, unknown>;
@@ -210,12 +211,76 @@ export function citeExpectedProceeds(text: string, rows: unknown[], client: stri
   });
 }
 
+// When a meeting recap quotes a contribution or withdrawal citing only the note
+// even though get_client_activity confirmed that exact amount this turn, append
+// the verified ledger ID beside the note citation. Never add without full ledger proof.
+export function citeVerifiedNoteActivity(text: string, record: Row, id: string, context: CitationContext) {
+  if (/^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) || typeof id !== "string" || !/^computed_activity_\w+$/.test(id) ||
+      record.partial_result || record.transactions_truncated || !activityMonth(record) ||
+      typeof record.household_id !== "string" || !/^hh_[\w-]+$/.test(record.household_id) ||
+      [...text.matchAll(/\bhh_[\w-]+/g)].some(m => m[0] !== record.household_id)) return text;
+  const before = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
+  const targets = new Set<number>();
+  let candidate = "", offset = 0;
+  for (let i = 0; i < before.length;) {
+    const { sentence } = before[i]!;
+    const start = i++;
+    while (before[i]?.sentence === sentence) i++;
+    if (sentence.startsWith("|")) continue;
+    const claims = before.slice(start, i);
+    const failing = claims.flatMap((c, k) =>
+      c.status !== "verified" && c.kind === "amount" && c.citedIds.length > 0 &&
+      c.citedIds.every(cid => /^(?:note|email)_/.test(cid)) &&
+      c.citedIds.some(cid => context.evidence.has(cid)) &&
+      /\b(?:contribut(?:ions?|ed|ing)|deposits?|deposited|depositing|withdraw(?:als?|ing)|withdrew)\b/i.test(sentence)
+        ? [{ claim: c, index: start + k }] : []);
+    if (failing.length !== 1) continue;
+    const index = text.indexOf(sentence, offset);
+    if (index < 0 || index !== text.lastIndexOf(sentence)) continue;
+    const { claim, index: claimIndex } = failing[0]!;
+    const figPos = sentence.indexOf(claim.figure);
+    if (figPos < 0 || sentence.indexOf(claim.figure, figPos + 1) >= 0) continue;
+    const afterFig = sentence.slice(figPos + claim.figure.length).split(";")[0]!;
+    const noteCit = /\[((?:note|email)_[\w-]+)\]/.exec(afterFig);
+    const at = noteCit && claim.citedIds.includes(noteCit[1]!)
+      ? figPos + claim.figure.length + noteCit.index + noteCit[0].length
+      : endOfSentence(sentence);
+    const end = index + at;
+    candidate += text.slice(offset, end) + " [" + id + "]";
+    offset = end;
+    targets.add(claimIndex);
+  }
+  if (!targets.size) return text;
+  const next = candidate + text.slice(offset);
+  const after = verifyFinancialClaims(next, context.evidence, context.question, context.asOf);
+  if (before.length !== after.length) return text;
+  for (const [i, claim] of after.entries()) {
+    const prior = before[i]!;
+    if (!targets.has(i)) {
+      if (prior.sentence === claim.sentence) {
+        if (!isDeepStrictEqual(prior, claim)) return text;
+      } else if (!(prior.status === "verified" && isDeepStrictEqual({ ...prior, sentence: claim.sentence }, claim))) {
+        return text;
+      }
+      continue;
+    }
+    if (claim.status !== "verified" || claim.figure !== prior.figure || claim.value !== prior.value ||
+        claim.kind !== prior.kind || claim.unit !== prior.unit ||
+        claim.sourceIds.length !== 1 || claim.sourceIds[0] !== id ||
+        !/^(?:totals\.(?:contributions|withdrawals)|transactions\.(?:\d+\.)?amount)$/.test(claim.field ?? "")) {
+      return text;
+    }
+  }
+  return next;
+}
+
 export function citeCustodianGap(text: string, record: Row, context: CitationContext) {
   const id = record.result_id;
   if (typeof id !== "string" || !/^computed_pgquery_\w+$/.test(id) || record.grouped_by !== "custodian" ||
       record.account_scope !== "active" || record.truncated !== false || !record.verified_columns ||
       record.partial_result || record.has_more || record.rows_truncated || record.restricted_population ||
-      record.population_household_id || record.household_id || record.filters || !/\b(?:gap|difference)\b/i.test(text)) return text;
+      record.population_household_id || record.household_id || record.filters ||
+      !/\b(?:gap|difference|leads?|more)\b/i.test(text)) return text;
   const rows = canonicalWarehouseRows(record);
   if (!Array.isArray(rows) || rows.length !== 2 || rows.some(row => typeof row.custodian !== "string" || !row.custodian)) return text;
   const totals = rows.map(row => scalarNumber(row.total_aum));
@@ -223,9 +288,15 @@ export function citeCustodianGap(text: string, record: Row, context: CitationCon
   if (a == null || b == null || a === b || totals.some(v => v === null || Math.round(v * 100) / 100 !== v)) return text;
   const cents = Math.abs(Math.round(a * 100) - Math.round(b * 100));
   const leader = rows[a > b ? 0 : 1].custodian;
+  const trailer = rows[a > b ? 1 : 0].custodian;
   return complete(text, context, (s, claims, earlier) => {
-    const gap = /\b(?:gap|difference) (?:of|is) (?:(?:about|roughly) )?\$[\d,.]+ in ([\w &.-]+)['’]s favou?r\.?$/i.exec(s);
-    if (!gap || gap[1] !== leader || /\b(?:target|forecast|last|prior|projected|combined|together|tax|cash|fees|expected|historical|as of|20\d\d)\b/i.test(s)) return;
+    if (/\b(?:target|forecast|last|prior|projected|combined|together|tax|cash|fees|expected|historical|as of|20\d\d)\b/i.test(s)) return;
+    const favor = /\b(?:gap|difference) (?:of|is) (?:(?:about|roughly|approximately) )?\$[\d,.]+ in (?:([\w &.-]+)['’]s favou?r|favou?r of ([\w &.-]+))\.?$/i.exec(s);
+    const leads = /^(?:\*\*)?([\w &.-]+)(?:\*\*)? leads(?: (?:\*\*)?([\w &.-]+)(?:\*\*)?)? by (?:(?:about|roughly|approximately) )?\$[\d,.]+(?: in (?:total |active )?AUM)?\.?$/i.exec(s);
+    const holdsMore = /^(?:\*\*)?([\w &.-]+)(?:\*\*)? (?:holds|has) (?:(?:about|roughly|approximately) )?\$[\d,.]+ more(?:(?: in)?(?: total| active)? AUM)? than (?:\*\*)?([\w &.-]+)(?:\*\*)?\.?$/i.exec(s);
+    const namedLeader = (favor ? (favor[1] ?? favor[2]) : leads ? leads[1] : holdsMore ? holdsMore[1] : undefined)?.replace(/\.$/, "");
+    const namedTrailer = (leads ? leads[2] : holdsMore ? holdsMore[2] : undefined)?.replace(/\.$/, "");
+    if (!namedLeader || namedLeader !== leader || (namedTrailer && namedTrailer !== trailer)) return;
     const last = claims.at(-1)!;
     if (last.reason !== "uncited" || last.kind !== "amount" || last.value !== cents / 100) return;
     const pair = [...earlier, ...claims.slice(0, -1)].filter(c => c.kind === "amount").slice(-2);

@@ -215,3 +215,102 @@ describe("count boundaries", () => {
     expect(verifyFinancialClaims(final,evidence)[0]?.status).not.toBe("verified");
   });
 });
+
+describe("ledger-verified meeting recap citations across profile, review and activity", () => {
+  const note = {
+    row_id: "note_checkin", note_id: "note_checkin", household_id: "hh_park", household_name: owner,
+    meeting_date: "2026-10-10", title: "Pre-Review Check-In",
+    preview: "Ari Park: I put $900 across my RRSP and TFSA in September.",
+    excerpt: "Ari Park: I put $900 across my RRSP and TFSA in September.",
+  };
+  const acctRows = [
+    { ...accounts[0], ytd_return_pct: 6.5 },
+    { ...accounts[1], account_type: "TFSA", ytd_return_pct: 4.1 },
+  ];
+  const fullProfile = {
+    row_id: "hh_park", household_name: owner, accounts: acctRows, recent_meetings: [note],
+    household: {
+      household_id: "hh_park", total_aum: 1000, custodians: ["East", "West"],
+      target_equity_pct: 55, target_fixed_income_pct: 35, target_cash_pct: 10,
+    },
+  };
+  const reviewRecord = { ...data, accounts: acctRows, custodians: ["West", "East"], recent_meetings: [note] };
+  const reviewId = createResultId("review", reviewRecord);
+  const fullReview = { result_id: reviewId, ...reviewRecord };
+  const sepPayload = {
+    household_id: "hh_park", household_name: owner,
+    period: { start: "2026-09-01", end: "2026-10-01", end_inclusive: false },
+    totals: { contributions: 900, withdrawals: 0, net_flows: 900 },
+    transactions_truncated: false,
+    transactions: [
+      { row_id: "txn_a", transaction_id: "txn_a", account_id: "acct_w", account_type: "RRSP", txn_type: "contribution", amount: 650, txn_date: "2026-09-04" },
+      { row_id: "txn_b", transaction_id: "txn_b", account_id: "acct_e", account_type: "TFSA", txn_type: "contribution", amount: 250, txn_date: "2026-09-18" },
+    ],
+  };
+  const sepId = createResultId("activity", sepPayload);
+  const sepActivity = { result_id: sepId, ...sepPayload };
+  const augPayload = {
+    ...sepPayload,
+    period: { start: "2026-08-01", end: "2026-09-01", end_inclusive: false },
+    transactions: sepPayload.transactions.map(t => ({ ...t, txn_date: "2026-08-05" })),
+  };
+  const augActivity = { result_id: createResultId("activity", augPayload), ...augPayload };
+  const recap = "- 2026-10-10: Pre-Review Check-In — Ari mentioned contributing $900 across RRSP/TFSA in September; wants review [note_checkin]";
+
+  function runCalls(calls: [string, unknown][]) {
+    const evidence: Evidence = new Map();
+    const state = new TurnReviewTables(evidence);
+    for (const [name, payload] of calls) {
+      const content = typeof payload === "string" ? payload : JSON.stringify(payload);
+      if (content) extractEvidence(content, evidence, { name, input: { client_id: owner } });
+      state.observe(name, content, { client_id: owner });
+    }
+    return {
+      state, evidence,
+      fix: (s: string) => state.repairMissingCitations(state.repairProfileCitations(s), question, "2026-10-30"),
+      verify: (s: string) => verifyFinancialClaims(s, evidence, question, "2026-10-30"),
+    };
+  }
+
+  it.each([
+    ["profile then activity", [["get_client_profile", fullProfile], ["get_client_activity", sepActivity]]],
+    ["activity then profile", [["get_client_activity", sepActivity], ["get_client_profile", fullProfile]]],
+    ["review then activity", [["prepare_portfolio_review", fullReview], ["get_client_activity", sepActivity]]],
+    ["activity then review", [["get_client_activity", sepActivity], ["prepare_portfolio_review", fullReview]]],
+    ["review, matching profile, then activity", [["prepare_portfolio_review", fullReview], ["get_client_profile", fullProfile], ["get_client_activity", sepActivity]]],
+  ] as [string, [string, unknown][]][])("appends verified ledger ID and preserves existing repairs (%s)", (_, calls) => {
+    const { fix, verify } = runCalls(calls);
+    const hasProfile = calls.some(([n]) => n === "get_client_profile");
+    const draft = (hasProfile
+      ? "- RRSP acct_w — West, market value $650, cash $90, YTD return 6.5%, as of 2026-09-30 [hh_park]\n"
+      : "") + recap;
+    const final = fix(draft);
+    expect(final).toContain("[" + sepId + "]");
+    if (hasProfile) expect(final).toContain("[acct_w]");
+    const claims = verify(final);
+    expect(claims.every(c => c.status === "verified")).toBe(true);
+    expect(claims.at(-1)).toMatchObject({ figure: "$900", status: "verified", sourceIds: [sepId] });
+    expect(fix(final)).toBe(final);
+  });
+
+  it("refuses to add a ledger citation without matching complete single-household activity", () => {
+    const { fix: noAct } = runCalls([["get_client_profile", fullProfile]]);
+    expect(noAct(recap)).toBe(recap);
+    const { fix: wrongMonth } = runCalls([["get_client_profile", fullProfile], ["get_client_activity", augActivity]]);
+    expect(wrongMonth(recap)).toBe(recap);
+    const { fix: withOct } = runCalls([["get_client_profile", fullProfile], ["get_client_activity", sepActivity]]);
+    for (const bad of [
+      recap.replace("$900", "$901"),
+      recap.replace("TFSA", "Taxable"),
+      recap.replace("2026-10-10", "2026-10-11"),
+      recap.replace("September", "August"),
+      recap.replace("contributing", "withdrawing"),
+    ]) expect(withOct(bad), bad).toBe(bad);
+    // Truncated activity, two activity calls, failed call, or second household all block repair
+    const trunc = { ...sepPayload, transactions_truncated: true };
+    expect(runCalls([["get_client_profile", fullProfile], ["get_client_activity", { result_id: createResultId("activity", trunc), ...trunc }]]).fix(recap)).toBe(recap);
+    expect(runCalls([["get_client_profile", fullProfile], ["get_client_activity", augActivity], ["get_client_activity", sepActivity]]).fix(recap)).toBe(recap);
+    expect(runCalls([["get_client_profile", fullProfile], ["get_client_activity", sepActivity], ["get_client_activity", ""]]).fix(recap)).toBe(recap);
+    expect(runCalls([["get_client_profile", fullProfile], ["get_client_activity", sepActivity], ["find_clients", { clients: [{ household_id: "hh_other" }] }]]).fix(recap)).toBe(recap);
+  });
+});
