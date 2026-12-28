@@ -1,5 +1,5 @@
-// Structured advisor review. Regenerate a table from one explicitly supplied,
-// authorized review. Never edit an answer, copy a nearby citation or run SQL.
+// Structured advisor review. Render only from authorized tool results.
+// Never change a model-supplied figure, copy a nearby citation or run SQL.
 import { createResultId } from "./result-id.js";
 import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
@@ -224,6 +224,7 @@ function sameProfile(profile:ToolRow,review:ToolRow) {
 export class TurnReviewTables {
   private current?: Current;
   private activity?: Current;
+  private profile?: ToolRow;
   private households=new Set<string>();
   private ambiguous=false;
   constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
@@ -237,6 +238,8 @@ export class TurnReviewTables {
   }
 
   observe(name:string,content:string) {
+    // A later tool call (even a failed refresh) invalidates the profile fallback.
+    this.profile=undefined;
     const activity=name==="get_client_activity";
     const profile=name==="get_client_profile";
     const portfolio=name==="prepare_portfolio_review";
@@ -270,6 +273,8 @@ export class TurnReviewTables {
     if (!rowObject(record)) return;
     if (profile) {
       const id=[record.household_id,record.row_id,rowObject(record.household) && record.household.household_id].find(householdId);
+      if (id && record.row_id===id && rowObject(record.household) && record.household.household_id===id &&
+          !record.partial_result && !record.truncated && Array.isArray(record.accounts)) this.profile=record;
       if (!id) this.activity=undefined;
       if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;
       this.current=previous;
@@ -289,6 +294,34 @@ export class TurnReviewTables {
     if (activity) this.activity=result;
     else if (Array.isArray(record.accounts) && record.accounts.length &&
       record.weight_basis==="total_aum" && record.drift_unit==="percentage_points") this.current=result;
+  }
+
+  // A profile may be cited by household even though a bullet explicitly names
+  // an account. Never guess an account from its type, return or neighbouring rows.
+  repairProfileCitations(text:string) {
+    const profile=this.profile, evidence=this.evidence;
+    if (!profile || !evidence || !Array.isArray(profile.accounts)) return text;
+    const accounts:unknown[]=profile.accounts;
+    const source="["+profile.row_id+"]";
+    return text.replace(/^.*$/gm, line=>{
+      if (!line.trimEnd().endsWith(source) || !/\bYTD return\b/i.test(line)) return line;
+      const body=line.slice(0,line.lastIndexOf(source));
+      const match=/^\s*[-*+]\s+([\w-]+)\s+(acct_[\w-]+)\s/.exec(body);
+      if (!match || /[\[\]|]|\b(?:weighted|household|portfolio|overall|hh_[\w-]+)\b/i.test(body) ||
+          body.match(/\bacct_[\w-]+/g)?.length!==1) return line;
+      const [,type,id]=match;
+      const rows=accounts.filter(row=>rowObject(row) && row.account_id===id);
+      const row=rows[0];
+      if (!id || rows.length!==1 || !rowObject(row) || row.row_id!==id || row.status!=="active" ||
+          row.account_type!==type || (row.household_id && row.household_id!==profile.row_id) ||
+          (body.match(/\b\d{4}-\d{2}-\d{2}\b/g) ?? []).some(date=>date!==row.as_of_date)) return line;
+      const candidate=line.replace(source,"["+id+"]");
+      const claims=verifyFinancialClaims(candidate,evidence);
+      if (!claims.some(c=>c.field?.endsWith(".ytd_return_pct")) ||
+          !claims.every(c=>c.status==="verified" && c.sourceIds.length===1 && c.sourceIds[0]===id &&
+            /^accounts\.\d+\.(market_value|cash_balance|ytd_return_pct)$/.test(c.field ?? ""))) return line;
+      return candidate;
+    });
   }
 
   expand(text: string, complete = true) {

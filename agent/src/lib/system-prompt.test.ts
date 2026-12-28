@@ -59,6 +59,11 @@ describe("SYSTEM_PROMPT live-regression rules", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("separates account returns from the household summary in client profiles", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("only that account's [acct_...] from accounts[].row_id");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("account's YTD return separate from the household's weighted return");
+  });
+
   it("requires inline same-sentence citations for written-out account and custodian counts", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("written-out numbers");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Do not rely on a later sentence, breakdown, or list");

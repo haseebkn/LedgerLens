@@ -158,6 +158,7 @@ export async function* runAgentTurn(params: {
   let runner = makeRunner([...params.history, { role: "user", content: params.userMessage }], env.MAX_TOOL_ITERATIONS);
 
   let finalText = "";
+  let finalReply = "";
   const textSegments: string[] = [];
   let finalStopReason = "end_turn";
   let iterationCount = 0;
@@ -344,8 +345,9 @@ export async function* runAgentTurn(params: {
           // segment, and a text_correction replaced the user's whole message
           // with just that segment, silently dropping earlier prose.
           const textBlocks = finalMessage.content.filter(isTextBlock);
+          finalReply = textBlocks.map(b => b.text).join("\n");
           if (textBlocks.length > 0) {
-            textSegments.push(textBlocks.map((b) => b.text).join("\n"));
+            textSegments.push(finalReply);
             finalText = textSegments.join("\n\n");
           }
 
@@ -437,6 +439,15 @@ export async function* runAgentTurn(params: {
   const validation = validateCitations(finalText, seenRowIds);
   params.onDraftCitations?.(validation.citedIds);
   let repaired = false;
+  // Only the final reply can use the last tool result. Keep earlier text and
+  // the original citation audit intact, including attempted fabrications.
+  if (validation.valid && tables && finalReply && finalStopReason === "end_turn") {
+    const corrected = tables.repairProfileCitations(finalReply);
+    if (corrected !== finalReply) {
+      finalText = finalText.slice(0, -finalReply.length) + corrected;
+      repaired = true;
+    }
+  }
   if (!validation.valid) {
     const spanId = randomUUID();
     const start = Date.now();
@@ -458,7 +469,8 @@ export async function* runAgentTurn(params: {
     yield {
       type: "text_correction", traceId, text: finalText,
       correctionType: repaired ? (rendered ? "repair_and_render" : "citation_repair") : "portfolio_render",
-      reason: repaired ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
+      reason: !validation.valid ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
+        : repaired ? "Cited the matching account for verified profile figures."
         : "Resolved the current portfolio evidence.",
     };
   }

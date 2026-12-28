@@ -27,6 +27,7 @@ function makeStream(options: {
   texts?: string[];
   tool?: boolean;
   review?: boolean;
+  toolName?: string;
   usage?: Record<string, number>;
   waitAfterText?: Promise<void>;
 } = {}) {
@@ -34,7 +35,7 @@ function makeStream(options: {
   const message = {
     content: [
       ...texts.map((text) => ({ type: "text", text })),
-      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.review ? "prepare_portfolio_review" : "query_warehouse", input: {} }] : []),
+      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.toolName ?? (options.review ? "prepare_portfolio_review" : "query_warehouse"), input: {} }] : []),
     ],
     stop_reason: options.tool ? "tool_use" : "end_turn",
     usage: options.usage ?? { input_tokens: 100, output_tokens: 20 },
@@ -471,6 +472,28 @@ import { advanceThreadAnswer, threadDisplayEvents } from "./lib/thread-evidence.
 
 describe("offline portfolio rendering through the stream and saved thread", () => {
   const {line,content,id}=reviewExample();
+  it.each(["end_turn","max_tokens"])("keeps the original account citation audit on %s", async stop=>{
+    const bullet = "- RRSP acct_north — North Clearing (NC-134), market value $900, cash $80, YTD return 4.25%, as of 2026-11-30 [hh_park]";
+    const reply = makeStream({texts:[bullet]});
+    (await reply.finalMessage()).stop_reason=stop;
+    const profile={row_id:"hh_park",household:{household_id:"hh_park",total_aum:900},
+      accounts:[{row_id:"acct_north",account_id:"acct_north",status:"active",account_type:"RRSP",
+        custodian:"North Clearing",account_number:"NC-134",market_value:900,cash_balance:80,
+        ytd_return_pct:4.25,as_of_date:"2026-11-30"}]};
+    configureRunner([makeStream({tool:true,toolName:"get_client_profile",texts:["Checking."]}),reply],JSON.stringify(profile));
+    const events:AgentStreamEvent[]=[], draft:string[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Confirm the profile.",
+      onDraftCitations:ids=>draft.push(...ids)})) events.push(e);
+    const complete=stop==="end_turn";
+    const source=complete ? "acct_north" : "hh_park";
+    expect(draft).toEqual(["hh_park"]);
+    expect(events.reduce(advanceThreadAnswer,"")).toBe("Checking.\n\n"+bullet.replace("hh_park",source));
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual([source]);
+    expect(events.filter(e=>e.type==="text_correction").map(e=>e.correctionType)).toEqual(complete ? ["citation_repair"] : []);
+    expect(events.at(-1)).toMatchObject({type:"done",repaired:complete});
+    if (complete) expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
   async function deliver(text:string, stop="end_turn") {
     const cap=stop==="max_iterations_reached" || stop==="task_budget_reached";
     if (stop==="max_iterations_reached") testEnv.MAX_TOOL_ITERATIONS=2;

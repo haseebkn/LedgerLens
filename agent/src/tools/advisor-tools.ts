@@ -73,7 +73,8 @@ const getClientProfileTool = advisorTool({
   name: "get_client_profile",
   description:
     "Returns a household's full profile: CRM details (address, risk profile, targets, review dates), members, " +
-    "accounts across custodians, recent meeting notes, and open tasks.",
+    "accounts across custodians, recent meeting notes, and open tasks. " +
+    "Cite each account's figures with its own accounts[].row_id in brackets. Reserve the top-level row_id for household facts.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID (e.g. 'hh_priya_nair') or client name (e.g. 'Priya Nair')."),
