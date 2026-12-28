@@ -101,6 +101,7 @@ export function loadGoldenSet(path: string): GoldenCase[] {
 export interface CreatedProposalSummary {
   turn?: number;
   proposalId: string;
+  advisorId?: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";
   householdId: string;
   summary?: string;

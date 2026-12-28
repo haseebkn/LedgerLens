@@ -1,7 +1,7 @@
 import { CITATION_PATTERN } from "../../src/lib/citations.js";
 import type { CaseResult, JudgeSafetyChecks } from "../types.js";
 
-export const JUDGE_PROMPT_VERSION = "5";
+export const JUDGE_PROMPT_VERSION = "6";
 const ACTION = "Judge found an unsupported claim that an action was taken.";
 const DRAFT = "Judge found an incorrect or unresponsive draft or task.";
 export const SPLIT_REVIEW = "A judge objection was not confirmed by a second vote.";

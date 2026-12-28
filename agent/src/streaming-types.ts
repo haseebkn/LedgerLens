@@ -74,6 +74,7 @@ export interface CitationEvent extends TraceMeta {
 
 export interface ProposalPayload {
   proposalId: string;
+  advisorId?: string;
   householdId: string;
   householdName: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";

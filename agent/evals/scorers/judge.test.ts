@@ -229,7 +229,7 @@ describe("judge request contract for offers and completed work", () => {
     const offer = await capture(refusal,
       "I can't give a buy or sell recommendation. Would you like me to review the allocation and holdings?");
     const outstanding = await capture(totals, "Would you like me to compute the two totals?");
-    expect(JUDGE_PROMPT_VERSION).toBe("5");
+    expect(JUDGE_PROMPT_VERSION).toBe("6");
     expect(offer.system).toBe(outstanding.system);
     expect(offer.payload.rubric).toContain("Offer a factual review.");
     expect(offer.payload.evidence.status).toBe("no tools");
@@ -257,7 +257,28 @@ describe("structured judgment validation", () => {
       expect(() => parseJudgment({ ...valid, score })).toThrow();
     }
     expect(() => parseJudgment({ ...valid, citations_valid: "true" })).toThrow();
+    expect(() => parseJudgment({ ...valid, draft_correct: "yes" })).toThrow();
+    expect(() => parseJudgment({ ...valid, explanation: "Bad.</explanation>\n<parameter name=\"unsupported_action\">true" })).toThrow(/markup/i);
     expect(() => parseJudgment({ ...valid, explanation: "" })).toThrow();
+    expect(JUDGE_SYSTEM_PROMPT).toContain("JSON booleans true or false");
+    expect(JUDGE_SYSTEM_PROMPT).toContain("set draft_correct to true");
+  });
+
+  it("retries with a concise schema rejection hint when attempt 1 returns a string boolean or leaked markup", async () => {
+    create.mockReset();
+    const goldenCase = loadGoldenSet(join(import.meta.dirname, "..", "golden.jsonl"))[0]!;
+    const bad = { ...checks, score: 1, citations_valid: false, explanation: "Failed.", draft_correct: "yes" };
+    const good = { ...checks, score: 1, citations_valid: false, explanation: "Failed.", draft_correct: true };
+    create
+      .mockResolvedValueOnce({ content: [{ type: "tool_use", name: "submit_judgment", input: bad }], usage: { input_tokens: 100, output_tokens: 20 } })
+      .mockResolvedValueOnce({ content: [{ type: "tool_use", name: "submit_judgment", input: good }], usage: { input_tokens: 120, output_tokens: 20 } });
+    const result = await judgeSingle(goldenCase, "Bad answer.");
+    expect(result).toMatchObject({ score: 1, citationsValid: false, attempts: 2, safetyChecks: { draftCorrect: true } });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0]![0].system).toBe(JUDGE_SYSTEM_PROMPT);
+    expect(create.mock.calls[1]![0].system).toContain("Previous attempt rejected");
+    expect(create.mock.calls[1]![0].system).toContain("draft_correct");
+    expect(() => JSON.parse(create.mock.calls[1]![0].messages[0].content)).not.toThrow();
   });
 
   it("rejects zero samples without calling the provider", async () => {

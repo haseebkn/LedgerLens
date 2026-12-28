@@ -35,8 +35,8 @@ function redact(value: unknown): unknown {
 }
 
 function proposalEvidence(proposal: CreatedProposalSummary) {
-  const { proposalId, kind, householdId, status, summary, after, sources } = proposal;
-  const outcome = { proposalId, kind, householdId, status };
+  const { proposalId, advisorId, kind, householdId, status, summary, after, sources } = proposal;
+  const outcome = { proposalId, ...(advisorId ? { advisorId } : {}), kind, householdId, status };
   const full = { ...outcome, summary, after: redact(after), sources };
   return size(full) <= PROPOSAL_BUDGET ? full : { ...outcome, detailsOmitted: true };
 }

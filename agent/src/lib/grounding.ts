@@ -659,9 +659,14 @@ function* recordCounts(text: string) {
     if (/^(?:days?|weeks?|months?|years?|quarters?)\b/i.test(match[2]!) ||
         (/^(?:19|20)\d{2}$/.test(match[1]!) && /^(?:portfolio|annual|quarterly)\s+review\b/i.test(match[2]!))) continue;
     // A conditional membership question does not assert a cardinality.
-    // Keep explicit counts, including "one of your households has ...".
-    if (/^one$/i.test(match[1]!) && /^of (?:your|our|my) (?:households|clients)$/i.test(match[2]!) &&
-        /^\s*if\b[^,;!?]*\b(?:is|are|was|were)\s+(?:actually\s+)?$/i.test(masked.slice(0, match.index))) continue;
+    // Keep explicit counts, including "one of your households has ..." and
+    // non-conditional membership assertions like "X is one of Sarah's clients."
+    const before = masked.slice(0, match.index);
+    const clause = before.split(/[;:]|\s+[\u2014\u2013-]\s+/).at(-1)!;
+    if (/^one$/i.test(match[1]!) &&
+        /^of (?:(?:your|our|my|his|her|their|the|[A-Za-z][A-Za-z'-]*'s?)\s+)?(?:households|clients)$/i.test(match[2]!) &&
+        /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:(?:even\s+)?if|whether|in\s+case)\b[^,;!?]*\b(?:is|are|was|were|(?:might|may|could|would|should)\s+be|happens?\s+to\s+be)\s+(?:(?:actually|currently|indeed|really|still|already)\s+)?$/i.test(clause) &&
+        !/\bthere\s+(?:is|are|was|were)\s+(?:(?:actually|currently|indeed|really|still|already)\s+)?$/i.test(clause)) continue;
     const counted = countedNoun(match[2]!);
     if (counted?.noun === "movement" && !/^external cash movements?$/i.test(match[2]!)) continue;
     if (counted && /\b(?:households?,?\s+not|more than)\s*$/i.test(masked.slice(0,match.index)) &&
@@ -1031,7 +1036,8 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
 // a number, grant access to an uncited source, or substitute for a citation.
 function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
   const { index, figure } = token;
-  const prefix = sentence.slice(0,index);
+  const masked = sentence.replace(CITATION_PATTERN, s => " ".repeat(s.length));
+  const prefix = masked.slice(0,index);
   const boundary = /,(?!\d{3}\b)|[;|/]|\b(?:offset by|and|but|versus|vs|against|exceeds?|exceeded|compared (?:to|with))\b/i;
   const clean = prefix.replace(WRITTEN_DATE, s => s.replaceAll(",", " "));
   const last = clean.split(boundary).at(-1)!;
@@ -1042,11 +1048,11 @@ function namedScope(sentence: string, token: Token, scopes: Scope[]): Scope {
     /\b(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)\b/i.test(clean.slice(open));
   const segment = bracket ? clean.slice(0,open).split(boundary).at(-1)! + clean.slice(open) : qualifiedPrefix(clean,last);
   // Markdown rows carry their entity keys in separate cells.
-  const suffix = sentence.slice(index + figure.length);
+  const suffix = masked.slice(index + figure.length);
   const detail = suffix.search(/\bacross\s+(?:[\w-]+\s+)?(?:custodians|accounts)\b/i);
-  const local = /^\s*\|/.test(sentence) ? sentence : " ".repeat(prefix.length - segment.length) + segment + figure
+  const local = /^\s*\|/.test(masked) ? masked : " ".repeat(prefix.length - segment.length) + segment + figure
     + (detail < 0 ? suffix : suffix.slice(0,detail)).split(boundary)[0]!.split(/\(\s*(?=[a-z]+:?\s+\$)|\$/i)[0]!;
-  const text = local.replace(CITATION_PATTERN, s => " ".repeat(s.length))
+  const text = local
     .replace(/\([^)]*\+[^)]*\)/g,s=>" ".repeat(s.length)).toLowerCase();
   const selected: Scope = {};
   const householdId = text.match(/\bhh_[a-z0-9_-]+\b/i)?.[0];

@@ -5,11 +5,12 @@ const profile = {
   row_id: "hh_scope", household_name: "Park Family",
   household: { household_id: "hh_scope", target_equity_pct: 70, target_fixed_income_pct: 20, target_cash_pct: 10 },
   accounts: [
-    { account_id: "acct_left", account_type: "RRSP", market_value: 705.15, cash_balance: 45, as_of_date: "2025-05-14" },
-    { account_id: "acct_right", account_type: "Taxable", market_value: 201.75, cash_balance: 21, as_of_date: "2025-05-14" },
+    { account_id: "acct_left", custodian: "Harbour Clearing", account_type: "RRSP", market_value: 705.15, cash_balance: 45, as_of_date: "2025-05-14" },
+    { account_id: "acct_right", custodian: "Northstar Custody", account_type: "Taxable", market_value: 201.75, cash_balance: 21, as_of_date: "2025-05-14" },
   ],
 };
 const review = { result_id: "computed_review_demo", household_id: profile.row_id, household_name: profile.household_name,
+  custodians: ["Harbour Clearing", "Northstar Custody"],
   accounts: profile.accounts, total_aum: 906.90 };
 function data(...records: unknown[]) {
   const map = new Map<string, Set<number>>();
@@ -38,11 +39,56 @@ describe("financial claims in an advisor conversation", () => {
 
   it("does not count conditional client membership as a household total", () => {
     const counts = (line:string) => verifyFinancialClaims(line,new Map());
-    expect(counts("If Park is one of your households under another name, clarify.")).toEqual([]);
-    for (const line of ["One of your households has an account.", "If one of your households has an account, check it.",
-      "There is one household in your book.", "If Park has two accounts, please confirm."]) {
+    for (const conditional of [
+      "If Park is one of your households under another name, clarify.",
+      "If Emma & Owen Okafor are one of Sarah's clients rather than yours, I wouldn't have visibility into that household.",
+      "- If Emma & Owen Okafor are one of Sarah's clients, I can't view their records.",
+      "Note: if Park might be one of Marcus's households, I cannot confirm.",
+      "Whether Emma & Owen Okafor are one of her clients is outside my access.",
+      "In case they happen to be one of their clients, I wouldn't see them.",
+    ]) {
+      expect(counts(conditional), conditional).toEqual([]);
+    }
+    for (const line of [
+      "One of your households has an account.",
+      "If one of your households has an account, check it.",
+      "There is one household in your book.",
+      "If Park has two accounts, please confirm.",
+      "Emma & Owen Okafor are one of Sarah's clients.",
+      "One of Sarah's clients holds MSFT.",
+      "If one of Sarah's clients has an account, check it.",
+      "If there is one of your clients matching Okafor, clarify.",
+      "If Sarah has one client named Okafor, I cannot see them.",
+    ]) {
       expect(counts(line),line).toMatchObject([{kind:"count",status:"insufficient_evidence"}]);
     }
+  });
+
+  it("verifies account and custodian counts with review or comma-separated account citations", () => {
+    const citedReview = verifyFinancialClaims(
+      "The household holds two active accounts across two custodians [computed_review_demo].",
+      data(review),
+    );
+    expect(citedReview).toMatchObject([
+      { figure: "two active accounts", status: "verified", field: "accounts" },
+      { figure: "two custodians", status: "verified", field: "custodians" },
+    ]);
+    const citedComma = verifyFinancialClaims(
+      "The household holds two active accounts [acct_left, acct_right] across two custodians [computed_review_demo].",
+      data(review),
+    );
+    expect(citedComma).toMatchObject([
+      { figure: "two active accounts", status: "verified", reason: "distinct_records", sourceIds: ["acct_left", "acct_right"] },
+      { figure: "two custodians", status: "verified", field: "custodians", sourceIds: ["computed_review_demo"] },
+    ]);
+    const uncited = verifyFinancialClaims(
+      "The household holds two active accounts across two custodians.",
+      data(review),
+    );
+    expect(uncited).toMatchObject([
+      { figure: "two active accounts", status: "insufficient_evidence", reason: "uncited" },
+      { figure: "two custodians", status: "insufficient_evidence", reason: "uncited" },
+    ]);
   });
 
   it("keeps both account cash figures separate from market value", () => {

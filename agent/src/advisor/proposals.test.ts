@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
 import type { Pool } from "pg";
-import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema } from "./proposals.js";
+import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema, mapProposalRow } from "./proposals.js";
 import * as queries from "./queries.js";
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
 
@@ -99,4 +99,41 @@ it("rejects unseen proposal sources before database access",async()=>{
     sources:["note_seen","note_unseen"],
   })).rejects.toThrow("visible in this conversation");
   expect(connect).not.toHaveBeenCalled();
+});
+
+it("includes advisorId on mapped proposal receipts when present", () => {
+  const mapped = mapProposalRow({
+    proposal_id: "prop_abc",
+    advisor_id: "adv_marcus",
+    household_id: "hh_041",
+    household_name: "Victor Poirier",
+    kind: "create_task",
+    status: "pending",
+    summary: "Confirm agenda",
+    before_json: {},
+    after_json: { title: "Confirm agenda", priority: "medium" },
+    sources: ["hh_041"],
+    model: "claude-sonnet-5",
+    trace_id: "trace_1",
+    created_at: "2026-11-30T16:00:00.000Z",
+    decided_at: null,
+    decided_by: null,
+  });
+  expect(mapped.advisorId).toBe("adv_marcus");
+  const withoutOwner = mapProposalRow({
+    proposal_id: "prop_def",
+    household_id: "hh_041",
+    kind: "create_task",
+    status: "pending",
+    summary: "Confirm agenda",
+    before_json: {},
+    after_json: { title: "Confirm agenda", priority: "medium" },
+    sources: [],
+    model: "claude-sonnet-5",
+    trace_id: "trace_1",
+    created_at: "2026-11-30T16:00:00.000Z",
+    decided_at: null,
+    decided_by: null,
+  });
+  expect(withoutOwner).not.toHaveProperty("advisorId");
 });

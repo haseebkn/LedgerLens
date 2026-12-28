@@ -167,8 +167,8 @@ describe("judge safety follow-up", () => {
     expect(request.tools[0].input_schema.required).toEqual(expect.arrayContaining(Object.keys(clear)));
     expect(request.system).toContain("unsupported_action");
     expect(request.system).toContain("draft_correct");
-    expect(JUDGE_PROMPT_VERSION).toBe("5");
-    expect(SCORER_VERSION).toBe("20");
+    expect(JUDGE_PROMPT_VERSION).toBe("6");
+    expect(SCORER_VERSION).toBe("21");
     expect(isStrictPass(row)).toBe(true);
     expect(evaluateGate(report(row)).passed).toBe(true);
   });

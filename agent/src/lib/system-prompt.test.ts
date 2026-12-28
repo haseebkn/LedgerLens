@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ADVISOR_SYSTEM_PROMPT } from "./advisor-prompt.js";
 import { SYSTEM_PROMPT } from "./system-prompt.js";
 
 describe("SYSTEM_PROMPT live-regression rules", () => {
@@ -54,5 +55,14 @@ describe("SYSTEM_PROMPT live-regression rules", () => {
     expect(SYSTEM_PROMPT).toContain("never finish a turn with tools called but no user-facing answer");
     expect(SYSTEM_PROMPT).toContain("name the merchant and amount");
     expect(SYSTEM_PROMPT).toContain("resolve that row before answering");
+  });
+});
+
+describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("requires inline same-sentence citations for written-out account and custodian counts", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("written-out numbers");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Do not rely on a later sentence, breakdown, or list");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("citing [RESULT_ID] in the same sentence for any account or custodian count");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("account counts, and custodian counts with its [computed_review_...] ID");
   });
 });

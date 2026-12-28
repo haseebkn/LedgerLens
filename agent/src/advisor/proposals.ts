@@ -49,6 +49,7 @@ export type ProposalStatus = "pending" | "approved" | "rejected";
 
 export interface ProposalRecord {
   proposalId: string;
+  advisorId?: string;
   householdId: string;
   householdName: string;
   kind: ProposalKind;
@@ -91,6 +92,7 @@ const ALLOWED_CRM_COLUMNS: Record<string, string> = {
 export function mapProposalRow(row: Record<string, unknown>): ProposalRecord {
   return {
     proposalId: String(row["proposal_id"]),
+    ...(row["advisor_id"] != null ? { advisorId: String(row["advisor_id"]) } : {}),
     householdId: String(row["household_id"]),
     householdName: String(row["household_name"] ?? row["household_id"]),
     kind: row["kind"] as ProposalKind,
