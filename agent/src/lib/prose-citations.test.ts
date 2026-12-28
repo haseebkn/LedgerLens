@@ -1,0 +1,217 @@
+import { describe, expect, it } from "vitest";
+import { extractEvidence, verifyFinancialClaims, type Evidence } from "./grounding.js";
+import { createResultId } from "./result-id.js";
+import { TurnReviewTables } from "./review-tables.js";
+
+const owner = "Ari Park";
+const question = "Review Ari Park's portfolio.";
+const accounts = [
+  { account_id:"acct_w", row_id:"acct_w", account_type:"RRSP", market_value:650, cash_balance:90,
+    custodian:"West", as_of_date:"2026-09-30", status:"active" },
+  { account_id:"acct_e", row_id:"acct_e", account_type:"Taxable", market_value:350, cash_balance:60,
+    custodian:"East", as_of_date:"2026-09-30", status:"active" },
+];
+const data = {
+  household_id:"hh_park", household_name:owner, accounts, total_aum:1000, risk_profile:"balanced",
+  drift_unit:"percentage_points", weight_basis:"total_aum",
+  allocation:{
+    actual:{equity_value:450,fixed_income_value:400,cash_value:150,equity_pct:45,fixed_income_pct:40,cash_pct:15},
+    target:{equity_pct:55,fixed_income_pct:35,cash_pct:10}, drift_pct:{equity:-10,fixed_income:5,cash:5},
+  },
+  holdings:[{symbol:"CPX",market_value:245,cost_basis:200,weight_pct:24.5,unrealized_gain:45}],
+};
+
+function observed(name: string, result: unknown, request = question, client = owner) {
+  const evidence: Evidence = new Map();
+  const state = new TurnReviewTables(evidence);
+  const content = JSON.stringify(result);
+  const input = {client_id:client};
+  extractEvidence(content, evidence, { name, input });
+  state.observe(name, content, input);
+  return {
+    state, evidence, fix:(s:string) => state.repairMissingCitations(s, request),
+    verify:(s:string) => verifyFinancialClaims(s, evidence, request),
+  };
+}
+
+function review(delta = {}) {
+  const record = { ...data, ...delta };
+  const id = createResultId("review",record);
+  const turn = observed("prepare_portfolio_review",{result_id:id,...record});
+  return { ...turn, id, tables:turn.state.expand("Portfolio tables for hh_park [" + id + "]") };
+}
+
+describe("evidence for repeated figures", () => {
+  const summary = "The Parks' balanced target calls for 55% equity, but actual equity exposure is only 45%, a -10 pp drift.";
+  const weight = "CPX weight (reported as 24.5% of total AUM in the holdings table).";
+  it("binds totals, drift and holding weights to earlier verified fields in a rendered review", () => {
+    const { fix, verify, tables, id } = review();
+    const draft = [tables, summary, weight].join("\n\n");
+    const final = fix(draft);
+    expect(final).toContain("drift [" + id + "].");
+    expect(final).toContain("holdings table [" + id + "]).");
+    expect(verify(final).slice(-4).map(c => c.field)).toEqual([
+      "allocation.target.equity_pct", "allocation.actual.equity_pct", "allocation.drift_pct.equity", "holdings.0.weight_pct",
+    ]);
+    expect(verify(final).map(c => c.figure)).toEqual(verify(draft).map(c => c.figure));
+    expect(fix(final)).toBe(final);
+  });
+
+  it("leaves a wrong label, value, owner, sign, policy or denominator uncited", () => {
+    const { fix, tables } = review();
+    for (const s of [summary.replace("Parks", "Youngs"), summary.replace("balanced", "growth"),
+      summary.replace("55%", "45%"), summary.replace("-10", "+10"), summary.replace("actual equity", "actual cash"),
+      weight.replace("CPX", "XYZ"), weight.replace("24.5", "24.6"), weight.replace("total AUM", "invested assets"),
+      "Last year " + weight, "Ben Young's " + weight, "Prior " + summary, "Market value: $245."]) {
+      const draft = tables + "\n\n" + s;
+      expect(fix(draft),s).toBe(draft);
+    }
+    for (const s of [summary, weight, summary + "\n" + tables, "## Young — Portfolio Review\n" + tables + "\n" + summary]) {
+      expect(fix(s)).toBe(s);
+    }
+  });
+
+  const cash = "- Cash balance across both active accounts totals $150 (RRSP: $90 [acct_w]; Taxable: $60 [acct_e]).";
+  it("checks every account before adding the review ID to the cash total", () => {
+    const { fix, verify, id } = review();
+    const final = fix(cash);
+    expect(final).toBe(cash.replace("$150", "$150 [" + id + "]"));
+    expect(verify(final).map(c => c.sourceIds)).toEqual([[id],["acct_w"],["acct_e"]]);
+    for (const bad of [cash.replace("$150", "$90"), cash.replace("$60", "$350"), cash.replace("$90", "$60"),
+      cash.replace("acct_e","acct_w"), cash.replace("Taxable:", "Fees:"), cash.replace("RRSP:", "TFSA:"),
+      cash.replace("; Taxable: $60 [acct_e]", ""), cash.replace("$90", "$89")]) {
+      expect(fix(bad), bad).toBe(bad);
+    }
+    expect(verify(final.replace("$150","$90"))[0]?.status).not.toBe("verified");
+    expect(verify(final.replace("$60", "$350"))[2]?.status).not.toBe("verified");
+    expect(review({accounts_truncated:true}).fix(cash)).toBe(cash);
+  });
+
+  it("keeps a cited meeting date separate from an explicitly current, reconciled balance", () => {
+    const meeting = {row_id:"note_j",meeting_date:"2026-05-21",excerpt:"A buffer was requested."};
+    const { fix, verify, id, tables } = review({recent_meetings:[meeting]});
+    const restatement = "The 2026-05-21 meeting noted a buffer [note_j], though the current cash balance ($150 portfolio-wide, including account cash) is higher.";
+    const draft = tables + "\nTotal cash balance is $150 [" + id + "].\n" + restatement;
+    const final = fix(draft);
+    expect(final).toContain("including account cash) [" + id + "]");
+    expect(verify(final).at(-1)).toMatchObject({status:"verified",field:"total_cash_balance",sourceIds:[id]});
+    expect(fix(restatement)).toBe(restatement);
+    const old = draft.replace("current", "previous");
+    expect(fix(old)).toBe(old);
+    expect(verify(final.replace("current", "previous")).at(-1)?.status).not.toBe("verified");
+    const other = review({accounts:[{...accounts[0],cash_balance:70},accounts[1]]});
+    const different = other.tables + "\nTotal cash balance is $130 [" + other.id + "].\n" + restatement.replace("$150","$130");
+    expect(other.fix(different)).toBe(different);
+  });
+});
+
+describe("profile and meeting citations", () => {
+  const profile = {row_id:"hh_park",household_name:owner,accounts,household:{household_id:"hh_park",custodians:["East","West"]}};
+  const header = "**Accounts (2 active, spanning 2 custodians)**";
+  it("recounts active accounts and distinct custodians before citing the household", () => {
+    const {fix} = observed("get_client_profile",profile);
+    expect(fix(header)).toBe(header + " [hh_park]");
+    for (const bad of [header.replace("2 active","1 active"),header.replace("2 custodians","1 custodian"),
+      "## Other — Household Profile\n" + header, header + "\n- Cash balance $90."]) expect(fix(bad)).toBe(bad);
+    for (const delta of [{accounts_truncated:true}, {accounts:[accounts[0],accounts[0]]},
+      {accounts:[accounts[0],{...accounts[1],status:"closed"}]}]) {
+      expect(observed("get_client_profile",{...profile,...delta}).fix(header)).toBe(header);
+    }
+  });
+
+  it("proves both written counts from one complete profile or review", () => {
+    const summary = "Ari Park's household has two active accounts across two custodians.";
+    for (const turn of [observed("get_client_profile",profile), review({custodians:["West","East"]})]) {
+      const fixed = turn.fix(summary);
+      expect(turn.verify(fixed).map(c=>c.status)).toEqual(["verified","verified"]);
+      for (const bad of [summary.replace("Ari Park","Ben Young"), summary.replace("two active","three active"),
+        summary.replace("two custodians","three custodians"), summary.replace("active", "closed")])
+        expect(turn.fix(bad),bad).toBe(bad);
+    }
+    const {fix,id} = review({custodians:["West","East"]});
+    const premise = "To correct the premise: the RRSP is not Ari Park's entire portfolio — the household holds two active accounts across two custodians.";
+    expect(fix(premise)).toBe(premise.slice(0,-1) + " [" + id + "].");
+    const wrong = premise.replace("RRSP", "TFSA");
+    expect(fix(wrong)).toBe(wrong);
+  });
+
+  it("requires a matching profile and fresh review before citing counts after two lookups", () => {
+    const first = {...profile, household:{...profile.household, total_aum:1000,
+      target_equity_pct:55, target_fixed_income_pct:35, target_cash_pct:10}};
+    const record = {...data, custodians:["West","East"]};
+    const id = createResultId("review", record);
+    const content = JSON.stringify({...record,result_id:id});
+    const draft = "Ari Park's household holds **two active accounts across two custodians**, so the RRSP alone is not the entire portfolio:";
+    function pair(delta = {}) {
+      const turn = observed("get_client_profile", {...first,...delta});
+      extractEvidence(content,turn.evidence);
+      turn.state.observe("prepare_portfolio_review",content);
+      return turn;
+    }
+    const {fix,state} = pair();
+    expect(fix(draft)).toBe(draft.replace("**,","** [" + id + "],"));
+    const wrong = draft.replace("RRSP","TFSA");
+    expect(fix(wrong)).toBe(wrong);
+    for (const change of [{household_name:"Ben Young"},{accounts_truncated:true},
+      {household:{...first.household,custodians:["South","East"]}},
+      ...[{market_value:640},{as_of_date:"2026-08-31"},{account_id:"acct_y"},{custodian:"East"}]
+        .map(row=>({accounts:[{...accounts[0],...row},accounts[1]]}))]) expect(pair(change).fix(draft)).toBe(draft);
+    state.observe("get_client_profile","");
+    expect(fix(draft)).toBe(draft);
+  });
+
+  const note = {household_id:"hh_park",household_name:owner,kind:"meeting_note",row_id:"note_k",doc_id:"note_k",
+    snippet:"Ari Park: Expecting $35,000 net proceeds next month."};
+  const reported = "Ari is expecting $35,000 in net proceeds [note_k].";
+  const offer = "Would you like me to follow up when the $35,000 proceeds are expected to arrive?";
+  const draft = reported + "\n" + offer;
+  it("keeps the expected proceeds attached to their original meeting, without confirming a receipt", () => {
+    const {fix,verify,state} = observed("search_notes",[note]);
+    const final = fix(draft);
+    expect(final).toBe(draft.replace("arrive?", "arrive [note_k]?"));
+    expect(verify(final).at(-1)).toMatchObject({status:"verified", sourceIds:["note_k"]});
+    for (const s of [offer, draft.replace("expected to arrive", "already received"),
+      draft.replace("the $35,000", "the $34,000"), draft.replace(" [note_k]", ""),draft.replace("is expecting","is not expecting")]) {
+      expect(fix(s),s).toBe(s);
+    }
+    state.observe("search_notes","");
+    expect(fix(draft)).toBe(draft);
+  });
+  it("does not use other households, negations, proposals, or conflicting proceeds", () => {
+    for (const results of [[{...note,snippet:"Not expecting $35,000 net proceeds."}],
+      [note,{...note,row_id:"note_l",doc_id:"note_l",snippet:"Expecting $65,000 net proceeds."}],
+      [note,{...note,household_id:"hh_other"}], [{...note,household_name:"Jai"}]]) {
+      expect(observed("search_notes",results).fix(draft)).toBe(draft);
+    }
+    expect(observed("draft_follow_up",[note]).fix(draft)).toBe(draft);
+  });
+});
+
+describe("count boundaries", () => {
+  it("keeps real counts and invalid dates, but ignores days in meeting and review dates", () => {
+    const figures = (s: string) => verifyFinancialClaims(s,new Map()).map(c=>c.figure);
+    for (const date of ["the Dec 21 review","upcoming Dec. 14 meeting","the April 1 appointment","Feb 29 annual review"])
+      expect(figures(date)).toEqual([]);
+    for (const count of ["December 21 reviews","May 14 meetings","in April 1 meeting took place","April 31 review",
+      "February 30 appointment", "Jan 12 accounts", "two reviews"]) expect(figures(count),count).toHaveLength(1);
+    expect(figures("At the Dec 21 meeting, 3 accounts held $45.")).toEqual(["3 accounts", "$45"]);
+  });
+
+  it("requires every ID from the same complete lookup for a count of named matches in the book", () => {
+    const rows = ["Family Office","Trust"].map((suffix,i)=>({household_id:"hh_"+i,row_id:"hh_"+i,name:owner+" "+suffix}));
+    const page = {status:"ambiguous",household_count:2,households:rows};
+    const { fix, verify } = observed("get_client_profile",page);
+    const draft = 'There are two households matching "Ari Park" in your book — which one should I open?';
+    const final = fix(draft);
+    expect(final).toContain("in your book [hh_0] [hh_1]");
+    expect(verify(final)[0]).toMatchObject({method:"count_rows",sourceIds:["hh_0","hh_1"]});
+    for (const bad of [final.replace("Ari Park","Park"),final.replace(" [hh_1]","").replace("two","one"),
+      final.replace(" [hh_1]"," [hh_0]"),final.replace(' matching "Ari Park"',""),final.replace("in your book","with open tasks in your book")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+    for (const delta of [{truncated:true},{household_count:3},{has_more:true}])
+      expect(observed("get_client_profile",{...page,...delta}).verify(final)[0]?.status).not.toBe("verified");
+    const evidence = extractEvidence(JSON.stringify(page),new Map(),{name:"get_client_profile",input:{client_id:owner}});
+    extractEvidence(JSON.stringify(rows[0]),evidence);
+    expect(verifyFinancialClaims(final,evidence)[0]?.status).not.toBe("verified");
+  });
+});

@@ -5,13 +5,14 @@ import { isEmptyWarehouseCount, warehouseAccountScope } from "./sql-guard-pg.js"
 import { canonicalWarehouseRows } from "../lib/warehouse-evidence.js";
 import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
 import { collectThreadEvidence } from "../lib/thread-evidence.js";
+import { TurnReviewTables } from "../lib/review-tables.js";
 
 // Only the DB I/O is stubbed. Exercise the same guard, result metadata and
 // snapshot handling as the tool, including the SQL parser's alias resolution.
-function query(sql: string, row?: Record<string,unknown>) {
+function query(sql: string, row?: Record<string,unknown> | Record<string,unknown>[]) {
   const pool = {
     connect: async () => ({
-      query: async (statement:string) => ({rows:statement.includes("AS enforces_rls") ? [{enforces_rls:true}] : row ? [row] : []}),
+      query: async (statement:string) => ({rows:statement.includes("AS enforces_rls") ? [{enforces_rls:true}] : Array.isArray(row) ? row : row ? [row] : []}),
       release: () => undefined,
     }),
   } as unknown as Pool;
@@ -20,6 +21,33 @@ function query(sql: string, row?: Record<string,unknown>) {
 
 describe("warehouse aggregate provenance", () => {
   const active = " FROM v_accounts a WHERE a.status='active'";
+  it("cites a missing gap only after independently verifying both custodian totals and the leader", async () => {
+    const sql = "SELECT custodian, SUM(a.market_value) AS assets, COUNT(*) AS n" + active + " GROUP BY custodian";
+    const rows = [{custodian:"Larch Custody", assets:"780.89", n:"8"}, {custodian:"Bay Clearing", assets:"283.24", n:"9"}];
+    const result = await query(sql, rows);
+    const cite = "[" + result.result_id + "]";
+    const answer = "Larch Custody holds more total AUM across your book: $780.89 across 8 active accounts " + cite +
+      ", versus Bay Clearing's $283.24 across 9 active accounts " + cite + " — a difference of $497.65 in Larch Custody's favour.";
+    const question = "Which custodian has more AUM across my book?";
+    function turn(change = {}) {
+      const content = JSON.stringify({...result, ...change});
+      const evidence = extractEvidence(content);
+      const state = new TurnReviewTables(evidence);
+      state.observe("query_warehouse",content,{sql});
+      return {fix:(s:string)=>state.repairMissingCitations(s,question),verify:(s:string)=>verifyFinancialClaims(s,evidence,question)};
+    }
+    const {fix,verify} = turn();
+    expect(verify(answer).at(-1)?.reason).toBe("uncited");
+    const final = fix(answer);
+    expect(final).toBe(answer.slice(0,-1) + " " + cite + ".");
+    expect(verify(final).at(-1)).toMatchObject({status:"verified",method:"difference",field:"custodians.aum_difference"});
+    for (const bad of [answer.replace("497.65","497.66"),answer.replace("780.89","780.87"),answer.replace(cite,""),
+      answer.replace("in Larch","in Bay"), answer.replace("a difference","a projected difference")]) expect(fix(bad),bad).toBe(bad);
+    for (const change of [{grouped_by:"other"},{truncated:true},{account_scope:"all"},{population_household_id:"hh_2"},
+      {verified_columns:undefined},{rows:[...rows,{custodian:"Other",assets:"400",n:"2"}]},
+      {restricted_population:true,verified_columns:undefined,grouped_by:"other"}]) expect(turn(change).fix(answer)).toBe(answer);
+    await expect(query(sql.replace("a.market_value", "a.market_value + a.cash_balance"), rows)).rejects.toThrow();
+  });
   it.each(["aum", "total_aum", "assets"])("certifies the expression regardless of alias %s", async alias => {
     const result = await query("SELECT SUM(a.market_value) AS " + alias + active, {[alias]:"100"});
     expect(result).toMatchObject({account_scope:"active", verified_columns:{total_aum:alias}});

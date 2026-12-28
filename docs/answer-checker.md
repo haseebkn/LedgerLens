@@ -2,6 +2,20 @@
 
 The checker evaluates each recognized amount, percentage, percentage-point gap, credit score and record count against evidence from the conversation. It records the supporting fields and source IDs when it can verify a claim. Missing evidence and contradictory values both prevent full credit.
 
+## Missing citations in advisor replies
+
+After auditing the original draft and rendering portfolio tables, the [agent loop](../agent/src/agent-loop.ts) can insert sources into a completed first-turn reply. An invalid draft citation or interrupted answer disables these insertions. Each repair requires a single successful tool call, with one exception for counts confirmed by two matching records.
+
+- For a current allocation table, all three asset classes must appear exactly once. The actual weights, targets and signed drift must match the review. The agent recomputes the actual weights and drift and adds a Source column only if all nine cells verify.
+- For a heading listing policy weights, all three labelled percentages must match the current target. Adding the source cannot change any claim in the following list.
+- For a count of households matching a quoted name, the name must match the profile query and appear in the request. The checker must confirm the count from every distinct household ID. A full ten-row page cannot establish the total. The advisor still needs to choose a household.
+- An active account count and custodian count must agree with the distinct accounts and custodians. A review immediately after a profile can supply these counts only when both records agree on the household, accounts, valuation dates, balances and policy targets.
+- A repeated holding weight, allocation or signed drift must match the same verified field earlier in the reply. A cash total must reconcile with every cited account or repeat an earlier verified balance that also agrees with the cash allocation.
+- An offer to follow up on expected proceeds can repeat a verified amount from the same meeting note. The note must support the expectation and show no conflicting amount or receipt.
+- A custodian difference requires two verified active AUM totals in the same complete warehouse result. The amount must agree to the cent and the answer must identify the correct leader.
+
+The [insertion check](../agent/src/lib/answer-citations.ts) runs the financial checker on the proposed reply. It requires every newly cited figure to verify against its intended source and preserves the figures and all other claim decisions. The original citation audit remains separate. See the regression tests for [tables and lookups](../agent/src/lib/answer-citations.test.ts), [prose](../agent/src/lib/prose-citations.test.ts) and [warehouse results](../agent/src/advisor/warehouse-evidence.test.ts), and the [offline replay](financial-reliability.md#missing-citation-replay).
+
 ## Reading a claim
 
 - When one clause states two figures, each label names the figure it touches. An account's cash balance cannot be verified as its market value, or the other way round.

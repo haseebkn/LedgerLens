@@ -4,6 +4,8 @@ import { createResultId } from "./result-id.js";
 import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileCounts, citeReviewProse } from "./prose-citations.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
 const asset = ["equity","fixed_income","cash"] as const;
@@ -227,6 +229,11 @@ export class TurnReviewTables {
   private profile?: ToolRow;
   private households=new Set<string>();
   private ambiguous=false;
+  private observations=0;
+  private initialProfile?: ToolRow;
+  private lookup?: {query:string; record:ToolRow};
+  private notes?: {client:string; rows:unknown[]};
+  private warehouse?: ToolRow;
   constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
 
   private noteOwner(row:unknown) {
@@ -237,7 +244,8 @@ export class TurnReviewTables {
     }
   }
 
-  observe(name:string,content:string) {
+  observe(name:string,content:string,input?:unknown) {
+    this.observations++;
     // A later tool call (even a failed refresh) invalidates the profile fallback.
     this.profile=undefined;
     const activity=name==="get_client_activity";
@@ -258,6 +266,10 @@ export class TurnReviewTables {
     this.noteOwner(record);
     if (Array.isArray(record)) record.forEach(row=>this.noteOwner(row));
     if (rowObject(record)) {
+      if (this.observations===1 && profile && record.status==="ambiguous" &&
+          rowObject(input) && typeof input.client_id==="string") {
+        this.lookup={query:input.client_id.trim(),record};
+      }
       for (const rows of [record.households,record.clients,record.rows,record.hits]) {
         if (Array.isArray(rows)) rows.forEach(row=>this.noteOwner(row));
       }
@@ -270,11 +282,16 @@ export class TurnReviewTables {
       this.ambiguous=true;
       return;
     }
+    if (name==="search_notes" && Array.isArray(record) && rowObject(input) && typeof input.client_id==="string") {
+      this.notes={client:input.client_id.trim(),rows:record};
+    }
     if (!rowObject(record)) return;
+    if (name==="query_warehouse") this.warehouse=record;
     if (profile) {
       const id=[record.household_id,record.row_id,rowObject(record.household) && record.household.household_id].find(householdId);
       if (id && record.row_id===id && rowObject(record.household) && record.household.household_id===id &&
           !record.partial_result && !record.truncated && Array.isArray(record.accounts)) this.profile=record;
+      if (this.observations===1) this.initialProfile=this.profile;
       if (!id) this.activity=undefined;
       if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;
       this.current=previous;
@@ -294,6 +311,25 @@ export class TurnReviewTables {
     if (activity) this.activity=result;
     else if (Array.isArray(record.accounts) && record.accounts.length &&
       record.weight_basis==="total_aum" && record.drift_unit==="percentage_points") this.current=result;
+  }
+
+  // Two calls may support account counts only when the latest review
+  // confirms the complete, immediately preceding profile.
+  repairMissingCitations(text:string, question:string, asOf?:string) {
+    if (!this.evidence) return text;
+    const context={evidence:this.evidence,question,asOf};
+    if (this.observations===2 && this.initialProfile && this.current && this.households.size===1 &&
+        this.initialProfile.row_id===this.current.household && sameProfile(this.initialProfile,this.current.record)) {
+      return citeProfileCounts(text,this.initialProfile,context,this.current.record);
+    }
+    if (this.observations!==1) return text;
+    if (this.lookup) return citeHouseholdMatches(text,this.lookup.record,this.lookup.query,context);
+    if (this.notes) return citeExpectedProceeds(text,this.notes.rows,this.notes.client,context);
+    if (this.warehouse) return citeCustodianGap(text,this.warehouse,context);
+    if (this.profile) return citeProfileCounts(text,this.profile,context);
+    if (!this.current || this.households.size!==1) return text;
+    const {record,id}=this.current;
+    return citeReviewProse(citeAllocation(text,record,id,context),record,id,context);
   }
 
   // A profile may be cited by household even though a bullet explicitly names

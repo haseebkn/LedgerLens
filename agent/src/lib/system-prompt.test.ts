@@ -70,6 +70,13 @@ describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("requires repeated figures, differences and ambiguous match counts to carry their own evidence", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Cite each repeated figure again");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("difference and its sources together");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("cite every matching [hh_...] in that sentence");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("do not repeat the table or its figures in a summary");
+  });
+
   it("separates account returns from the household summary in client profiles", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("only that account's [acct_...] from accounts[].row_id");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("account's YTD return separate from the household's weighted return");

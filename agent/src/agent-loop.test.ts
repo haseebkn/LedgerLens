@@ -28,6 +28,7 @@ function makeStream(options: {
   tool?: boolean;
   review?: boolean;
   toolName?: string;
+  toolInput?: Record<string, unknown>;
   usage?: Record<string, number>;
   waitAfterText?: Promise<void>;
 } = {}) {
@@ -35,7 +36,7 @@ function makeStream(options: {
   const message = {
     content: [
       ...texts.map((text) => ({ type: "text", text })),
-      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.toolName ?? (options.review ? "prepare_portfolio_review" : "query_warehouse"), input: {} }] : []),
+      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.toolName ?? (options.review ? "prepare_portfolio_review" : "query_warehouse"), input: options.toolInput ?? {} }] : []),
     ],
     stop_reason: options.tool ? "tool_use" : "end_turn",
     usage: options.usage ?? { input_tokens: 100, output_tokens: 20 },
@@ -489,6 +490,67 @@ import { advanceThreadAnswer, threadDisplayEvents } from "./lib/thread-evidence.
 
 describe("offline portfolio rendering through the stream and saved thread", () => {
   const {line,content,id}=reviewExample();
+  it.each(["complete", "max_tokens", "history", "fabricated", "name collision"])("audits the original match count and its delivered citations (%s)", async mode => {
+    const query = "Jordan Lane";
+    const opening = 'I found two households matching "Jordan Lane".';
+    const reply = makeStream({texts:[opening + (mode === "fabricated" ? "\n[hh_invented]" : "")]});
+    if (mode === "max_tokens") (await reply.finalMessage()).stop_reason = "max_tokens";
+    const ids = ["hh_lane_family", "hh_lane_trust"];
+    // "Jordan Lane Family" normalizes to the search name itself. The checker
+    // then scopes the claim to one owner and cannot confirm the full count.
+    const family = mode === "name collision" ? " Family" : " Family Office";
+    configureRunner([makeStream({tool:true, toolName:"get_client_profile", toolInput:{client_id:query}}), reply],
+      JSON.stringify({status:"ambiguous", household_count:2, households:ids.map((id, i) =>
+        ({row_id:id, household_id:id, name:query + (i ? " Trust" : family)}))}));
+    const events: AgentStreamEvent[] = [], draft: string[] = [];
+    const advisorContext = {pool:{} as Pool, tenant:{firmId:"firm", advisorId:"adv_sarah", advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({
+      history:mode === "history" ? [{role:"user", content:"Earlier lookup"}] : [],
+      advisorContext, userMessage:"Look up Jordan Lane.", onDraftCitations:ids=>draft.push(...ids),
+    })) events.push(e);
+    const complete = mode === "complete";
+    expect(draft).toEqual(mode === "fabricated" ? ["hh_invented"] : []);
+    expect(events.reduce(advanceThreadAnswer, "").trim()).toBe(complete ?
+      'I found two households matching "Jordan Lane" [hh_lane_family] [hh_lane_trust].' : opening);
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(complete ? ids : []);
+    expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(complete ? 0 : 1);
+    expect(events.at(-1)).toMatchObject({type:"done", repaired:complete || mode === "fabricated"});
+  });
+
+  it("checks repeated figures against a rendered directive and delivers one combined correction", async () => {
+    const data = JSON.parse(content);
+    delete data.result_id;
+    data.household_name = "Sierra";
+    data.accounts[0].as_of_date = "2026-10-31";
+    const source = createResultId("review", data);
+    const grid = [
+      "| Asset | Actual | Target | Drift |", "|---|---|---|---|",
+      "| Cash | 20% | 10% | 10 pp |", "| Equity | 50% | 55% | -5 pp |", "| Fixed income | 30% | 35% | -5 pp |",
+    ].join("\n");
+    const weight = "KLM concentration (shown at 50% of total AUM in the holdings table above).";
+    const answer = "## Sierra — Portfolio Review\n\n" + line.replace(id, source) + "\n\nAllocation:\n\n" + grid + "\n\n" + weight;
+    configureRunner([makeStream({tool:true, review:true, texts:["Checking."]}), makeStream({texts:[answer]})],
+      JSON.stringify({result_id:source, ...data}));
+    const events: AgentStreamEvent[] = [], draft: string[] = [];
+    let claims: FinancialClaim[] = [];
+    const advisorContext = {pool:{} as Pool, tenant:{firmId:"firm", advisorId:"adv_sarah", advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({
+      history:[], advisorContext, userMessage:"Review Sierra's portfolio.",
+      onDraftCitations:ids=>draft.push(...ids), onFinancialClaims:value=>{claims=value;},
+    })) events.push(e);
+    expect(draft).toEqual([source]);
+    expect(events.filter(e=>e.type==="text_correction").map(e=>e.correctionType)).toEqual(["repair_and_render"]);
+    const delivered = events.reduce(advanceThreadAnswer, "");
+    expect(delivered).toContain("Checking.\n\n## Sierra");
+    expect(delivered).not.toContain("Portfolio tables for");
+    expect(delivered).toContain("| Cash | 20% | 10% | 10 pp | [" + source + "] |");
+    expect(delivered).toContain("holdings table above [" + source + "]).");
+    expect(claims).toHaveLength(25);
+    expect(claims.at(-1)).toMatchObject({ field:"holdings.0.weight_pct", sourceIds:[source] });
+    expect(claims.every(c=>c.status==="verified" && c.sourceIds[0]===source)).toBe(true);
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+    expect(events.at(-1)).toMatchObject({type:"done", repaired:true});
+  });
   it.each(["end_turn","max_tokens"])("keeps the original account citation audit on %s", async stop=>{
     const bullet = "- RRSP acct_north — North Clearing (NC-134), market value $900, cash $80, YTD return 4.25%, as of 2026-11-30 [hh_park]";
     const reply = makeStream({texts:[bullet]});

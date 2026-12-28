@@ -300,9 +300,9 @@ export async function* runAgentTurn(params: {
                 const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content) ?? "";
                 if (!block.is_error) {
                   for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
-                  extractEvidence(text, evidence);
                   const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
-                  if (call) tables?.observe(call.name,text);
+                  extractEvidence(text, evidence, call);
+                  if (call) tables?.observe(call.name,text,call.input);
                   if (call) params.onToolEvidence?.({ id: call.id, name: call.name, input: call.input, content: text });
                 }
                 if (block.is_error) {
@@ -439,13 +439,16 @@ export async function* runAgentTurn(params: {
   // answer containing control lines, even between two corrections.
   const validation = validateCitations(finalText, seenRowIds);
   params.onDraftCitations?.(validation.citedIds);
+  const asOf = localCalendarDate(now,env.USER_TIME_ZONE);
   let repaired = false;
   // Only the final reply can use the last tool result. Keep earlier text and
   // the original citation audit intact, including attempted fabrications.
-  if (validation.valid && tables && finalReply && finalStopReason === "end_turn") {
+  const canRepair = validation.valid && finalReply.length > 0 && finalStopReason === "end_turn";
+  const prefix = finalText.slice(0, finalText.length - finalReply.length);
+  if (canRepair && tables) {
     const corrected = tables.repairProfileCitations(finalReply);
     if (corrected !== finalReply) {
-      finalText = finalText.slice(0, -finalReply.length) + corrected;
+      finalText = prefix + corrected;
       repaired = true;
     }
   }
@@ -462,8 +465,18 @@ export async function* runAgentTurn(params: {
       durationMs: Date.now() - start, isError: !repaired };
   }
 
-  const expanded = tables?.expand(finalText, finalStopReason === "end_turn") ?? finalText;
+  let expanded = tables?.expand(finalText, finalStopReason === "end_turn") ?? finalText;
   const rendered = expanded !== finalText;
+  // A repeated figure needs the resolved table or fact as its witness. If a
+  // directive changed the pre-tool text we cannot safely split off the reply.
+  if (canRepair && tables && !params.history.length && expanded.startsWith(prefix)) {
+    const reply = expanded.slice(prefix.length);
+    const corrected = tables.repairMissingCitations(reply, params.userMessage, asOf);
+    if (corrected !== reply) {
+      expanded = prefix + corrected;
+      repaired = true;
+    }
+  }
   if (rendered || repaired) {
     finalText = expanded;
     firstTokenMs ??= Date.now() - startedAt;
@@ -471,7 +484,7 @@ export async function* runAgentTurn(params: {
       type: "text_correction", traceId, text: finalText,
       correctionType: repaired ? (rendered ? "repair_and_render" : "citation_repair") : "portfolio_render",
       reason: !validation.valid ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
-        : repaired ? "Cited the matching account for verified profile figures."
+        : repaired ? "Matched verified figures to their source records."
         : "Resolved the current portfolio evidence.",
     };
   }
@@ -488,7 +501,7 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage, localCalendarDate(now,env.USER_TIME_ZONE));
+  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage, asOf);
   params.onFinancialClaims?.(financialClaims);
   for (const warning of claimWarnings(financialClaims)) {
     yield { type: "citation_warning", traceId, ...warning };

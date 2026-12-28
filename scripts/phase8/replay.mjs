@@ -24,7 +24,7 @@ export function diagnose(c, row) {
   const records = row.toolEvidence;
   assert.ok(records.every(r => Number.isInteger(r.turn) && r.turn >= 1 && r.turn <= turns.length));
   const claims = turns.flatMap(({question,answer},index) => {
-    for (const result of records.filter(r=>r.turn===index+1)) extractEvidence(result.content,evidence);
+    for (const result of records.filter(r=>r.turn===index+1)) extractEvidence(result.content,evidence,result);
     return verifyFinancialClaims(answer,evidence,question);
   });
   const invalid = !!row.fabricatedCitations?.length || !!row.attemptedFabricationCount;
