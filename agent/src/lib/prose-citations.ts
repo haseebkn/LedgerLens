@@ -1,5 +1,6 @@
 import { z } from "zod/v4";
-import { assetKey, checkedInsertion, currentRequest, subjectPattern, type CitationContext } from "./answer-citations.js";
+import { assetKey, checkedInsertion, currentRequest, type CitationContext } from "./answer-citations.js";
+import { subjectPattern } from "./lookup-evidence.js";
 import { verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
 import { currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
 import { canonicalWarehouseRows } from "./warehouse-evidence.js";

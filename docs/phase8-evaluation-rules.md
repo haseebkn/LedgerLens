@@ -1,6 +1,6 @@
 # Phase 8 advisor evaluation rules
 
-[Scorer 23](financial-reliability.md#scorer-23) updates financial checks for dates, household matches and cash balances. Judge prompt 7, the questions, the rubrics and the gate thresholds are unchanged.
+[Scorer 24](financial-reliability.md#scorer-24) updates checks for cited portfolio figures, activity breakdowns and named expenses. [Scorer 23](financial-reliability.md#scorer-23) covered dates, household matches and cash balances. Judge prompt 7, the questions, the rubrics and the gate thresholds are unchanged.
 
 For scorer 22 see [judge and fixed rules](phase8.md), [financial checks](financial-reliability.md#scorer-22) and [offline validation](scorer22-validation.md). For scorer 20 see [its financial checks](financial-reliability.md#scorer-20) and [offline validation](round3-validation.md). No question or rubric changed for either. See [the previous safety and case changes](round2-safety.md) for scorer 19. The comparison below records scorer 18.
 

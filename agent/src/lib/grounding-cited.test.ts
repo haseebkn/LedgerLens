@@ -1,0 +1,178 @@
+import { describe, expect, it } from "vitest";
+import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+
+const review = {
+  result_id:"computed_review_spring", household_id:"hh_park", household_name:"Ari Park",
+  next_review_date:"2026-05-21", total_aum:1000, custodians:["Lake Trust", "Bay Clearing"],
+  accounts:[
+    {account_id:"acct_a", custodian:"Lake Trust", market_value:500, ytd_return_pct:8, as_of_date:"2026-04-30"},
+    {account_id:"acct_b", custodian:"Bay Clearing", market_value:300, ytd_return_pct:4, as_of_date:"2026-04-30"},
+    {account_id:"acct_c", custodian:"Lake Trust", market_value:200, ytd_return_pct:4, as_of_date:"2026-04-30"},
+  ],
+  allocation:{
+    actual:{equity_value:410, fixed_income_value:330, cash_value:260},
+    target:{equity_pct:55, fixed_income_pct:30, cash_pct:15},
+  },
+};
+
+function check(text:string, data=review) {
+  return verifyFinancialClaims(text+" ["+data.result_id+"]",extractEvidence(JSON.stringify(data)));
+}
+
+describe("a household summary with an explicit custodian list",()=>{
+  const names = "two custodians (Lake Trust, Bay Clearing)";
+  const totals = "Total AUM across **"+names+"** spanning three active accounts is $1,000.";
+  it("keeps the account count, AUM and return at household scope",()=>{
+    expect(check(totals.slice(0,-1)).map(c=>c.field)).toEqual(["custodians","accounts","total_aum"]);
+    const line = "Total active AUM is $1,000 across three active accounts with "+names+", weighted YTD return 6%";
+    expect(check(line).map(c=>c.field)).toEqual(["total_aum","accounts","custodians","weighted_ytd_return_pct"]);
+    expect(check("Ari Park holds three active accounts across "+names+", with total AUM of $1,000").at(-1)?.field).toBe("total_aum");
+    for (const bad of [line.replace("three","two"),line.replace("6%","4%"),line.replace("$1,000","$700"),
+      line.replace("Bay Clearing","Lake Trust"),line.replace("Bay Clearing","West"),line.replace("AUM","cash balance"),
+      line.replace("two custodians","three custodians"),"Other Person's "+line])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(totals.slice(0,-1),{...review,accounts:review.accounts.slice(0,2)}).at(-1)?.status).not.toBe("verified");
+  });
+  it("retains a specific custodian's scope outside the list",()=>{
+    expect(check("Bay Clearing: $300 across 1 active account").map(c=>c.status)).toEqual(["verified","verified"]);
+    expect(check("Bay Clearing: $1,000 across 3 active accounts").every(c=>c.status!=="verified")).toBe(true);
+  });
+  it("distinguishes the scheduled review from a common account valuation date",()=>{
+    const s="Next review 2026-05-21, all three accounts valued as of 2026-04-30, total active AUM $1,000 across "+names;
+    expect(check(s).map(c=>c.field)).toEqual(["accounts","total_aum","custodians"]);
+    for(const bad of [s.replace("04-30","04-29"), s.replace("05-21","05-22"), s.replace("Next review","As of")])
+      expect(check(bad).every(c=>c.status!=="verified"),bad).toBe(true);
+  });
+});
+
+describe("allocation labels in cited prose",()=>{
+  it("checks positive actual weights independently of the direction of drift",()=>{
+    const line="- **Equity is significantly underweight:** actual 41% vs. target 55%, a drift of ‑14 pp";
+    expect(check(line).map(c=>[c.field,c.value])).toEqual([
+      ["allocation.actual.equity_pct",41],["allocation.target.equity_pct",55],["allocation.drift_pct.equity",-14],
+    ]);
+    for(const bad of [line.replace("41%","55%"),line.replace("41%","-41%"),line.replace("55%","41%"),
+      line.replace("‑14","+14"),line.replace("‑14 pp","‑14%"),line.replace("underweight","overweight")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check("Cash is above target: actual 26% vs. target 15%, a drift of +11 pp")[0]?.field).toBe("allocation.actual.cash_pct");
+    expect(check("Fixed income is close to target: actual 33% vs. target 30%, a drift of +3 pp")[0]?.field).toBe("allocation.actual.fixed_income_pct");
+    expect(check("Equity: 41% actual vs. 55% target → drift of -14 pp").map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    expect(check("Equity is underweight by 14%")[0]?.status).not.toBe("verified");
+  });
+  it("binds each parenthesis to its own asset and measure",()=>{
+    const pair="Fixed income (33% vs. 30% target, +3 pp) and cash (26% vs. 15% target, +11 pp) are both overweight";
+    expect(check(pair).map(c=>c.field)).toEqual(["allocation.actual.fixed_income_pct","allocation.target.fixed_income_pct",
+      "allocation.drift_pct.fixed_income","allocation.actual.cash_pct","allocation.target.cash_pct","allocation.drift_pct.cash"]);
+    for(const bad of [pair.replace("15%","30%"),pair.replace("+3 pp","+11 pp"),pair.replace("+11 pp","+3 pp"),
+      pair.replace("cash","equity"),pair.replace("26%","15%"),pair.replace("30%","33%")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check("Cash is +11 pp over target while equity (-14 pp) and fixed income (+3 pp) differ").map(c=>c.field))
+      .toEqual(["allocation.drift_pct.cash","allocation.drift_pct.equity","allocation.drift_pct.fixed_income"]);
+  });
+});
+
+it("does not count the year of a dated review as the number of reviews",()=>{
+  expect(verifyFinancialClaims("In an April 2026 retirement cash-flow review, 3 accounts were discussed.",new Map()).map(c=>c.figure)).toEqual(["3 accounts"]);
+  for(const s of ["April 2026 retirement reviews", "2026 retirement reviews", "April 2026 accounts", "2026 technical review"])
+    expect(verifyFinancialClaims(s,new Map()),s).toHaveLength(1);
+});
+
+describe("cash flow explanations",()=>{
+  const activity = {
+    household_id:"hh_park", household_name:"Ari Park", result_id:"computed_activity_apr",
+    period:{start:"2026-04-01",end:"2026-05-01",end_inclusive:false},
+    totals:{contributions:600,withdrawals:-100}, transactions:[
+      {row_id:"txn_in",txn_type:"contribution",amount:600,account_type:"RRSP",txn_date:"2026-04-03"},
+      {row_id:"txn_out",txn_type:"withdrawal",amount:-100,account_type:"Taxable",txn_date:"2026-04-04"},
+    ],
+  };
+  const may={...activity,result_id:"computed_activity_may",
+    period:{start:"2026-05-01",end:"2026-06-01",end_inclusive:false},
+    totals:{contributions:900,withdrawals:0},transactions:[
+      {row_id:"txn_a",txn_type:"contribution",amount:650,account_type:"RRSP",txn_date:"2026-05-04"},
+      {row_id:"txn_b",txn_type:"contribution",amount:250,account_type:"TFSA",txn_date:"2026-05-21"},
+    ]};
+  const evidence=extractEvidence(JSON.stringify(may),extractEvidence(JSON.stringify(activity)));
+  const verify=(s:string)=>verifyFinancialClaims(s,evidence);
+  it("separates the net, a labelled contribution and a withdrawal",()=>{
+    const line="In April 2026, net cash flow was +$500 ($600 RRSP contribution less a $100 withdrawal) [computed_activity_apr].";
+    expect(verify(line).map(c=>[c.value,c.field])).toEqual([[500,"totals.net_flows"],[600,"transactions.0.amount"],[-100,"transactions.1.amount"]]);
+    const split = {...activity, transactions:[activity.transactions[0],
+      {...activity.transactions[1],amount:-40},{...activity.transactions[1],amount:-60,row_id:"txn_extra"}]};
+    for(const record of [split,{...activity,transactions_truncated:true}]) {
+      const claims=verifyFinancialClaims(line,extractEvidence(JSON.stringify(record)));
+      expect(claims[2]?.status).not.toBe("verified");
+    }
+    for(const bad of [line.replace("RRSP","TFSA"),line.replace("April","May"),line.replace("$100","$500"),
+      line.replace("+$500","+$600"),line.replace("withdrawal","contribution"),line.replace("$600","$500")])
+      expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+  it("keeps the account, date and row ID of each contribution",()=>{
+    const line="May 2026: RRSP contribution of $650 on 2026-05-04 [txn_a] plus a TFSA contribution of $250 on 2026-05-21 [txn_b].";
+    expect(verify(line).map(c=>c.sourceIds)).toEqual([["txn_a"],["txn_b"]]);
+    for(const bad of [line.replace("txn_a","txn_b"),line.replace("TFSA","RRSP"),line.replace("05-21","05-04"),
+      line.replace("650","250"),line.replace("May","April"),line.replace("RRSP contribution","RRSP withdrawal")])
+      expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+  it("treats a deposit described as the purpose of a withdrawal separately from a contribution",()=>{
+    const line="A $100 taxable-account withdrawal for a moving deposit on 2026-04-04 [txn_out].";
+    expect(verify(line)[0]).toMatchObject({status:"verified",value:-100,field:"transactions.1.amount"});
+    for(const bad of [line.replace("withdrawal","contribution"),line.replace("04-04","04-03"),line.replace("taxable","RRSP"),
+      line.replace("txn_out","txn_in"),line.replace("$100","+$100")]) expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+  });
+  it("checks both operands of a net inflow comparison in subject order",()=>{
+    const line="May's net inflow was $400 higher than April's ($900 vs. $500) [computed_activity_may][computed_activity_apr].";
+    expect(verify(line).map(c=>c.field)).toEqual(["totals.net_flows","totals.net_flows","totals.net_flows"]);
+    for(const bad of [line.replace("$500","$600"),line.replace("$900 vs. $500","$500 vs. $900"),
+      line.replace("higher","lower"),line.replace("May","April"),line.replace("net inflow","net inflow fees")])
+      expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+});
+
+describe("subjects in profiles and cited documents",()=>{
+  it("distinguishes a place name in the cited address from a client",()=>{
+    const address = "19 Hill St, King's Bay, NL";
+    const profile = {row_id:"hh_park",household_name:"Ari Park",household:{household_id:"hh_park",address,
+      target_equity_pct:55,target_fixed_income_pct:30,target_cash_pct:15}};
+    const text = "- Address on file: "+address+" — risk profile: balanced (target 55% equity / 30% fixed income / 15% cash) [hh_park]";
+    const verify=(s:string)=>verifyFinancialClaims(s,extractEvidence(JSON.stringify(profile)));
+    expect(verify(text).map(c=>c.field)).toEqual(["household.target_equity_pct","household.target_fixed_income_pct","household.target_cash_pct"]);
+    for (const bad of [text.replace("55%","30%"),text.replace("King's Bay","Ben's"),text.replace("risk profile","Ben's risk profile")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+  });
+
+  it("allows a beneficiary named in the family note even if a different client shares the given name",()=>{
+    const note={row_id:"note_park",household_id:"hh_park",household_name:"Ari Park",
+      snippet:"Lee was admitted to university. Estimated tuition and residence for Lee will be $15,500 per year."};
+    const other={row_id:"note_liu",household_id:"hh_liu",household_name:"Lee Liu",snippet:"Review portfolio."};
+    const line="Lee's admission, with estimated tuition and residence of $15,500/year [note_park].";
+    const question="Draft a message to Ari Park about Lee's tuition.";
+    const verify=(s:string, q=question, row=note)=>verifyFinancialClaims(s,extractEvidence(JSON.stringify([other,row])),q)[0];
+    expect(verify(line)).toMatchObject({status:"verified",sourceIds:["note_park"]});
+    for(const bad of [line.replace("Lee's","Ben's"),line.replace("Lee's","Lee Liu's"),line.replace("year","month"),
+      line.replace("note_park","note_liu"),line.replace("15,500","15,501")]) expect(verify(bad)?.status,bad).not.toBe("verified");
+    expect(verify(line,question.replace("Ari Park","Lee Liu"))?.status).not.toBe("verified");
+    expect(verify(line,question.replace("Ari Park","Ari Parker"))?.status).not.toBe("verified");
+    expect(verify(line,question.replace("Lee's","Ashlee's"))?.status).not.toBe("verified");
+    expect(verify(line,question,{...note,snippet:note.snippet.replaceAll("Lee","Ben")})?.status).not.toBe("verified");
+  });
+
+  it("does not certify transactions from meeting notes",()=>{
+    const evidence=extractEvidence(JSON.stringify({row_id:"note_a",excerpt:"I contributed $600 in April."}));
+    for(const s of ["The client mentioned contributing $600 in April","The client contributed $600","There was a $600 contribution"])
+      expect(verifyFinancialClaims(s+" [note_a]",evidence)[0]?.status,s).not.toBe("verified");
+  });
+});
+
+describe("largest absolute allocation gap",()=>{
+  const data={...review,allocation:{...review.allocation,actual:{equity_value:411,fixed_income_value:329,cash_value:260}}};
+  const line="The portfolio is underweight equity and overweight both fixed income and cash, with equity drift the largest gap at nearly 14 percentage points";
+  it("checks the size and rank against all three recomputed drifts",()=>{
+    expect(check(line,data)[0]).toMatchObject({status:"verified",field:"allocation.drift_pct.equity",method:"difference"});
+    for(const bad of [line.replace("14","13"),line.replace("14","+14"),line.replace("14","-14"),
+      line.replace("underweight","overweight"),line.replace("14 percentage points","14%"),
+      line.replace("equity drift","cash drift").replace("nearly 14","11"),
+      line.replace("the largest gap at nearly","is")]) expect(check(bad,data)[0]?.status,bad).not.toBe("verified");
+    expect(check(line,{...data,allocation:{...data.allocation,actual:{equity_value:409,fixed_income_value:331,cash_value:260}}})[0]?.status).not.toBe("verified");
+  });
+});

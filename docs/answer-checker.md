@@ -20,11 +20,14 @@ The [insertion check](../agent/src/lib/answer-citations.ts) runs the financial c
 
 - When one clause states two figures, each label names the figure it touches. An account's cash balance cannot be verified as its market value, or the other way round.
 - A policy weight means the target for that asset class. The actual weight and the signed gap are different measures. Table headings and row labels can identify a measure.
+- In prose, an underweight asset can still have a positive actual weight. Each parenthesized comparison belongs to the named asset. A claim about the largest gap requires all three recomputed drifts and a unique largest magnitude. A signed drift still needs the right direction.
+- A list of custodians can describe a household total when the full set agrees with the active accounts. A separately named custodian keeps its own scope. A scheduled review date can appear alongside a different valuation date when both agree with the review.
 - A named owner constrains the cited record. A unique short form or possessive can identify a household. An explicit unknown or ambiguous subject cannot inherit the last client's balance.
 - A comparison can carry the previous measure into a second clause. Each figure keeps its own date and local citations. For example, two months of net flows must both use net flows, even when the second amount equals a different cell in the activity report.
 - Counts can come from an explicit aggregate or from distinct, eligible records cited in the sentence or in the immediately following list. An open task needs open status. A withdrawal needs the correct transaction type. A truncated page cannot prove the population size. An empty complete search establishes zero for that search only.
 - Dollar amounts can use digits or English integer words. A credit score is a distinct unit and cannot be supported by a dollar amount. An explicit repeated search term can be attributed to the user without certifying a search result.
 - A cited meeting quote must agree with the meeting date when stated. A named beneficiary's expense requires support in the cited text. Mention in a note confers no ownership of client accounts.
+- A meeting recap needs ledger evidence for transaction amounts. In a net flow breakdown, an individual contribution and withdrawal must reconcile to the same statement. A monthly total alone cannot prove a single withdrawal.
 - A pending proposal receipt establishes that a proposal exists. Its proposed payload cannot prove any financial amount.
 
 ## Derived values
@@ -56,4 +59,4 @@ Position history requires a proved household and position scope and a snapshot d
 
 ## Regression checks
 
-The paired tests in [grounding-development.test.ts](../agent/src/lib/grounding-development.test.ts) change one label, value, date, unit, direction, owner or operand at a time. [warehouse-evidence.test.ts](../agent/src/advisor/warehouse-evidence.test.ts) tests projection shapes. [rls.integration.test.ts](../agent/src/db/rls.integration.test.ts) executes representative queries under PostgreSQL roles. The existing 216 financial claim controls remain independent of the new tests.
+The paired tests in [grounding-development.test.ts](../agent/src/lib/grounding-development.test.ts) and [grounding-cited.test.ts](../agent/src/lib/grounding-cited.test.ts) change one label, value, date, unit, direction, owner or operand at a time. [warehouse-evidence.test.ts](../agent/src/advisor/warehouse-evidence.test.ts) tests projection shapes. [rls.integration.test.ts](../agent/src/db/rls.integration.test.ts) executes representative queries under PostgreSQL roles. The existing 216 financial claim controls remain independent of the new tests.

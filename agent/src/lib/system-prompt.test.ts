@@ -70,6 +70,11 @@ describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("requires ledger evidence for transaction amounts repeated from a meeting", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("even in a meeting recap, check get_client_activity");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("If the ledger does not confirm it, omit the amount");
+  });
+
   it("requires repeated figures, differences and ambiguous match counts to carry their own evidence", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Cite each repeated figure again");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("difference and its sources together");

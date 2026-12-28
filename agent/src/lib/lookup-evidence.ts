@@ -1,5 +1,11 @@
 import { z } from "zod/v4";
 
+// Match a full name or ID without admitting a substring of another one.
+export function subjectPattern(subject: string) {
+  const escaped = subject.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
+  return new RegExp("(?<![\\p{L}\\p{N}_-])" + escaped + "(?![\\p{L}\\p{N}_-])", "giu");
+}
+
 // resolveHousehold caps its candidate page at ten. A full page cannot
 // establish the total, even if the tool reports the page length.
 const matches = z.object({

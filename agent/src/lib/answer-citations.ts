@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
 import { verifyFinancialClaims, type Evidence, type FinancialClaim } from "./grounding.js";
 import { currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
-import { completeMatchIds, matchOpening } from "./lookup-evidence.js";
+import { completeMatchIds, matchOpening, subjectPattern } from "./lookup-evidence.js";
 
 // An insertion is allowed only when the same checker used on the delivered
 // answer verifies every newly cited figure, with no other changes in meaning.
@@ -35,12 +35,6 @@ export function checkedInsertion(
     changed++;
   }
   return changed === expected ? candidate : text;
-}
-
-// A fresh tool result alone cannot tell us which household the question meant.
-export function subjectPattern(subject: string) {
-  const escaped = subject.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
-  return new RegExp("(?<![\\p{L}\\p{N}_-])" + escaped + "(?![\\p{L}\\p{N}_-])", "giu");
 }
 
 export function citeHouseholdMatches(
