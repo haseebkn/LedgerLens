@@ -1,0 +1,144 @@
+import { describe, expect, it } from "vitest";
+import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+import { createResultId } from "./result-id.js";
+import { TurnReviewTables } from "./review-tables.js";
+
+const asOf = "2026-11-30";
+const account = (id:string, account_type:string, custodian:string, market_value:number) => ({
+  row_id:id, account_id:id, account_type, custodian, market_value, as_of_date:asOf,
+});
+const flows = {
+  contributions: 760.25, withdrawals: -820, net_flows: -59.75, dividends: 44.25, period_end: asOf,
+  transaction_scope: "all transaction types", account_scope: "Historical household transactions include closed accounts.",
+};
+const portfolio = {
+  household_id:"hh_park", household_name:"Ari Park", total_aum:1000, custodians:["Lake Trust","Bay Clearing"],
+  accounts:[account("acct_a","RRSP","Lake Trust",600),account("acct_b","TFSA","Bay Clearing",150),
+    account("acct_c","Taxable","Bay Clearing",250)],
+  weight_basis:"total_aum", drift_unit:"percentage_points",
+  allocation:{actual:{equity_pct:50,fixed_income_pct:30,cash_pct:20,equity_value:500,fixed_income_value:300,cash_value:200},
+    target:{equity_pct:55,fixed_income_pct:35,cash_pct:10},drift_pct:{equity:-5,fixed_income:-5,cash:10}},
+  holdings:[{symbol:"KLM",market_value:500,cost_basis:420,weight_pct:50,unrealized_gain:80}],
+  open_tasks:["task_address","task_review"].map(row_id=>({row_id,task_id:row_id})),
+  cash_flows_12m:flows,
+};
+const question = "Prepare a Q4 portfolio review for Ari Park including allocation drift vs target.";
+const profile = "Portfolio profile for hh_park [hh_park]";
+function turn(overrides:object={}) {
+  const payload = {...portfolio,...overrides};
+  const id = createResultId("review",payload);
+  const data = JSON.stringify({result_id:id,...payload});
+  const evidence = extractEvidence(data);
+  const state = new TurnReviewTables(evidence);
+  state.observe("prepare_portfolio_review",data);
+  const directive = "Portfolio tables for hh_park ["+id+"]";
+  const expand = (text=directive, request=question) => state.expand(text,true,request);
+  const claims = (text:string) => verifyFinancialClaims(text,evidence,question);
+  return {id,directive,state,expand,claims};
+}
+
+describe("a full portfolio review", () => {
+  it("includes signed cash flows separately from dividends and from the monthly activity", () => {
+    const {id,directive,state,expand,claims} = turn();
+    const activity = {household_id:"hh_park", totals:{contributions:800}};
+    state.observe("get_client_activity",JSON.stringify({result_id:createResultId("activity",activity),...activity}));
+    const text = expand(profile+"\n\n"+directive);
+    expect(text).not.toMatch(/unavailable|Portfolio profile/);
+    expect(text).toContain("12 months ending "+asOf);
+    expect(text).toContain("include closed accounts");
+    const verified=claims(text);
+    expect(verified.every(c=>c.status==="verified" && c.sourceIds[0]===id)).toBe(true);
+    expect(verified.slice(-4).map(c=>[c.field,c.value])).toEqual([
+      ["cash_flows_12m.contributions",760.25],["cash_flows_12m.withdrawals",-820],
+      ["cash_flows_12m.net_flows",-59.75],["cash_flows_12m.dividends",44.25],
+    ]);
+    expect(verified.at(-2)?.method).toBe("sum");
+  });
+
+  it("withholds cash flows when a complete matching window cannot be proved", () => {
+    for (const change of [{withdrawals:820}, {net_flows:-15.50}, {contributions:-760.25}, {dividends:null},
+      {period_end:"2026-10-31"}, {period_end:"2026-11-31"}, {account_scope:"Active accounts"},
+      {transaction_scope:"Only deposits"}, {net_flows:-59.751}, {truncated:true}, {partial_result:true}, {error:"failed"}]) {
+      const {expand}=turn({cash_flows_12m:{...flows,...change}});
+      expect(expand()).not.toContain("12 months");
+    }
+    for (const change of [{partial_result:true},{accounts_truncated:true},{error:true},{has_more:true},
+      {cash_flows_12m_truncated:true},{transactions_truncated:true},{cash_flows_12m:null}]) {
+      expect(turn(change).expand()).not.toContain("12 months");
+    }
+  });
+
+  it("keeps narrow requests narrow and withholds stale, incomplete and cross-household results", () => {
+    const {state,directive,expand}=turn();
+    for (const request of ["Show Ari Park's allocation and holdings.", "Prepare a portfolio review for Alex Sky.",
+      "Prepare Ari Park's prior portfolio review.", "Prepare a portfolio review for Ari Park without flows.",
+      "Prepare a portfolio review for Ari Park. Focus on equity.", "Prepare a portfolio review for Ari Park as of 2025."])
+      expect(expand(directive,request),request).not.toContain("12 months");
+    expect(expand(directive+"\n\n12-month cash flows already supplied.")).not.toContain("12 months ending");
+    expect(expand(directive+"\n\nThe next meeting is in 12 months.")).toContain("12 months ending");
+    expect(expand(directive, "Prepare Ari Park's portfolio review with cash flows for the last 12 months.")).toContain("12 months ending");
+    expect(expand(directive, "For Ari Park's portfolio review, what was the equity allocation?")).not.toContain("12 months ending");
+    expect(expand(profile)).toContain("unavailable");
+    expect(expand(profile.replaceAll("hh_park","hh_other")+"\n"+directive)).toContain("Household facts unavailable");
+    expect(expand(directive+"\n"+directive)).not.toContain("12 months");
+    expect(state.expand(profile+"\n"+directive,false,question)).not.toContain("12 months");
+    state.observe("prepare_portfolio_review","");
+    expect(expand(profile+"\n"+directive)).toContain("Household facts unavailable");
+    expect(expand()).not.toContain("12 months");
+  });
+});
+
+describe("complete portfolio lists", () => {
+  it("ties account and custodian counts to every distinct account named after the review citation", () => {
+    const {id,claims}=turn();
+    const line="Ari Park holds total AUM of $1,000 ["+id+"] across three active accounts spanning two custodians: "+
+      "an RRSP at Lake Trust [acct_a], a TFSA at Bay Clearing [acct_b] and a Taxable account at Bay Clearing [acct_c].";
+    expect(claims(line).map(c=>[c.field,c.sourceIds])).toEqual([
+      ["total_aum",[id]],["accounts",[id]],["custodians",[id]],
+    ]);
+    for (const bad of [line.replace("three active","two active"),line.replace("two custodians","three custodians"),
+      line.replace("TFSA at Bay Clearing","TFSA at Lake Trust"),line.replace("acct_a","acct_b"),
+      line.replace(" and a Taxable",", a TFSA at Bay Clearing [acct_b] and a Taxable")])
+      expect(claims(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("keeps each account with its custodian, even when several account amounts use a plus sign", () => {
+    const {id,claims}=turn();
+    const line="**AUM across custodians:** Total household AUM is $1,000 ["+id+"], spanning two custodians — "+
+      "Lake Trust (RRSP, $600 [acct_a]) and Bay Clearing (TFSA $150 [acct_b] + Taxable $250 [acct_c]).";
+    expect(claims(line).map(c=>[c.status,c.field,c.sourceIds[0]])).toEqual([
+      ["verified","total_aum",id],["verified","custodians",id],["verified","accounts.0.market_value","acct_a"],
+      ["verified","accounts.1.market_value","acct_b"],["verified","accounts.2.market_value","acct_c"],
+    ]);
+    for (const bad of [line.replace("$150","$250"),line.replace("$1,000","$900"),line.replace("two","three"),
+      line.replace("Bay Clearing","Lake Trust"),line.replace("RRSP","RESP"),line.replace("TFSA","Taxable"),
+      line.replace("acct_b","acct_c"),line.replace(id,"computed_review_other"),line.replace(" + Taxable $250 [acct_c]",""),
+      line.replace(" + "," - "),line.replace("$250","$250.01")]) {
+      expect(claims(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    }
+  });
+
+  it("counts all open task IDs and uses the earlier table to cite only the same holding and denominator", () => {
+    const {id,state,expand,claims}=turn();
+    const line="There are two open tasks for this household: update the address [task_address], and "+
+      "check concentration [task_review] — KLM currently represents 50% of total AUM per the holdings table above.";
+    const text=expand()+"\n\n"+line;
+    const fix=(s:string)=>state.repairMissingCitations(s,question);
+    expect(claims(line).map(c=>c.reason)).toEqual(["distinct_records","uncited"]);
+    expect(fix(line)).toBe(line);
+    const fixed=fix(text);
+    expect(fixed).toBe(text.slice(0,-1)+" ["+id+"].");
+    expect(claims(fixed).slice(-2).map(c=>c.sourceIds)).toEqual([["task_address","task_review"],[id]]);
+    expect(fix(fixed)).toBe(fixed);
+    for (const bad of [line.replace("two","three"),line.replace("task_address","task_review"),
+      line.replace("task_review","prop_review"),line.replace("task_address","task_other")])
+      expect(claims(bad)[0]?.status,bad).not.toBe("verified");
+    for (const change of [{open_tasks_truncated:true},{open_tasks:[...portfolio.open_tasks,{task_id:"task_more",row_id:"task_more"}]},
+      ...[{status:"closed"},{household_id:"hh_other"},{row_id:"task_other"}].map(update=>({
+        open_tasks:[{...portfolio.open_tasks[0],...update},portfolio.open_tasks[1]],
+      }))]) expect(turn(change).claims(line)[0]?.status).not.toBe("verified");
+    for (const bad of [text.replace("represents 50%","represents 51%"), text.replace("KLM currently","ABC currently"),
+      text.replace("of total AUM per","of invested assets per"),text.replace("two open","three open")])
+      expect(fix(bad)).toBe(bad);
+  });
+});

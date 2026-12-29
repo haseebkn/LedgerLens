@@ -34,6 +34,31 @@ export function extractCitations(text: string): string[] {
   return [...new Set(matches)];
 }
 
+/** A task receipt identifies the household resolved by the server. Require a
+ * matching creation in this turn and never walk the draft or its sources. */
+export function taskReceiptRowIds(
+  content: string,
+  advisorId: string | undefined,
+  created: readonly { proposalId: string; kind: string; status?: string; advisorId?: string; householdId: string }[],
+): string[] {
+  if (!advisorId) return [];
+  try {
+    const receipt = JSON.parse(content);
+    const { proposal_id, status, proposal } = receipt;
+    if (receipt.error || receipt.truncated || receipt.partial_result || receipt.has_more ||
+        typeof proposal_id !== "string" || !/^prop_[\w-]+$/.test(proposal_id) ||
+        status !== "pending" || proposal?.status !== status || proposal.kind !== "create_task" ||
+        proposal.proposalId !== proposal_id || proposal.advisorId !== advisorId ||
+        (receipt.household_id !== undefined && receipt.household_id !== proposal.householdId) ||
+        typeof proposal.householdId !== "string" || !/^hh_[\w-]+$/.test(proposal.householdId)) return [];
+    const confirmed = created.some(p => p.proposalId === proposal_id && p.kind === proposal.kind &&
+      p.status === status && p.advisorId === advisorId && p.householdId === proposal.householdId);
+    return confirmed ? [proposal_id, proposal.householdId] : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Trust structured provenance fields, never IDs merely mentioned in retrieved prose or an error. */
 export function extractRowIdsFromToolResult(toolResultText: string): string[] {
   let parsed: unknown;

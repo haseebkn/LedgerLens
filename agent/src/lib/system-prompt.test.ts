@@ -163,6 +163,12 @@ describe("ADVISOR_SYSTEM_PROMPT scorer 31 rules", () => {
   });
 });
 
+it("keeps a full review separate from a profile, monthly activity and a new task receipt", () => {
+  expect(ADVISOR_SYSTEM_PROMPT).toContain("trailing 12-month cash flows");
+  expect(ADVISOR_SYSTEM_PROMPT).toContain("Never use a Portfolio profile line for a review result");
+  expect(ADVISOR_SYSTEM_PROMPT).toContain("cite only its [prop_...] receipt in the confirmation");
+});
+
 describe("ADVISOR_SYSTEM_PROMPT scorer 32 rules", () => {
   it("lets the application write the household facts of a profile", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("exactly one line of the form Portfolio profile for HOUSEHOLD_ID [HOUSEHOLD_ID]");

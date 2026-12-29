@@ -8,7 +8,7 @@ import { runAgentTurn } from "../src/agent-loop.js";
 import { resolveAdvisorSession, type AdvisorSession } from "../src/advisor/tenant.js";
 import { getAdvisorRowById } from "../src/advisor/queries.js";
 import { getComputedResult } from "../src/lib/result-store.js";
-import { extractCitations, extractRowIdsFromToolResult } from "../src/lib/citations.js";
+import { extractCitations, extractRowIdsFromToolResult, taskReceiptRowIds } from "../src/lib/citations.js";
 import { env } from "../src/config.js";
 import type { AgentStreamEvent } from "../src/streaming-types.js";
 import type { FinancialClaim } from "../src/lib/grounding.js";
@@ -237,7 +237,7 @@ export async function runEvalCase(
             saved.add(result);
             recorded.add(result.id);
             for (const id of extractRowIdsFromToolResult(result.content)) {
-              visible.add(id);
+              if (result.name !== "create_task") visible.add(id);
               observedDuringStream.add(id);
             }
           },
@@ -253,7 +253,7 @@ export async function runEvalCase(
               auditTool(event.name, event.summary, true);
               for (const id of extractRowIdsFromToolResult(event.summary)) observedDuringStream.add(id);
               if (event.isError) toolErrors.push({ turn:index+1, id: event.toolCallId, name: event.name });
-              else if (!recorded.has(event.toolCallId)) {
+              else if (event.name !== "create_task" && !recorded.has(event.toolCallId)) {
                 // Older streams may carry only a summary. Never credit identifiers in free text.
                 for (const id of extractRowIdsFromToolResult(event.summary)) visible.add(id);
               }
@@ -313,6 +313,16 @@ export async function runEvalCase(
         }
       }
       if (!completed) throw new Error("Agent stream ended without a completion event.");
+      // Only the complete, successful receipt can link a task to its household.
+      // Wait for the creation event and any persisted record before checking it.
+      for (const result of toolEvidence) {
+        if (result.turn !== index + 1 || result.name !== "create_task" ||
+            toolErrors.some(e => e.turn === result.turn && e.id === result.id) ||
+            !calls.some(c => c.turn === result.turn && c.id === result.id && c.name === result.name &&
+              isDeepStrictEqual(c.input, result.input))) continue;
+        const created = createdProposals.filter(p => p.turn === result.turn);
+        for (const id of taskReceiptRowIds(result.content, advisor, created)) visible.add(id);
+      }
       // Authorize proposals only from creation events or persisted actions in
       // this conversation so far. A projected field or future action cannot
       // validate a fabricated ID, even if the same ID appears in the history.

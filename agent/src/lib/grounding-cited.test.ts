@@ -20,6 +20,41 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("applies a shared direction to both point differences, never to the adjacent policy target",()=>{
+    const line="Equity is underweight by -14pp against the 55% target, while fixed income (+3pp vs. 30% target) and cash (+11pp vs. 15% target) are both substantially overweight";
+    expect(check(line).map(c=>c.field)).toEqual(["equity","fixed_income","cash"].flatMap(a=>
+      ["allocation.drift_pct."+a,"allocation.target."+a+"_pct"]));
+    for (const bad of [
+      line.replace("overweight","underweight"),line.replace("+11pp","-11pp"),line.replace("+3pp","+11pp"),
+      line.replace("+3pp","+3%"),line.replace("15% target","26% target"),line.replace("30% target","15% target"),
+      line.replace("15% target","15% actual"),line.replace("cash","fixed income"),line.replace("cash","RRSP cash"),
+      line.replace("fixed income","Bay Clearing fixed income"),line.replace("fixed income","Ray Li's fixed income"),
+    ]) expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    const negative = "Equity (-14pp versus 55% target) and cash (-4pp vs 30% target) are both underweight";
+    const data = {...review,allocation:{...review.allocation,target:{equity_pct:55,fixed_income_pct:15,cash_pct:30}}};
+    expect(check(negative,data).map(c=>c.value)).toEqual([-14,55,-4,30]);
+    expect(check(negative,data).every(c=>c.status==="verified")).toBe(true);
+    expect(check(line,{...review,accounts:review.accounts.slice(0,2)}).some(c=>c.status!=="verified")).toBe(true);
+  });
+
+  it("keeps a household allocation separate from a preceding, fully cited custodian list",()=>{
+    const line="Ari Park's household review [computed_review_spring] shows total AUM of $1,000 across two custodians, Lake Trust and Bay Clearing [computed_review_spring], with equity running below target (41% actual vs 55% target, -14pp drift) and cash above target (26% actual vs 15% target, +11pp drift)";
+    expect(check(line).map(c=>c.field)).toEqual(["total_aum","custodians",...["equity","cash"].flatMap(a=>
+      ["allocation.actual."+a+"_pct","allocation.target."+a+"_pct","allocation.drift_pct."+a])]);
+    for (const bad of [
+      line.replace("Bay Clearing","Lake Trust"),line.replace("Bay Clearing","Other Clearing"),
+      line.replace("Lake Trust and ",""),line.replace("two custodians","three custodians"),
+      line.replace("with equity","with RRSP equity"),line.replace("with equity","with Bay Clearing equity"),
+      line.replace("with equity","with 2025-01-01 equity"),line.replace("with equity","with equity of invested assets"),
+      line.replace("Ari Park","Ray Li"),line.replace("below","above"),line.replace("-14pp","+14pp"),
+      line.replace("41% actual vs 55% target","55% actual vs 41% target"),line.replace("equity","fixed income"),
+      line.replace("Bay Clearing [computed_review_spring]","Bay Clearing [computed_review_other]"),
+    ]) expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(line.replace("Ari Park","Ray Li")).find(c=>c.figure==="41%")?.status).not.toBe("verified");
+    const partial = {...review, accounts:review.accounts.slice(1)};
+    expect(check(line,partial).find(c=>c.figure==="41%")?.status).not.toBe("verified");
+  });
+
   it("binds each parenthesized pair to the asset and its signed drift",()=>{
     const line="Equity is under-weighted by 14 pp (41% actual vs. 55% target), while fixed income is over-weighted by 3 pp (33% vs. 30% target) and cash is overweight by 11 pp (26% vs. 15% target)";
     const claims=check(line);

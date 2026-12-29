@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The 29 December 2026 baseline on scorer 32 passed 24 of 32 questions. It failed the gate with 84.00% mean grounding against a 95% requirement and two invalid citation decisions. Neither [scorer 33](#scorer-33) attempt completed. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The completed 29 December 2026 baseline on scorer 33 passed 27 of 32 questions. The gate failed on one unsupported citation attempt and 91.27% mean grounding against a 95% minimum. [Scorer 34](#scorer-34) has only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,20 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 34
+
+The live run on `477bc1a` flagged 13 figures in four answers. A fifth answer cited a household ID from a pending task receipt. The application stripped that citation, and the audit correctly preserved the attempt under the rules then in force.
+
+- **Task receipts.** A successful `create_task` result can identify the household only when a creation in the same turn confirms the proposal ID, kind, pending status, advisor and household. The receipt cannot establish a balance, a completed action or an open task.
+- **Full reviews.** A current single-household review can render contributions, signed withdrawals, net flows and dividends for the 12 months ending on the account valuation date. Net flows exclude dividends. The application checks the amounts against the review and keeps any monthly ledger check separate. A redundant profile directive for the same household no longer adds a missing-profile warning alongside the completed review.
+- **Evidence.** The verifier reconciles grouped account values and custodian lists with the review. It checks open task IDs against the complete set and can cite a repeated holding weight from the preceding table. A meeting recap with itemized contributions must agree with both the dated client statement and the cited monthly ledger. Allocation comparisons bind actuals, targets and signed changes to their respective assets.
+
+### Offline verification
+
+Replaying the 32 saved answers verified all 198 evaluated figures and excluded one user input. One answer gained a citation for a repeated holding weight. Retaining the original judge decisions and citation audit left 31 strict passes and 93.33% mean grounding across 15 eligible answers. The archived task citation attempt still counts as a failure. The saved answers cannot test new table rendering or a citation removed before delivery.
+
+A separate scripted stream test used the saved tool results and reconstructed the review directives and the task citation. All 32 cases passed the deterministic checks, including the five affected cases. The harness loaded the pinned book for ownership checks. It used a stub judge, so this exercise cannot establish a live pass. A disposable PostgreSQL test checked the four rendered cash-flow amounts against the seeded ledger for all 60 households. Judge prompt 7 and all gate thresholds are unchanged.
 
 ## Scorer 33
 

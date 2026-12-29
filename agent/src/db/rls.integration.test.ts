@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityMonth, recalculatePortfolio } from "../lib/portfolio-arithmetic.js";
 import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
-import { renderProfileSummary } from "../lib/review-tables.js";
+import { renderProfileSummary, TurnReviewTables } from "../lib/review-tables.js";
 import { canonicalWarehouseRows } from "../lib/warehouse-evidence.js";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
@@ -93,6 +93,30 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
         expect(row.map(c => c.value), a.account_id).toEqual([a.market_value, a.cash_balance, a.ytd_return_pct]);
         expect(row.every(c => c.status === "verified")).toBe(true);
       }
+    }
+  }, 30_000);
+
+  it("reconciles the trailing cash flows in every advisor's rendered reviews with the seeded ledger", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    for (const h of book.households) {
+      const id = h.household_id;
+      const review = await preparePortfolioReview(pool, { firmId: h.firm_id, advisorId: h.advisor_id }, id);
+      const data = JSON.stringify(review);
+      const evidence = extractEvidence(data);
+      const state = new TurnReviewTables(evidence);
+      state.observe("prepare_portfolio_review", data);
+      const text = state.expand("Portfolio tables for "+id+" ["+review!.result_id+"]", true, "Prepare a portfolio review for "+id);
+      const end = book.accounts.find(a => a.household_id === id && a.status === "active")!.as_of_date;
+      const start = (Number(end.slice(0,4))-1) + end.slice(4);
+      const transactions = book.transactions.filter(t => t.household_id === id && t.txn_date > start && t.txn_date <= end);
+      const cents = (type:string) => transactions.filter(t => t.txn_type === type)
+        .reduce((n,t) => n + Math.round(t.amount * 100), 0);
+      const incoming = cents("contribution"), outgoing = cents("withdrawal");
+      const amounts = [incoming, outgoing, incoming + outgoing, cents("dividend")];
+      expect(text, id).toContain("12 months ending "+end);
+      const claims = verifyFinancialClaims(text, evidence).filter(c => c.field?.startsWith("cash_flows_12m."));
+      expect(claims.map(c => c.value), id).toEqual(amounts.map(n => n/100));
+      expect(claims.every(c => c.status === "verified" && c.sourceIds[0] === review!.result_id), id).toBe(true);
     }
   }, 30_000);
 
@@ -1262,7 +1286,6 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     // 4. prepare_portfolio_review: deterministic allocation vs target, drift, AUM & YTD
     const review = await preparePortfolioReview(pool, SARAH, "Priya Nair");
     expect(review?.result_id).toMatch(/^computed_review_/);
-    const {TurnReviewTables}=await import("../lib/review-tables.js");
     const monthly=new TurnReviewTables();
     monthly.observe("get_client_activity",JSON.stringify(oct));
     const octLine="Portfolio fact contributions for hh_priya_nair ["+oct!.result_id+"]";

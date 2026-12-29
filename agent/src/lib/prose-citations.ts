@@ -239,6 +239,21 @@ function repeatedWeight(s: string, claim: FinancialClaim, earlier: FinancialClai
   }
 }
 
+// An open task may mention a concentration check. Only a row in the
+// preceding holdings table can substantiate the separate current weight.
+function taskWeight(s:string, count:FinancialClaim, weight:FinancialClaim, earlier:FinancialClaim[], record:Row, id:string) {
+  const ref = / [—–] ([A-Z][A-Z0-9.-]{0,11}) (?:currently )?represents \d+(?:\.\d+)?% of total AUM per the holdings table above\.?$/.exec(s);
+  if (!ref || count.unit!=="task" || count.status!=="verified" || count.method!=="count_rows" ||
+      weight.kind!=="percentage" || weight.reason!=="uncited" || record.holdings_truncated ||
+      !Array.isArray(record.open_tasks) || record.open_tasks.length!==count.sourceIds.length ||
+      !record.open_tasks.every(t=>t && count.sourceIds.includes(t.task_id)) ||
+      !Array.isArray(record.holdings) || record.holdings.filter(h=>h?.symbol===ref[1]).length!==1) return;
+  const field = "holdings."+record.holdings.findIndex(h=>h?.symbol===ref[1])+".weight_pct";
+  if (earlier.some(c=>c.sentence.startsWith("|") && exact(c,id,field,weight.value))) {
+    return {at:endOfSentence(s), id, fields:[field]};
+  }
+}
+
 // When a portfolio-review snapshot line cites only [hh_...] (present on the
 // review payload as household_id, not as an independent profile source), attach
 // the verified review ID only if every stated schedule, profile, AUM and
@@ -347,6 +362,7 @@ export function citeReviewProse(text: string, record: Row, id: string, context: 
   const total = calculated.get("total_cash_balance")?.value;
   return complete(out, context, (s, claims, earlier) => {
     if (/\b(?:prior|previous|last year|forecast|projected|hypothetical|excluding|instead of|used to)\b/i.test(s)) return;
+    if (claims.length===2 && claims[0]?.unit==="task") return taskWeight(s,claims[0],claims[1]!,earlier,record,id);
     if (claims.length === 2 && Array.isArray(record.custodians) && Array.isArray(record.accounts) &&
         sameCustodians(record.accounts, record.custodians)) {
       return accountCounts(s, claims, record, id, record.custodians);

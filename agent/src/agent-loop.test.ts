@@ -144,6 +144,45 @@ describe("agent loop with deterministic SDK streams", () => {
     await expect(run("Move $25k into the RRSP")).rejects.toThrow("database reached");
   });
 
+  it("keeps the resolved task household citation without authorizing financial claims or other IDs", async () => {
+    const { runEvalCase } = await import("../evals/runner.js");
+    const proposals = await import("./advisor/proposals.js");
+    const tenant = { firmId: "firm", advisorId: "adv_one", advisorName: "One" };
+    const input = { client_id: "Lee Family", title: "Review annual budget", summary: "Discuss budget of $800." };
+    const created = vi.spyOn(proposals, "createProposal").mockResolvedValue({
+      proposalId: "prop_task", advisorId: tenant.advisorId, householdId: "hh_lee", householdName: "Lee Family",
+      kind: "create_task", status: "pending", summary: input.summary, before: {}, after: { title: input.title },
+      sources: [], model: "offline", traceId: "t", createdAt: "2026-11-30", decidedAt: null, decidedBy: null,
+    });
+    try {
+      for (const extra of ["", " Budget is $800 [hh_lee]. See [hh_wrong]."]) {
+        const answer = "A task proposal [prop_task] for the Lee family [hh_lee] awaits your approval.";
+        const run = configureRunner([makeStream({ tool: true, toolName: "create_task", toolInput: input }),
+          makeStream({ texts: [answer + extra] })]);
+        run.mockImplementation(async () => {
+          const tools = toolRunner.mock.calls.at(-1)![0].tools as { name: string; parse(x: unknown): unknown; run(x: unknown): Promise<string> }[];
+          const task = tools.find(t => t.name === "create_task")!;
+          return { content: [{ type: "tool_result", tool_use_id: "tc1", content: await task.run(task.parse(input)) }] };
+        });
+        const result = await runEvalCase({ id: "task", category: "proposal_governance", advisor_id: tenant.advisorId,
+          question: "Propose a task to review the Lee family budget.", rubric: "Pending task.",
+          expected_tools: ["create_task"], expected_row_ids: [] }, {
+          agentTurn: params => runAgentTurn({ ...params, advisorContext: { pool: {} as Pool, tenant } }),
+          judge: async () => ({ meanScore: 5, spread: 0, citationsValid: true, explanation: "offline stub" }),
+        });
+        expect(result.errored).toBe(false);
+        expect(result.answerText).toContain(answer);
+        const invalid = extra ? ["hh_wrong"] : [];
+        expect(result.citationAudit).toEqual([{ turn: 1, raw: ["prop_task", "hh_lee", ...invalid],
+          attempted: invalid, removed: invalid, delivered: ["prop_task", "hh_lee"], unresolved: [] }]);
+        expect(result.citationsValid).toBe(!extra);
+        expect(result.citationWarningCount).toBe(extra ? 1 : 0);
+      }
+    } finally {
+      created.mockRestore();
+    }
+  });
+
   it("keeps the cited row and summary from oversized evidence without treating a sample as a whole list", async () => {
     const captured = collectThreadEvidence();
     const accounts = Array.from({length: 340}, (_, i) => ({

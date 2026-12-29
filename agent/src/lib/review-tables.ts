@@ -5,7 +5,7 @@ import { createResultId } from "./result-id.js";
 import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
-import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
+import { citeAllocation, citeHouseholdMatches, currentRequest } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
 import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity } from "./prose-citations.js";
@@ -258,6 +258,44 @@ type ToolRow=Record<string,unknown>;
 const rowObject=(x:unknown):x is ToolRow=>!!x && typeof x==="object" && !Array.isArray(x);
 const householdId=(x:unknown):x is string=>typeof x==="string" && /^hh_[\w-]+$/.test(x);
 type Current={id:string;household:string;record:ToolRow};
+
+const cashFlows = z.object({
+  period_end:z.iso.date(), contributions:z.number().nonnegative(), withdrawals:z.number().nonpositive(),
+  net_flows:z.number(), dividends:z.number(), transaction_scope:z.literal("all transaction types"),
+  account_scope:z.literal("Historical household transactions include closed accounts."),
+  truncated:z.literal(false).optional(), partial_result:z.literal(false).optional(),
+  has_more:z.literal(false).optional(), error:z.null().optional(),
+});
+
+// The trailing window comes from the review, even when the advisor also
+// checked one calendar month. Dividends are separate from external flows.
+function reviewFlows({record,id}:Current) {
+  const parsed=cashFlows.safeParse(record.cash_flows_12m);
+  if (!parsed.success || record.cash_flows_12m_truncated || record.transactions_truncated || !reviewMarketValues(record) ||
+      !Array.isArray(record.accounts) || record.accounts.some(a=>a.as_of_date!==parsed.data.period_end)) return;
+  const flows=parsed.data;
+  const fields=["contributions","withdrawals","net_flows","dividends"] as const;
+  const cents=(v:number)=>Math.round(v*100);
+  if (fields.some(key=>!Number.isSafeInteger(cents(flows[key])) || cents(flows[key])/100!==flows[key]) ||
+      cents(flows.contributions)+cents(flows.withdrawals)!==cents(flows.net_flows)) return;
+  const labels=["Contributions","Withdrawals","Net cash flow","Dividends"];
+  const text="**Cash flows for the 12 months ending "+flows.period_end+"** ["+id+"]\n\n"+
+    fields.map((key,i)=>labels[i]+" "+money(flows[key])+" ["+id+"].").join(" ")+" "+flows.account_scope;
+  const claims=verifyFinancialClaims(text,extractEvidence(JSON.stringify(record)));
+  if (claims.length===fields.length && claims.every((c,i)=>c.status==="verified" && c.sourceIds.length===1 &&
+      c.sourceIds[0]===id && c.field==="cash_flows_12m."+fields[i] && c.value===flows[fields[i]!])) return text;
+}
+
+function fullReviewRequest(question:string, record:ToolRow) {
+  // These modifiers describe the cash-flow window or a meeting, rather
+  // than asking for a historical or projected portfolio snapshot.
+  const request = question.replace(/\b(?:last|past) (?:12|twelve) months\b/gi,"")
+    .replace(/\b(?:at|for) (?:the|our|her|his|their) next meeting\b/gi,"");
+  return /\bportfolio review\b/i.test(request) && currentRequest(request,record) &&
+    !/\b(?:only|just|omit|skip|exclude|no|do not|don['’]t|limited to|focus (?:on|solely)|what|how much|how many)\b/i.test(request);
+}
+
+const statedFlows = /\b(?:12|twelve)[ -]?(?:mo(?:nth)?s?|m)\b[^\n]{0,50}\b(?:flows?|contributions?|withdrawals?|dividends?)\b|\b(?:flows?|contributions?|withdrawals?|dividends?)\b[^\n]{0,50}\b(?:12|twelve)[ -]?(?:mo(?:nth)?s?|m)\b/i;
 
 // A profile refresh normally evicts a review from extractEvidence. Reuse
 // that result only when both projections expose the same portfolio snapshot.
@@ -535,13 +573,28 @@ export class TurnReviewTables {
     });
   }
 
-  expand(text: string, complete = true) {
+  expand(text: string, complete = true, question = "") {
     const marker = /^Portfolio (tables|fact [\w.-]+) for (hh_[a-zA-Z0-9_-]+) \[(computed_(?:review|activity)_[a-zA-Z0-9_]+)\]$/;
-    const count = text.split(/[\r\n\u2028\u2029]/).filter(line =>
-      /^Portfolio tables for\b/.test(line.replace(lineStart, ""))).length;
-    const profiles = text.split(/[\r\n\u2028\u2029]/).filter(line => /^Portfolio profile for\b/.test(line.replace(lineStart, ""))).length;
+    const commandOf=(line:string)=>line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
+    const commands=text.split(/[\r\n\u2028\u2029]/).map(commandOf);
+    const tables=commands.filter(line=>/^Portfolio tables for\b/.test(line));
+    const profiles=commands.filter(line=>/^Portfolio profile for\b/.test(line)).length;
+    const review=this.current;
+    let rendered:string|undefined;
+    let full=false;
+    if (complete && review && this.households.size===1 && tables.length===1 &&
+        tables[0]==="Portfolio tables for "+review.household+" ["+review.id+"]") {
+      try {
+        rendered=renderReviewTables(review.record,review.household).text;
+        full=!this.failedReads && this.currentCalls===1 && fullReviewRequest(question,review.record);
+        if (full && !statedFlows.test(text)) {
+          const flows=reviewFlows(review);
+          if (flows) rendered+="\n\n"+flows;
+        }
+      } catch { /* Preserve the unavailable message for invalid tables. */ }
+    }
     return text.replace(/^.*$/gm, line => {
-      const command = line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
+      const command = commandOf(line);
       if (!directiveStart.test(command)) return line;
       const missing = /^Missing fact (activity|estimate|identity|comparison)\b/.exec(command);
       if (missing) return missingFact(missing[1]!);
@@ -551,6 +604,10 @@ export class TurnReviewTables {
       if (command.startsWith("Portfolio profile")) {
         const absent = "Household facts unavailable. Request a fresh profile for a single household.";
         const owner = /^Portfolio profile for (hh_[a-zA-Z0-9_-]+) \[\1\]$/.exec(command)?.[1];
+        // A review-only call has no profile. Drop a redundant request only
+        // alongside a successful full review for precisely the same owner.
+        if (owner && !this.summary && !this.profileCalls && profiles===1 && full && rendered &&
+            owner===review?.household) return "";
         if (!complete || !owner || !this.summary || this.households.size !== 1 || !this.households.has(owner) || profiles !== 1) return absent;
         try { return renderProfileSummary(this.summary,owner); }
         catch { return absent; }
@@ -563,10 +620,7 @@ export class TurnReviewTables {
       if (!current || this.households.size !== 1 || current.household !== household || current.id !== id)
         return unavailable;
       try {
-        if (what === "tables") {
-          if (count !== 1 || activity) return unavailable;
-          return "\n" + renderReviewTables(current.record,household!).text + "\n";
-        }
+        if (what === "tables") return rendered && !activity ? "\n"+rendered+"\n" : unavailable;
         const field = what!.slice(5);
         if (activity) return field === "contributions" || /^txn_\w+$/.test(field)
           ? contributionFact(current.record,field) : unavailable;

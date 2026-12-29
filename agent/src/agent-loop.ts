@@ -14,6 +14,7 @@ import type { ProposalRecord } from "./advisor/proposals.js";
 import {
   extractRowIdsFromToolResult,
   stripUnsupportedCitations,
+  taskReceiptRowIds,
   validateCitations,
 } from "./lib/citations.js";
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
@@ -299,8 +300,11 @@ export async function* runAgentTurn(params: {
                 if (block.type !== "tool_result") continue;
                 const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content) ?? "";
                 if (!block.is_error) {
-                  for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
                   const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
+                  const ids = call?.name === "create_task"
+                    ? taskReceiptRowIds(text, tenant?.advisorId, pendingProposals)
+                    : extractRowIdsFromToolResult(text);
+                  for (const rowId of ids) seenRowIds.add(rowId);
                   extractEvidence(text, evidence, call);
                   if (call) tables?.observe(call.name,text,call.input);
                   if (call) params.onToolEvidence?.({ id: call.id, name: call.name, input: call.input, content: text });
@@ -465,7 +469,7 @@ export async function* runAgentTurn(params: {
       durationMs: Date.now() - start, isError: !repaired };
   }
 
-  let expanded = tables?.expand(finalText, finalStopReason === "end_turn") ?? finalText;
+  let expanded = tables?.expand(finalText, finalStopReason === "end_turn", canRepair ? params.userMessage : "") ?? finalText;
   const rendered = expanded !== finalText;
   // A repeated figure needs the resolved table or fact as its witness. If a
   // directive changed the pre-tool text we cannot safely split off the reply.

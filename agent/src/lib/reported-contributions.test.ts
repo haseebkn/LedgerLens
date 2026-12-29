@@ -1,0 +1,79 @@
+import { describe, expect, it } from "vitest";
+import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+
+const household = { household_id: "hh_park", household_name: "Ari Park" };
+const excerpt = "Advisor: How did the transfer go?\nAri Park: Also, I put $900 across my RRSP and TFSA in May. Let's check it.";
+const note = { row_id: "note_meeting", meeting_date: "2026-06-10", excerpt };
+const review = { ...household, result_id: "computed_review_park", recent_meetings: [note] };
+const first = { row_id: "txn_a", account_type: "RRSP", txn_type: "contribution", amount: 650, txn_date: "2026-05-03" };
+const second = { ...first, row_id: "txn_b", account_type: "TFSA", amount: 250, txn_date: "2026-05-21" };
+const ledger = {
+  ...household, result_id: "computed_activity_may",
+  period: { start: "2026-05-01", end: "2026-06-01", end_inclusive: false },
+  transactions: [second, { ...first, row_id: "txn_buy", txn_type: "buy", amount: -100 }, first],
+  totals: { contributions: 900, withdrawals: 0, net_flows: 900, contribution_count: 2, transaction_count: 3 },
+};
+const header = "- 2026-06-10 Check-In: Ari confirmed a change of address [note_meeting]. ";
+const recap = "She also mentioned contributing $900 across her RRSP and TFSA in May — confirmed in the ledger as $650 RRSP [txn_a] and $250 TFSA [txn_b], totaling $900 for May [computed_activity_may].";
+const line = header + recap;
+const verify = (answer = line, activity: object = ledger, meeting: object = review, replace?: object) => {
+  const evidence = extractEvidence(JSON.stringify(activity), extractEvidence(JSON.stringify(meeting)));
+  if (replace) extractEvidence(JSON.stringify(replace), evidence);
+  return verifyFinancialClaims(answer, evidence);
+};
+
+describe("reported contributions reconciled with itemized ledger activity", () => {
+  it("binds both totals to the cited month and each detail to its own transaction", () => {
+    for (const answer of [line, line.replaceAll("May", "May 2026").replace("Ari", "Ari Park")]) {
+      expect(verify(answer).map(c => [c.status, c.field, c.sourceIds])).toEqual([
+        ["verified", "totals.contributions", [ledger.result_id]],
+        ["verified", "transactions.2.amount", ["txn_a"]],
+        ["verified", "transactions.0.amount", ["txn_b"]],
+        ["verified", "totals.contributions", [ledger.result_id]],
+      ]);
+    }
+  });
+
+  it("rejects any conflicting amount, row, account, sign, currency, date or household attribution", () => {
+    for (const answer of [
+      line.replace("$900", "$901"), line.replace("$900 for", "$650 for"),
+      line.replace("$650", "-$650"), line.replace("$250", "CAD $250"), line.replace("$650", "$250"),
+      line.replace("txn_a", "txn_b"), line.replace("txn_b", "txn_buy"), line.replace("txn_b", "txn_missing"),
+      line.replace("$650 RRSP", "$650 TFSA"), line.replace("RRSP and", "Taxable and"),
+      line.replace("May", "April"), line.replace("for May", "for May 2025"), line.replace("May", "May 2025"),
+      line.replace("Ari", "Lee"), line.replace("06-10", "06-11"), line.replace("note_meeting", "note_else"),
+      line.replace("computed_activity_may", "computed_activity_apr"), recap, header + "\n" + recap,
+    ]) expect(verify(answer).every(c => c.status !== "verified"), answer).toBe(true);
+  });
+
+  it("requires an actual same-household statement from the cited speaker without using it as proof of posting", () => {
+    for (const text of [
+      excerpt.replace("I put", "I will put"), excerpt.replace("I put", "I did not put"),
+      excerpt.replace("Ari Park:", "Advisor:"), excerpt.replace("TFSA", "RRIF"),
+      excerpt.replace("$900", "$901"), excerpt.replace("May", "April"), excerpt.replace("May", "May 2025"),
+    ]) expect(verify(line, ledger, { ...review, recent_meetings: [{ ...note, excerpt: text }] })
+      .every(c => c.status !== "verified"), text).toBe(true);
+    for (const data of [{}, { ...review, household_id: "hh_other" }, { ...review, truncated: true }]) {
+      expect(verify(line, ledger, data).every(c => c.status !== "verified")).toBe(true);
+    }
+    expect(verify(line, {}).every(c => c.status !== "verified")).toBe(true);
+  });
+
+  it("rejects incomplete or replaced rows, different periods and unreconciled totals", () => {
+    for (const data of [
+      { ...ledger, transactions_truncated: true }, { ...ledger, partial_result: true },
+      { ...ledger, totals: { ...ledger.totals, contributions: 900.01 } },
+      { ...ledger, totals: { ...ledger.totals, contribution_count: 3 } },
+      { ...ledger, totals: { ...ledger.totals, transaction_count: 4 } },
+      { ...ledger, transactions: ledger.transactions.map(t => ({ ...t, account_id: "acct_same" })) },
+      { ...ledger, transactions: ledger.transactions.map(t => ({ ...t, txn_date: undefined })) },
+      { ...ledger, transactions: ledger.transactions.map(t => ({ ...t, transaction_id: "txn_wrong" })) },
+      { ...ledger, transactions: [first, { ...second, txn_date: "2026-04-21" }] },
+      { ...ledger, transactions: [first, { ...second, household_id: "hh_else" }] },
+      { ...ledger, transactions: [first, { ...second, txn_type: "withdrawal" }] },
+      { ...ledger, transactions: [first, second, { ...first, row_id: "txn_c", amount: 1 }] },
+      { ...ledger, period: { ...ledger.period, start: "2026-05-02" } },
+    ]) expect(verify(line, data).every(c => c.status !== "verified")).toBe(true);
+    expect(verify(line, ledger, review, { ...second, ...household }).every(c => c.status !== "verified")).toBe(true);
+  });
+});

@@ -1,6 +1,8 @@
 # Advisor evaluation roadmap
 
-The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. **The latest live baseline, on scorer 32, passed 24 of 32 and failed the gate** with 84.00% mean grounding against a 95% minimum and two invalid citation decisions. [Scorer 33 was tested offline](financial-reliability.md#scorer-33). [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
+**The latest live baseline, on scorer 33, passed 27 of 32 questions and failed the gate.** Mean grounding was 91.27% against a 95% minimum. One household citation in a task confirmation failed the audit. [Scorer 34 was tested offline](financial-reliability.md#scorer-34). A fresh baseline is needed to evaluate the new responses and judge decisions.
+
+The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
 
 ## Financial reliability and evaluation
 

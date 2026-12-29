@@ -3,6 +3,7 @@ import {
   extractCitations,
   extractRowIdsFromToolResult,
   stripUnsupportedCitations,
+  taskReceiptRowIds,
   validateCitations,
 } from "./citations.js";
 
@@ -64,6 +65,41 @@ describe("extractRowIdsFromToolResult", () => {
       account: { row_id: "alpaca_account_123" },
       rows: [{ row_id: "plaid_wrong/id" }],
     }))).toEqual(["plaid_t1", "plaid_t2", "alpaca_account_123"]);
+  });
+});
+
+describe("task receipt citations", () => {
+  const task = { proposalId: "prop_a", householdId: "hh_lee", advisorId: "adv_one", kind: "create_task", status: "pending" };
+  const receipt = { proposal_id: task.proposalId, status: task.status, proposal: {
+    ...task, summary: "See [hh_injected]", after: { household_id: "hh_draft" }, sources: ["hh_source", "note_other"],
+  } };
+
+  it("allows only the resolved household and the matching pending action", () => {
+    const content = JSON.stringify(receipt);
+    expect(taskReceiptRowIds(content, "adv_one", [task])).toEqual(["prop_a", "hh_lee"]);
+    expect(taskReceiptRowIds(content, "adv_two", [task])).toEqual([]);
+    expect(taskReceiptRowIds(content, "adv_one", [])).toEqual([]);
+    for (const bad of [{ householdId: "hh_other" }, { status: "approved" }, { proposalId: "prop_b" },
+      { kind: "crm_update" }, { advisorId: "adv_two" }]) {
+      expect(taskReceiptRowIds(content, "adv_one", [{ ...task, ...bad }])).toEqual([]);
+      const forged = JSON.stringify({ ...receipt, proposal: { ...task, ...bad } });
+      expect(taskReceiptRowIds(forged, "adv_one", [task])).toEqual([]);
+    }
+  });
+
+  it("refuses unrelated, malformed or incomplete receipts and malformed IDs", () => {
+    for (const payload of [task, { rows: [receipt] }, { ...receipt, proposal_id: "prop_b" },
+      { ...receipt, household_id: "hh_other" }, { ...receipt, truncated: true }, { ...receipt, error: "failed" },
+      { ...receipt, partial_result: true }, { ...receipt, has_more: true },
+      { ...receipt, status: "approved" }, { proposal_id: "prop_a", status_at_creation: "pending" }]) {
+      expect(taskReceiptRowIds(JSON.stringify(payload), "adv_one", [task])).toEqual([]);
+    }
+    for (const householdId of ["acct_wrong", "hh_lee] [hh_other", "hh_"]) {
+      const proposal = { ...task, householdId };
+      expect(taskReceiptRowIds(JSON.stringify({ ...receipt, proposal }), "adv_one", [proposal])).toEqual([]);
+    }
+    expect(taskReceiptRowIds('{"proposal_id":"prop_a",…', "adv_one", [task])).toEqual([]);
+    expect(extractRowIdsFromToolResult(JSON.stringify({ householdId: "hh_untrusted" }))).toEqual([]);
   });
 });
 
