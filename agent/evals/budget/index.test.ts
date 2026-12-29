@@ -201,6 +201,83 @@ describe("isolated evaluation budget", () => {
   );
 });
 
+describe("permanent evaluation request errors", () => {
+  const lowCredit = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+  const providerBody = (message: string) => ({
+    type: "error", error: { type: "invalid_request_error", message }, request_id: "private-id",
+  });
+  const sanitized = { type: "error", error: { type: "api_error", message: "Evaluation request failed." } };
+
+  it("blocks later requests while a split error body is still arriving", async () => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    let sender!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { sender = controller; } });
+    const bytes = Buffer.from(JSON.stringify(providerBody(lowCredit)));
+    sender.enqueue(bytes.subarray(0, 64));
+    transport.mockResolvedValueOnce(new Response(body, { status: 400 }));
+    const first = request();
+    await vi.waitFor(() => expect(budget.snapshot().stopped).toBe(true));
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+    sender.enqueue(bytes.subarray(64));
+    sender.close();
+    expect(await (await first).json()).toEqual(sanitized);
+    expect(budget.snapshot().reason).toContain("insufficient API credits");
+  });
+
+  it("releases the reservation for a billing rejection and hides the body", async () => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    transport.mockResolvedValueOnce(new Response("private-message", { status: 402 }));
+    const r = await request();
+    expect(r.status).toBe(402);
+    expect(await r.json()).toEqual(sanitized);
+    expect(budget.snapshot()).toMatchObject({ stopped: true, reservedUsd: 0, spentUsd: 0 });
+    expect(budget.snapshot().reason).toMatch(/HTTP 402.*billing/);
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it.each(["agent", "judge"])("reports insufficient credit without exposing the provider body to the %s SDK path", async role => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    transport.mockResolvedValueOnce(Response.json(providerBody(lowCredit), { status: 400 }));
+    const { default: Anthropic } = await import("@anthropic-ai/sdk");
+    const client = new Anthropic({ apiKey: "offline", baseURL: "https://api.anthropic.com", maxRetries: 1 });
+    const params = { model, max_tokens: 1024, messages: [{ role: "user" as const, content: "private-prompt" }] };
+    const call = role === "agent" ? client.beta.messages.stream(params).finalMessage() :
+      client.messages.create({ ...params, tools: [{ name: "submit_judgment", input_schema: { type: "object" } }] });
+    await expect(call).rejects.toMatchObject({ status: 400, error: sanitized });
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+    const snapshot = budget.snapshot();
+    expect(snapshot).toMatchObject({ stopped: true, requests: 1, spentUsd: 0, reservedUsd: 0 });
+    expect(snapshot.reason).toContain("HTTP 400");
+    expect(snapshot.reason).toContain("insufficient API credits");
+    expect(JSON.stringify(snapshot)).not.toContain("private-");
+    expect(snapshot.reason).not.toContain(lowCredit);
+  });
+
+  it.each([
+    ["an echoed prompt", JSON.stringify(providerBody("Invalid user content: private-prompt " + lowCredit))],
+    ["malformed JSON", '{"error":{"message":"private-prompt'],
+    ["an oversized body", JSON.stringify({ ...providerBody(lowCredit), padding: "x".repeat(256 * 1024) })],
+  ])("keeps a 400 generic for %s", async (_label, body) => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, { agent: model, judge: model });
+    transport.mockResolvedValueOnce(new Response(body, { status: 400, headers: { "content-type": "application/json" } }));
+    const response = await request();
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual(sanitized);
+    expect(budget.snapshot()).toMatchObject({
+      stopped: true, requests: 1, spentUsd: 0, reservedUsd: 0, reason: "Provider rejected the evaluation request (HTTP 400).",
+    });
+    expect((await request()).status).toBe(400);
+    expect(transport).toHaveBeenCalledOnce();
+  });
+});
+
 describe("evaluation model pins", () => {
   it.each([true, false])("stops on a different model in the response (stream = %s)", async stream => {
     vi.stubGlobal("fetch", transport);

@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { withDisposablePostgres } from "../disposable-postgres.mjs";
 import { loadBook } from "../../agent/evals/isolated-book.ts";
 import { executeEvaluation } from "../../agent/evals/reliability.ts";
-import { claimApproval, digest, freeze, save, schedule, serialize } from "./plan.mjs";
+import { checkProviderAccess } from "../../agent/evals/budget/provider.ts";
+import { claimApproval, digest, freeze, model, save, schedule, serialize } from "./plan.mjs";
 import { scriptedProvider } from "./rehearsal.mjs";
 
 const root = fileURLToPath(new URL("../../agent/evals/reports/private/phase8/", import.meta.url));
@@ -17,7 +18,12 @@ const live = action === "execute";
 const rehearsal = action === "rehearse";
 
 async function run() {
-  if (!live && !rehearsal && action !== "plan") throw new Error("Use plan, rehearse or execute.");
+  if (action === "check-access" && !args.length) {
+    await checkProviderAccess(model);
+    console.log("Provider accepted the token count for " + model + ". No generation or approval used.");
+    return;
+  }
+  if (!live && !rehearsal && action !== "plan") throw new Error("Use check-access, plan, rehearse or execute.");
   const {values} = parseArgs({args,options:{
     stage: {type:"string", default:"pilot"}, "budget-usd": {type:"string"},
     ...(live ? {live:{type:"boolean"}, "approved-sha256":{type:"string"}} : {}),
@@ -41,7 +47,7 @@ async function run() {
   console.log(JSON.stringify({action,stage,live,out}));
   await withDisposablePostgres(out,async ({book,env,version}) => {
     const fixture = loadBook(book);
-    const lock = live ? claimApproval(plans,approval,stage,usd,fixture) : freeze(stage,usd,fixture,attempt);
+    const lock = live ? await claimApproval(plans,approval,stage,usd,fixture) : freeze(stage,usd,fixture,attempt);
     const sha = digest(serialize(lock));
     if (action === "plan") {
       save(join(plans,sha + ".json"),lock);
@@ -85,7 +91,7 @@ async function run() {
 run().catch(error => {
   // Don't print prompt data, private records or raw provider error bodies.
   const msg = error instanceof Error ? error.message : "";
-  const safe = /^(Use plan|Execution requires|Approval binding|Budget, stage|Invalid plan|Choose pilot|Supply a positive|Remove endpoint|Scripted negative|Report binding|The scripted|Set PG_BIN|Expected PostgreSQL|Evaluation interrupted|Pilot selection)/;
+  const safe = /^(Use check-access|Provider check|Execution requires|Approval binding|Budget, stage|Invalid plan|Choose pilot|Supply a positive|Remove endpoint|Scripted negative|Report binding|The scripted|Set PG_BIN|Expected PostgreSQL|Evaluation interrupted|Pilot selection)/;
   console.error(safe.test(msg) ? msg : error?.code === "EEXIST" ? "Plan already started or output exists."
     : "Phase 8 stopped. Check command, fingerprints, private checkpoints and meter before any new approval.");
   process.exitCode = 2;

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { advisorStratum, HELDOUT_MANIFEST } from "../../agent/evals/cases/index.ts";
 import { planEvaluation } from "../../agent/evals/reliability.ts";
+import { checkProviderAccess } from "../../agent/evals/budget/provider.ts";
 import { SCORER_VERSION } from "../../agent/evals/report.ts";
 import { sourceVersions } from "../../agent/evals/version.ts";
 import { getModelPricing } from "../../agent/src/lib/usage.ts";
@@ -13,7 +14,7 @@ const schedules = {
   development: ["--split","expanded","--repetitions","3"],
   heldout: ["--split","heldout","--repetitions","3"],
 };
-const model = "claude-sonnet-5";
+export const model = "claude-sonnet-5";
 const pinnedPilot = "56f356b5e62896f25be01fe20faa446cbe9ce1c98bd335313ce112a54b6b8d66";
 
 export const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -51,7 +52,7 @@ export function freeze(stage, usd, fixture, runId) {
   };
 }
 
-export function claimApproval(root, expected, stage, usd, fixture) {
+function validateApproval(root, expected, stage, usd, fixture) {
   if (!/^[a-f0-9]{64}$/.test(expected)) throw new Error("Expected the approved plan digest.");
   const bytes = readFileSync(join(root,expected + ".json"));
   if (digest(bytes) !== expected) throw new Error("Approval binding changed.");
@@ -59,7 +60,17 @@ export function claimApproval(root, expected, stage, usd, fixture) {
   if (!/^[a-f0-9-]{36}$/.test(runId)) throw new Error("Invalid plan ID.");
   const current = freeze(stage, usd, fixture, runId);
   if (digest(serialize(current)) !== expected) throw new Error("Budget, stage, settings, software or data changed.");
-  // A crashed or interrupted process spends this approval too.
-  save(join(root,expected + ".started.json"),{runId, started:new Date().toISOString()});
+  return current;
+}
+
+export async function claimApproval(root, expected, stage, usd, fixture) {
+  const marker = join(root, expected + ".started.json");
+  const approved = validateApproval(root, expected, stage, usd, fixture);
+  if (existsSync(marker)) throw Object.assign(new Error("Plan already started."), {code:"EEXIST"});
+  await checkProviderAccess(approved.model);
+  // Recheck the binding after the network wait. Only the exclusive write
+  // authorizes generation, even if two checks completed concurrently.
+  const current = validateApproval(root, expected, stage, usd, fixture);
+  save(marker,{runId: current.runId, started:new Date().toISOString()});
   return current;
 }

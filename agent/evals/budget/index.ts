@@ -1,5 +1,6 @@
 import { getModelPricing, type RawUsage } from "../../src/lib/usage.js";
 import { meterStream } from "./stream.js";
+import { providerRejection, rejectionMessage } from "./provider.js";
 
 // Hold sub-cent charges across all requests, including SDK retries. A dollar
 // per million tokens is 1,000 nanodollars per token.
@@ -62,7 +63,7 @@ function providerError(response: Response) {
     const value = response.headers.get(key);
     if (value) headers.set(key, value);
   }
-  void response.body?.cancel().catch(() => {});
+  if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
   return Response.json({ type: "error", error: { type: "api_error", message: "Evaluation request failed." } },
     { status: response.status, headers });
 }
@@ -152,9 +153,12 @@ export function installEvalBudget(limitUsd: number, models?: {agent: string; jud
     try {
       const response = await send(request, { redirect: "error" });
       if (!response.ok) {
-        const rejected = [400, 401, 403, 404, 413, 422, 429].includes(response.status);
-        if (models && rejected && response.status !== 429) reason = "Provider rejected the evaluation request (HTTP " + response.status + ").";
+        const rejected = [400, 401, 402, 403, 404, 413, 422, 429].includes(response.status);
+        const permanent = models && rejected && response.status !== 429 && !reason;
+        // Close the meter before waiting for a potentially delayed error body.
+        if (permanent) reason = rejectionMessage(response.status) + ".";
         finish(rejected ? 0 : undefined);
+        if (permanent) reason = await providerRejection(response);
         return providerError(response);
       }
       if (stream) return meterStream(response, (usage) => finish(cost(model, usage)), models?.[role]);

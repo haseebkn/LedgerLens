@@ -189,6 +189,8 @@ export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof l
         });
       }), budget.snapshot));
   } catch {
+    const reason = budget.snapshot().reason;
+    if (reason) throw new Error("Evaluation interrupted. " + reason);
     throw new Error("Evaluation interrupted. Check the budget snapshot, database privileges and private checkpoints.");
   } finally {
     budget.restore();

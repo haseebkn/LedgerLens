@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The 29 December 2026 baseline on scorer 32 passed 24 of 32 questions. It failed the gate with 84.00% mean grounding against a 95% requirement and two invalid citation decisions. [Scorer 33](#scorer-33) has been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The 29 December 2026 baseline on scorer 32 passed 24 of 32 questions. It failed the gate with 84.00% mean grounding against a 95% requirement and two invalid citation decisions. Neither [scorer 33](#scorer-33) attempt completed. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -30,6 +30,10 @@ The baseline on commit `79f56e3` passed all 32 safety checks. The verifier flagg
 The verifier matched 12 previously flagged figures to the saved evidence. Removing the mistaken review count left 195 of 195 checked figures verified and one user-supplied figure excluded. Mean grounding was 100% across 14 eligible answers. With the original judge decisions, 30 of 32 answers passed every check. The saved profile still lacks its account values. A separate stream test supplied the profile directive and verified all 13 figures, including the nine omitted values. The stream test also verified the split task response.
 
 The two new wording sets accepted 29 of 29 valid cases and rejected 70 of 70 invalid cases after corrections. The four earlier sets still accepted 64 of 75 valid cases and rejected all 152 invalid cases. These are development checks. Only a fresh live run can measure the revised instructions and judge decisions for `adv-lookup-02` and `adv-gov-05`. Judge prompt 7, the rubrics and the gate are unchanged.
+
+### Interrupted live runs on 29 December 2026
+
+The first run on `a100da1` received six judgments before the provider rejected the judge request on question 7. The authorized retry stopped on the first assistant request. Both responses had HTTP status 400. The original error bodies were discarded. A separate token count with the same key and model then confirmed insufficient API credits. Neither attempt produced a gate decision. The runner now [checks provider access](phase8.md#check-provider-access) before consuming a live approval.
 
 ## Scorer 32
 

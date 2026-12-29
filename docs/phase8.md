@@ -4,7 +4,7 @@ Run from the repository root with the locked workspaces installed, Node 22.13+ w
 
 ## Scorer 33 and judge prompt 7
 
-[Scorer 33](financial-reliability.md#scorer-33) renders the account rows in a household profile and separates portfolio findings from pending proposals. It also checks review schedules, transaction references, allocation comparisons and family estimates. The latest live baseline used scorer 32. Scorer 33 has only offline results.
+[Scorer 33](financial-reliability.md#scorer-33) renders the account rows in a household profile and separates portfolio findings from pending proposals. It also checks review schedules, transaction references, allocation comparisons and family estimates. The latest complete live baseline used scorer 32. Both scorer 33 attempts stopped before the full schedule finished.
 
 [Scorer 32](financial-reliability.md#scorer-32) has the application write a profile's household facts and cites a repeated figure by rule. A repeat stays uncited unless the sentence shows the same figure in the same role.
 
@@ -78,6 +78,20 @@ node --import tsx scripts/phase8/run.mjs rehearse --stage pilot --budget-usd 2
 ```
 
 Rehearsal uses a placeholder credential and an in-memory provider. It runs a scripted portfolio tool call, checks that the table reaches the judge and requires an intentionally poor judge response to fail the quality gate. Usage is simulated. No model API key is needed.
+
+## Check provider access
+
+With the evaluation key in `ANTHROPIC_API_KEY`, run the following command from the repository root. It requires no database or approved plan.
+
+```sh
+node --import tsx scripts/phase8/run.mjs check-access
+```
+
+This sends only the pinned model name and a fixed `ping` message to Anthropic's [free token counting endpoint](https://platform.claude.com/docs/en/build-with-claude/token-counting). It cannot tell how much credit remains. If it reports insufficient API credits, check the key's organization in [Claude Console billing](https://platform.claude.com/spending/billing). Raising the local evaluation budget cannot fund the account.
+
+The live launcher performs this check after validating the approved plan and before writing the one-time start record. If the check fails, it sends no generation request and leaves the approval unused. A subsequent launch still verifies the plan and takes the exclusive start record. Planning and rehearsal stay offline.
+
+If credit runs out during a batch, the budget record retains the diagnosis for the recognized low-credit error. Other HTTP 400 responses remain generic to avoid storing prompts or provider error text. A batch that has started still consumes its approval, even if the first generation fails.
 
 ## Freeze and run
 
