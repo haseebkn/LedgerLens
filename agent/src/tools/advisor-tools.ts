@@ -195,7 +195,7 @@ const proposeCrmUpdateTool = advisorTool({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
       summary: z.string().trim().min(1).max(300).describe("Short explanation of the proposed CRM update."),
       changes: CrmUpdateFieldsSchema.describe("CRM fields and new values to propose."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs (e.g. ['note_priya_move'])."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['note_priya_move', 'hh_priya_nair']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {
@@ -227,7 +227,7 @@ const draftFollowUpTool = advisorTool({
       recipient: z.string().trim().email().describe("Client email address."),
       subject: z.string().trim().min(1).max(200).describe("Email subject line."),
       body: z.string().trim().min(1).max(4000).describe("Email body text."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {
@@ -261,7 +261,7 @@ const createTaskTool = advisorTool({
         "The complete task as it will read in the task list, including every address, amount, ticker, custodian and person involved."),
       priority: z.enum(["low", "medium", "high"]).default("medium"),
       due_date: z.string().regex(DATE_RE, "must be YYYY-MM-DD").optional().describe("Optional due date (YYYY-MM-DD)."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {

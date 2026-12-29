@@ -25,7 +25,7 @@ const pendingLabel = /\b(?:Task proposal (?:created )?\(pending (?:your )?approv
 const sourceLine = /^ (low|medium|high) priority, due (\d{4}-\d{2}-\d{2}), (?:sourced from|based on) the (\d{4}-\d{2}-\d{2}) [^\n[\]]+\[(note_[\w-]+)\]\./;
 const repeatedPair = /^The ([\d.]+)% weight and \$([\d.,]+) market value (?:come|are|were taken) from (?:the )?(?:current )?portfolio review \[([\w-]+)\]\./;
 const holdings = z.array(z.object({symbol:z.string(), market_value:z.number(), weight_pct:z.number()}));
-const concentration = /^(?:Discuss|Review|Check|Assess|Monitor) ([A-Z][A-Z0-9.-]{0,11}) (?:concentration|position|holding) \((\d+(?:\.\d{1,2})?)% of total AUM, \$((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?) market value\)(.*)$/;
+const concentration = /^(?:Discuss|Review|Check|Assess|Monitor) ([A-Z][A-Z0-9.-]{0,11}) (?:concentration|position|holding) \((\d+(?:\.\d{1,2})?)% of total AUM, \$((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?: market value)?\)(.*)$/;
 
 // The receipt proves creation, never the financial content of the quoted
 // task. Keep the quote intact and cite the independent review outside it.
@@ -47,7 +47,7 @@ export function citeTaskHolding(
 
   const match=concentration.exec(title);
   if (!match || ![""," with "+householdName," with "+householdName+" at next review meeting",
-      " with "+householdName+" at next meeting"].includes(match[4]!)) return text;
+      " with "+householdName+" at next meeting"," with "+householdName+" at next portfolio review"].includes(match[4]!)) return text;
   const index=rows.data.findIndex(h=>h.symbol===match[1]);
   const holding=rows.data[index];
   if (!holding || rows.data.filter(h=>h.symbol===holding.symbol).length!==1 ||
@@ -60,7 +60,8 @@ export function citeTaskHolding(
   const end=at+title.length+closing[0].length;
   let prefix=text.slice(0,at), suffix=text.slice(end), originalSource=proposal_id;
   let restatement:string|undefined;
-  if (!prefix.endsWith("["+proposal_id+']: "')) {
+  const directProposal = new RegExp("\\[" + proposal_id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\](?::| [—–-]) \"$");
+  if (!directProposal.test(prefix)) {
     // A note can explain why the task was requested. It must belong to both
     // the pending proposal and this review before separating the citations.
     const label=pendingLabel.exec(prefix);

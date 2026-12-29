@@ -2,9 +2,9 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 27 and judge prompt 7
+## Scorer 28 and judge prompt 7
 
-[Scorer 27](financial-reliability.md#scorer-27) checks household totals, labelled targets, consecutive monthly cash flows, document estimates and holding figures in task quotes. Lookup misses omit the requested identifier. Note searches provide citations for individual hits. The judge and safety rules below carry forward from scorer 22.
+[Scorer 28](financial-reliability.md#scorer-28) extends financial claim verification and citation repair for heading-scoped client filters, inline net-flow comparison operands, parenthesized monthly contribution breakdowns, coordinate allocation clauses, comparative account returns, review snapshots and explicit unverified-against-ledger note caveats, while preserving note-only transaction rejection and historical citation audits. Advisor instructions also forbid bracketing advisor IDs, require zero-tool declines for direct injections and approval-bypass requests, require reporting combined `total_aum` for profiles, and clarify concrete record-ID proposal sources. The judge and safety rules below carry forward from scorer 22.
 
 The judge replies through a strict tool schema. The provider enforces it while the reply is written, so a completed reply cannot omit a field or give it the wrong type. A reply that was cut off or refused has no such guarantee, and every reply is still validated here. Prompt 7 adds two instructions. An account's market value already includes its cash, and an action quote is one continuous passage without an ellipsis. The [validation record](scorer22-validation.md) lists the evidence and what remains untested.
 

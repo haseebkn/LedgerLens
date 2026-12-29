@@ -128,4 +128,22 @@ describe("independent review evidence for a proposed task",()=>{
     for (const variant of [answer.replace("CPX","XYZ"),answer+"\n"+answer,answer+" For hh_unrelated."])
       expect(repair(variant)).toBe(variant);
   });
+
+  it("corroborates an em-dash quoted task title without 'market value' suffix at next portfolio review",()=>{
+    const compact = "Discuss CPX concentration (24.5% of total AUM, $2,450) with Ari Park at next portfolio review";
+    const {repair,reviewId,claims} = setup({draft:compact,retries:true});
+    const draft = 'A task proposal has been created, pending your approval: [' + proposalId + '] — "' + compact + '," medium priority, due 2026-10-10.';
+    const fixed = repair(draft);
+    expect(fixed).toBe(draft.replace(',"', '," [' + reviewId + ']'));
+    expect(repair(fixed)).toBe(fixed);
+    expect(claims(fixed).map(c => [c.status, c.field, c.sourceIds])).toEqual([
+      ["verified", "holdings.0.weight_pct", [reviewId]],
+      ["verified", "holdings.0.market_value", [reviewId]],
+    ]);
+    for (const bad of [
+      draft.replace("24.5%", "24.6%"),
+      draft.replace("$2,450", "$2,451"),
+      draft.replace("CPX", "XYZ"),
+    ]) expect(repair(bad), bad).toBe(bad);
+  });
 });

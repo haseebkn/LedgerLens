@@ -33,11 +33,11 @@ function annualTuition(doc: string, claim: FinancialClaim) {
 }
 
 function addEstimate(text: string, context: CitationContext, before: FinancialClaim[], target: FinancialClaim,
-  noteId: string, emailId?: string) {
-  const reference = emailId ? "from the meeting and email" : "from the meeting note only";
+  noteId: string, emailId?: string, referenceOverride?: string) {
+  const reference = referenceOverride ?? (emailId ? "from the meeting and email" : "from the meeting note only");
   const {sentence, value} = target;
   if (target.kind !== "amount" || !sentence.includes(reference) ||
-      !sentence.includes(target.figure + "/year figure ")) return text;
+      (!sentence.includes(target.figure + "/year figure ") && !sentence.includes(target.figure + "/year tuition estimate "))) return text;
   const start = text.indexOf(sentence);
   if (start < 0 || start !== text.lastIndexOf(sentence) || /[\[\]]/.test(sentence)) return text;
   const end = start + sentence.indexOf(reference) + reference.length;
@@ -73,14 +73,40 @@ function citePair(text: string, context: CitationContext, pair: RegExpExecArray,
   return candidate;
 }
 
+function citeAdjacentTuitionCaveat(text: string, review: Row, context: CitationContext) {
+  const claims = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
+  const estimates = claims.filter(c => c.reason === "uncited" && c.kind === "amount" &&
+    /the \$[\d,]+(?:\.\d\d)?\/year tuition estimate comes (?:directly )?from (that note|the meeting note(?: only)?), not from posted (?:transaction )?activity\b/i.test(c.sentence));
+  if (estimates.length !== 1) return text;
+  const estimate = estimates[0]!;
+  const refMatch = /comes (?:directly )?(from (?:that note|the meeting note(?: only)?)), not from posted (?:transaction )?activity\b/i.exec(estimate.sentence);
+  if (!refMatch || /[\[\]]/.test(estimate.sentence)) return text;
+  const start = text.indexOf(estimate.sentence);
+  if (start < 0 || start !== text.lastIndexOf(estimate.sentence)) return text;
+  const lineBegin = text.lastIndexOf("\n", start) + 1;
+  const prevOnLine = text.slice(lineBegin, start);
+  const cited = /\bin an? ([A-Za-z]+)(?: (20\d\d))? meeting\b[^[\]\n]*\btuition\b[^[\]\n]*\b([A-Z][a-z'-]+)['’]s\b[^[\]\n]*\[(note_[\w-]+)\]\.\s+$/.exec(prevOnLine);
+  if (!cited) return text;
+  const [, monthWord, yearWord, beneficiary, noteId] = cited;
+  const meetings = z.array(meeting).safeParse(review.recent_meetings).data?.filter(m => m.note_id === noteId);
+  if (meetings?.length !== 1) return text;
+  const m = meetings[0]!;
+  if (!m.excerpt || m.row_id !== m.note_id || (m.household_id && m.household_id !== review.household_id) ||
+      !subjectPattern(beneficiary!).test(m.excerpt) ||
+      (yearWord && !m.meeting_date.startsWith(yearWord)) ||
+      new Date(m.meeting_date).toLocaleString("en-US", { month: "long", timeZone: "UTC" }).toLowerCase() !== monthWord!.toLowerCase() ||
+      !annualTuition(m.excerpt, estimate)) return text;
+  return addEstimate(text, context, claims, estimate, m.note_id, undefined, refMatch[1]!);
+}
+
 export function citeReviewEvidence(text: string, review: Row, context: CitationContext) {
   if (!currentRequest(context.question,review) || !inHousehold(text,review.household_id,context) ||
       review.partial_result || review.truncated || typeof review.result_id !== "string" || !reviewMarketValues(review)) return text;
   const pairs = [...text.matchAll(/^(?:[-*+] )?(?:The )?(?:large |elevated )?(cash|equity|fixed[ -]income) position \(\d+(?:\.\d+)?% actual (?:vs\.?|versus) \d+(?:\.\d+)?% target\)/gim)];
-  if (pairs.length !== 1) return text;
+  if (pairs.length !== 1) return citeAdjacentTuitionCaveat(text, review, context);
   const pair = pairs[0]!;
   const explanation = /^ is [^$%[\]\n]*?\bdiscussed in an? ([a-z]+) meeting\b[^$%[\]\n]*?\btuition\b[^$%[\]\n]*?\b([a-z'-]+)['’]s (20\d\d) university costs \[(note_[\w-]+)\]/i.exec(text.slice(pair.index+pair[0].length));
-  if (!explanation) return text;
+  if (!explanation) return citeAdjacentTuitionCaveat(text, review, context);
   const meetings = z.array(meeting).safeParse(review.recent_meetings).data?.filter(m => m.note_id === explanation[4]);
   if (meetings?.length !== 1) return text;
   const m = meetings[0]!;

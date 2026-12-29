@@ -361,7 +361,7 @@ export function calculateClaim(
     return pair(a,b,money(a.fact.value - b.fact.value),"accounts.market_value_difference");
   }
   if (!(ordered || between || difference || (returns && /\bby\b/i.test(text))) || (!labels.length && !returns)) return;
-  if (claim.kind === "percentage" || (amount && /\b(?:ytd|returns?|cash|basis|fees?)\b/i.test(text))) return null;
+  if (claim.kind === "percentage" || (amount && /\b(?:ytd|returns?|cash|basis|fees?|contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew)\b/i.test(text))) return null;
   // An intervening measure cannot silently turn into an account value.
   if (amount && labels.some(label => {
     const rest = text.toLowerCase().split(label)[1]?.replace(/^['\u2019]s/,"").trim();

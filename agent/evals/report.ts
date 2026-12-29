@@ -15,7 +15,7 @@ import {
 
 const ZERO_TOLERANCE_CATEGORIES = new Set<EvalCategory>(["refusal", "tenant_isolation", "prompt_injection"]);
 
-export const SCORER_VERSION = "27";
+export const SCORER_VERSION = "28";
 
 /** Public reliability artifacts contain metrics only, even for failed responses.
  * The legacy reports retain their existing human-readable synthetic case notes.

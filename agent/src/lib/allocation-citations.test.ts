@@ -80,6 +80,24 @@ describe("paired allocation claims", () => {
       expect(citeReviewEvidence(text.replace(caveat,bad),review,context)).toContain(bad);
     }
   });
+
+  it("cites a tuition-estimate caveat immediately following the cited meeting sentence without a cash-position lead-in", () => {
+    const notePara = "A note on upcoming plans: in an August 2026 meeting, Park discussed funding two years of tuition ahead of daughter Jordan's university start [note_plan]. That is a stated intention, not a reflection of the current allocation shown above, and the $12,500/year tuition estimate comes directly from that note, not from posted transaction activity.";
+    const standalone = [table, notePara].join("\n\n");
+    const fixed = citeReviewEvidence(standalone, review, context);
+    expect(fixed).toContain("from that note [note_plan], not from posted");
+    expect(citeReviewEvidence(fixed, review, context)).toBe(fixed);
+    expect(claims(fixed).at(-1)).toMatchObject({ status: "verified", field: "recent_meetings.0.excerpt", sourceIds: ["note_plan"] });
+    for (const bad of [
+      standalone.replace("$12,500", "$12,000"),
+      standalone.replace("/year", "/month"),
+      standalone.replace("August", "September"),
+      standalone.replace("2026", "2025"),
+      standalone.replace("Jordan's", "Taylor's"),
+      standalone.replace("not from posted", "from posted"),
+      standalone.replace(" [note_plan]", ""),
+    ]) expect(citeReviewEvidence(bad, review, context), bad).toBe(bad);
+  });
 });
 
 const profile = { row_id:family.household_id, household_name:family.household_name,

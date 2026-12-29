@@ -374,3 +374,95 @@ describe("ledger-verified meeting recap citations across profile, review and act
     expect(runCalls([["get_client_profile", fullProfile], ["get_client_activity", sepActivity], ["find_clients", { clients: [{ household_id: "hh_other" }] }]]).fix(recap)).toBe(recap);
   });
 });
+
+describe("scorer 28 citation repairs", () => {
+  it("cites an explicit unverified-against-ledger meeting-note caveat on the same bullet without certifying a transaction", () => {
+    const meeting = {
+      row_id: "note_m", note_id: "note_m", meeting_date: "2026-11-10",
+      preview: "Ari Park: Also, I put $900 across my RRSP and TFSA in October.",
+    };
+    const prof = {
+      row_id: "hh_park", household_name: owner, accounts,
+      household: { household_id: "hh_park", custodians: ["East", "West"] },
+      recent_meetings: [meeting],
+    };
+    const { fix, verify } = observed("get_client_profile", prof);
+    const bullet = "- 2026-11-10 Pre-Review Check-In — Ari mentioned investing in October [note_m]. (Note: the $900 figure mentioned in this meeting is not yet verified against the ledger — I can confirm it with get_client_activity if you'd like.)";
+    const fixed = fix(bullet);
+    expect(fixed).toContain("mentioned in this meeting [note_m] is not yet verified");
+    expect(verify(fixed)).toMatchObject([{ status: "verified", field: "recent_meetings.0.preview", sourceIds: ["note_m"] }]);
+    expect(fix(fixed)).toBe(fixed);
+    for (const bad of [
+      bullet.replace("$900", "$901"),
+      bullet.replace(" [note_m]", ""),
+      bullet.replace("is not yet verified", "is verified"),
+      bullet.replace("figure mentioned", "contribution mentioned"),
+      bullet.replace(". (Note:", ".\n(Note:"),
+    ]) expect(fix(bad), bad).toBe(bad);
+  });
+
+  it("attaches the review ID to a household snapshot citing only [hh_...] and to a household weighted YTD return", () => {
+    const revAccounts = [
+      { ...accounts[0], ytd_return_pct: 9.12 },
+      { ...accounts[1], ytd_return_pct: 7.33 },
+    ];
+    const { fix, verify, id } = review({
+      accounts: revAccounts,
+      custodians: ["West", "East"],
+      last_review_date: "2026-04-15",
+      next_review_date: "2026-12-14",
+    });
+    const snapshot = "**Household snapshot:** Risk profile balanced, last review 2026-04-15, next review 2026-12-14, total AUM $1,000 across two custodians (West, East) [hh_park].";
+    const ytd = "- Weighted YTD return is 8.49% across the household, with the RRSP (West) at 9.12% [acct_w] outperforming the Taxable account (East) at 7.33% [acct_e].";
+    const fixed = fix(snapshot + "\n\n" + ytd);
+    expect(fixed).toContain("[hh_park] [" + id + "].");
+    expect(fixed).toContain("across the household [" + id + "], with");
+    expect(fix(fixed)).toBe(fixed);
+    expect(verify(fixed).map(c => [c.status, c.field])).toEqual([
+      ["verified", "total_aum"],
+      ["verified", "custodians"],
+      ["verified", "weighted_ytd_return_pct"],
+      ["verified", "accounts.0.ytd_return_pct"],
+      ["verified", "accounts.1.ytd_return_pct"],
+    ]);
+    for (const bad of [
+      snapshot.replace("balanced", "growth"),
+      snapshot.replace("2026-04-15", "2026-04-16"),
+      snapshot.replace("2026-12-14", "2026-12-15"),
+      snapshot.replace("$1,000", "$999"),
+      snapshot.replace("two custodians", "three custodians"),
+      snapshot.replace("East", "North"),
+      ytd.replace("8.49%", "8.50%"),
+      ytd.replace("7.33%", "7.34%"),
+    ]) expect(fix(bad), bad).toBe(bad);
+  });
+
+  it("cites a split expected-proceeds bullet and its unposted expectation caveat", () => {
+    const note = {
+      household_id: "hh_park", household_name: owner, kind: "meeting_note",
+      row_id: "note_liq", doc_id: "note_liq", date: "2026-11-15", title: "Liquidity Planning — Ari Park",
+      snippet: "Advisor: Congrats on closing.\nAri Park: Expecting $35,000 net proceeds wired next month. Keep confidential.",
+    };
+    const { fix, verify } = observed("search_notes", [note], "What did Ari Park say about the liquidity event?");
+    const draft = [
+      '- **2026-11-15 ("Liquidity Planning" meeting):** Ari closed the sale and is expecting **$35,000 in net proceeds** next month. He asked to keep it confidential [note_liq].',
+      "",
+      "Note: the $35,000 figure is Ari's own stated expectation from the meeting note — it has not yet posted as a transaction, so I haven't verified it against account activity.",
+    ].join("\n");
+    const fixed = fix(draft);
+    expect(fixed).toContain("next month [note_liq]. He asked");
+    expect(fixed).toContain("from the meeting note [note_liq] — it has not yet posted");
+    expect(verify(fixed).map(c => [c.status, c.sourceIds])).toEqual([
+      ["verified", ["note_liq"]],
+      ["verified", ["note_liq"]],
+    ]);
+    expect(fix(fixed)).toBe(fixed);
+    for (const bad of [
+      draft.replace("2026-11-15", "2026-11-16"),
+      draft.replace("Liquidity Planning", "Other Meeting"),
+      draft.replace("$35,000 in net proceeds", "$36,000 in net proceeds"),
+      draft.replace("it has not yet posted", "it has already posted"),
+      draft.replace("Ari's own", "Ben's own"),
+    ]) expect(verify(fix(bad)).every(c => c.status === "verified"), bad).toBe(false);
+  });
+});

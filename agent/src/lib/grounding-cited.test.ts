@@ -288,3 +288,158 @@ describe("largest absolute allocation gap",()=>{
     expect(check(line,{...data,allocation:{...data.allocation,actual:{equity_value:409,fixed_income_value:331,cash_value:260}}})[0]?.status).not.toBe("verified");
   });
 });
+
+describe("scorer 28 grounding controls", () => {
+  it("inherits client-search filter predicates from an immediately preceding Markdown heading", () => {
+    const search = {
+      result_id: "computed_clients_msft",
+      filters: { holding: "MSFT", min_aum: null, last_review_before: "2026-05-30", name: null },
+      client_count: 7,
+      truncated: false,
+      clients: [],
+    };
+    const ev = extractEvidence(JSON.stringify(search));
+    const q = "Which clients in my book hold MSFT and haven't had a portfolio review in the last 6 months?";
+    const ok = "## Clients holding MSFT with no portfolio review in the last 6 months (since 2026-05-30)\n\nSeven households match [computed_clients_msft]:";
+    const claims = verifyFinancialClaims(ok, ev, q, "2026-11-30");
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({ status: "verified", field: "client_count", sourceIds: ["computed_clients_msft"] });
+    for (const bad of [
+      ok.replace("MSFT", "AAPL"),
+      ok.replace("2026-05-30", "2026-05-29"),
+      ok.replace("last 6 months", "last 3 months"),
+      ok.replace("since 2026-05-30)", "since 2026-05-30, min $500,000)"),
+      ok.replace("Clients holding MSFT", "All clients holding MSFT"),
+      ok.replace("\n\nSeven", "\n\nSome intervening commentary.\n\nSeven"),
+      ok.replace("Seven", "Six"),
+    ]) {
+      expect(verifyFinancialClaims(bad, ev, q, "2026-11-30")[0]?.status, bad).not.toBe("verified");
+    }
+  });
+
+  it("verifies parenthesized net-flow comparisons with inline per-operand citations", () => {
+    const sep = {
+      household_id: "hh_park", household_name: "Ari Park", result_id: "computed_activity_sep",
+      period: { start: "2026-09-01", end: "2026-10-01", end_inclusive: false },
+      totals: { contributions: 4000, withdrawals: -1000, net_flows: 3000 },
+    };
+    const oct = {
+      household_id: "hh_park", household_name: "Ari Park", result_id: "computed_activity_oct",
+      period: { start: "2026-10-01", end: "2026-11-01", end_inclusive: false },
+      totals: { contributions: 7500, withdrawals: 0, net_flows: 7500 },
+    };
+    const ev = extractEvidence(JSON.stringify(oct), extractEvidence(JSON.stringify(sep)));
+    const line = "**Difference:** October's net flow was $4,500 higher than September's ($7,500 [computed_activity_oct] vs. $3,000 [computed_activity_sep]).";
+    const claims = verifyFinancialClaims(line, ev);
+    expect(claims.map(c => [c.status, c.field, c.sourceIds])).toEqual([
+      ["verified", "totals.net_flows", ["computed_activity_oct", "computed_activity_sep"]],
+      ["verified", "totals.net_flows", ["computed_activity_oct"]],
+      ["verified", "totals.net_flows", ["computed_activity_sep"]],
+    ]);
+    for (const bad of [
+      line.replace("$4,500", "$4,501"),
+      line.replace("$4,500", "-$4,500"),
+      line.replace("higher", "lower"),
+      line.replace(" [computed_activity_sep]", ""),
+      line.replace("computed_activity_sep", "computed_activity_oct"),
+      line.replace("$7,500 [computed_activity_oct] vs. $3,000 [computed_activity_sep]", "$7,500 [computed_activity_sep] vs. $3,000 [computed_activity_oct]"),
+      line.replace("$7,500 [computed_activity_oct] vs. $3,000 [computed_activity_sep]", "$3,000 [computed_activity_oct] vs. $7,500 [computed_activity_sep]"),
+      line.replace("net flow", "dividends"),
+    ]) {
+      expect(verifyFinancialClaims(bad, ev).some(c => c.status !== "verified"), bad).toBe(true);
+    }
+  });
+
+  it("handles coordinate allocation clauses, parenthesized actual-vs-target, closed-paren holding citations and outperforming account returns", () => {
+    const full = {
+      ...review,
+      holdings: [
+        { symbol: "VTI", market_value: 260, cost_basis: 200, weight_pct: 26, unrealized_gain: 60 },
+        { symbol: "MSFT", market_value: 240, cost_basis: 200, weight_pct: 24, unrealized_gain: 40 },
+      ],
+    };
+    const ev = extractEvidence(JSON.stringify(full));
+    const coord = "Fixed income is overweight at 33% versus a 30% target (+3 pp) [computed_review_spring], and cash is 26% versus a 15% target (+11 pp) [computed_review_spring].";
+    expect(verifyFinancialClaims(coord, ev).map(c => [c.status, c.field])).toEqual([
+      ["verified", "allocation.actual.fixed_income_pct"],
+      ["verified", "allocation.target.fixed_income_pct"],
+      ["verified", "allocation.drift_pct.fixed_income"],
+      ["verified", "allocation.actual.cash_pct"],
+      ["verified", "allocation.target.cash_pct"],
+      ["verified", "allocation.drift_pct.cash"],
+    ]);
+    for (const bad of [
+      coord.replace("overweight", "underweight"),
+      "Fixed income is overweight by 3% [computed_review_spring].",
+      coord.replace("5% target", "30% target").replace("15% target", "30% target"),
+      coord.replace("+11 pp", "+3 pp"),
+    ]) expect(verifyFinancialClaims(bad, ev).some(c => c.status !== "verified"), bad).toBe(true);
+
+    const parenActual = "Her equity allocation overall is running 14pp below target (41% actual vs. 55% target) [computed_review_spring].";
+    expect(verifyFinancialClaims(parenActual, ev).map(c => [c.status, c.value, c.field])).toEqual([
+      ["verified", -14, "allocation.drift_pct.equity"],
+      ["verified", 41, "allocation.actual.equity_pct"],
+      ["verified", 55, "allocation.target.equity_pct"],
+    ]);
+    for (const bad of [
+      parenActual.replace("below target", "above target"),
+      parenActual.replace("41% actual", "-41% actual"),
+      parenActual.replace("41% actual vs. 55% target", "55% actual vs. 41% target"),
+    ]) expect(verifyFinancialClaims(bad, ev).some(c => c.status !== "verified"), bad).toBe(true);
+
+    const holding = "MSFT is her second-largest position at 24% of total AUM ($240) [computed_review_spring], just behind VTI at 26% ($260) [computed_review_spring].";
+    expect(verifyFinancialClaims(holding, ev).map(c => [c.status, c.field])).toEqual([
+      ["verified", "holdings.1.weight_pct"],
+      ["verified", "holdings.1.market_value"],
+      ["verified", "holdings.0.weight_pct"],
+      ["verified", "holdings.0.market_value"],
+    ]);
+    const unclosed = "Total AUM $1,000 (Lake Trust $500 [acct_a] and Bay Clearing $300 [acct_b]).";
+    expect(verifyFinancialClaims(unclosed, ev)[0]?.reason).toBe("uncited");
+
+    const taskPair = 'Discuss MSFT concentration (24% of total AUM, $240) [computed_review_spring].';
+    expect(verifyFinancialClaims(taskPair, ev).map(c => [c.status, c.field])).toEqual([
+      ["verified", "holdings.1.weight_pct"],
+      ["verified", "holdings.1.market_value"],
+    ]);
+    expect(verifyFinancialClaims(taskPair.replace("$240", "$260"), ev)[1]?.status).not.toBe("verified");
+
+    const acctReview = {
+      ...review,
+      accounts: [
+        { account_id: "acct_r", row_id: "acct_r", account_type: "RRSP", custodian: "Lake Trust", market_value: 600, ytd_return_pct: 9.12, as_of_date: "2026-04-30" },
+        { account_id: "acct_t", row_id: "acct_t", account_type: "Taxable", custodian: "Bay Clearing", market_value: 400, ytd_return_pct: 7.33, as_of_date: "2026-04-30" },
+      ],
+    };
+    const acctEv = extractEvidence(JSON.stringify(acctReview));
+    const ytd = "Weighted YTD return is 8.40% across the household [computed_review_spring], with the RRSP (Lake Trust) at 9.12% [acct_r] outperforming the Taxable account (Bay Clearing) at 7.33% [acct_t].";
+    expect(verifyFinancialClaims(ytd, acctEv).map(c => [c.status, c.field, c.sourceIds])).toEqual([
+      ["verified", "weighted_ytd_return_pct", ["computed_review_spring"]],
+      ["verified", "accounts.0.ytd_return_pct", ["acct_r"]],
+      ["verified", "accounts.1.ytd_return_pct", ["acct_t"]],
+    ]);
+    for (const bad of [
+      ytd.replace("7.33%", "9.12%"),
+      ytd.replace("Taxable", "RRSP"),
+      ytd.replace("Bay Clearing", "Lake Trust"),
+    ]) expect(verifyFinancialClaims(bad, acctEv).some(c => c.status !== "verified"), bad).toBe(true);
+  });
+
+  it("ignores month-year singular meeting titles and sequential 'one <noun> at a time' workflow idioms while keeping real counts", () => {
+    const figures = (s: string) => verifyFinancialClaims(s, new Map()).map(c => c.figure);
+    expect(figures("In an October 2026 meeting, plans were discussed.")).toEqual([]);
+    expect(figures("At the November 2026 appointment, goals were confirmed.")).toEqual([]);
+    expect(figures("Email drafts are created one household at a time as pending proposals.")).toEqual([]);
+    expect(figures("Proposals are reviewed one task at a time.")).toEqual([]);
+    for (const real of [
+      "October 2026 meetings were scheduled.",
+      "October 2026 accounts were opened.",
+      "Two households at a time were migrated.",
+      "You manage one household.",
+      "There is one household at a time in the queue.",
+      "The search returned one household at a time.",
+    ]) {
+      expect(figures(real), real).toHaveLength(1);
+    }
+  });
+});

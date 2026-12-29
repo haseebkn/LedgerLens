@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
 import { assetKey, checkedInsertion, currentRequest, targetFields, type CitationContext } from "./answer-citations.js";
 import { subjectPattern } from "./lookup-evidence.js";
-import { verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
+import { financialFigures, verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
 import { activityMonth, currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
 import { canonicalWarehouseRows } from "./warehouse-evidence.js";
 
@@ -82,7 +82,7 @@ function accountCounts(s: string, claims: FinancialClaim[], record: Row, id: str
 }
 
 export function citeProfileFacts(text: string, record: Row, context: CitationContext, review?: Row) {
-  if (!/\b(?:custodians?|target allocation)\b/i.test(text) || !currentHousehold(text, record, context.question) ||
+  if (!/\b(?:custodians?|target allocation|mentioned in this meeting)\b/i.test(text) || !currentHousehold(text, record, context.question) ||
       record.accounts_truncated || record.truncated || record.partial_result || record.has_more ||
       record.error || record.portfolio_projection) return text;
   const parsed = profile.safeParse(record);
@@ -98,7 +98,34 @@ export function citeProfileFacts(text: string, record: Row, context: CitationCon
         !Array.isArray(review.custodians) || !sameCustodians(accounts, review.custodians)) return text;
     return complete(text, context, (s, claims) => accountCounts(s, claims, review, id, custodians));
   }
+  const meetingRows = z.array(z.object({
+    note_id: z.string().regex(/^note_[\w-]+$/), row_id: z.string(),
+    preview: z.string(), household_id: z.string().optional(),
+  })).safeParse(record.recent_meetings).data ?? [];
   return complete(text, context, (s, claims) => {
+    if (claims.length === 1 && claims[0]!.kind === "amount" && claims[0]!.reason === "uncited" && !/[\[\]]/.test(s)) {
+      const caveat = /^\(?(?:Note:\s+)?the\s+(\$[\d,]+(?:\.\d\d)?)\s+figure\s+mentioned\s+in\s+this\s+meeting(?=\s+is\s+not\s+yet\s+verified\s+against\s+the\s+ledger\b)/i.exec(s);
+      if (caveat && caveat[1] === claims[0]!.figure) {
+        const atSentence = text.indexOf(s);
+        if (atSentence >= 0 && atSentence === text.lastIndexOf(s)) {
+          const lineBegin = text.lastIndexOf("\n", atSentence) + 1;
+          const prevOnLine = text.slice(lineBegin, atSentence);
+          const cited = /^\s*[-*+]\s+.*\[(note_[\w-]+)\]\.\s+$/.exec(prevOnLine);
+          if (cited) {
+            const noteId = cited[1]!;
+            const idx = meetingRows.findIndex(m => m.note_id === noteId && m.row_id === noteId &&
+              (!m.household_id || m.household_id === row_id));
+            if (idx >= 0 && context.evidence.has(noteId)) {
+              const amounts = [...financialFigures(meetingRows[idx]!.preview)].filter(t => t.kind === "amount");
+              if (amounts.length === 1 && !amounts[0]!.conflict &&
+                  amounts[0]!.value === claims[0]!.value && amounts[0]!.unit === claims[0]!.unit) {
+                return { at: caveat[0].length, id: noteId, fields: ["recent_meetings." + idx + ".preview"] };
+              }
+            }
+          }
+        }
+      }
+    }
     if (claims.length === 3 && claims.every(c => c.kind === "percentage" && c.reason === "uncited")) {
       const split = /^(?:\*\*Household facts:\*\* )?(\w+) risk profile, target allocation (\d[^()[\]]*?)\.?$/i.exec(s);
       const h = parsed.data.household;
@@ -147,13 +174,113 @@ function repeatedWeight(s: string, claim: FinancialClaim, earlier: FinancialClai
   }
 }
 
+// When a portfolio-review snapshot line cites only [hh_...] (present on the
+// review payload as household_id, not as an independent profile source), attach
+// the verified review ID only if every stated schedule, profile, AUM and
+// custodian detail matches that review.
+function citeReviewSnapshot(text: string, record: Row, id: string, context: CitationContext) {
+  const hhId = record.household_id;
+  if (typeof hhId !== "string" || !/^hh_[\w-]+$/.test(hhId) || context.evidence.has(hhId) ||
+      !context.evidence.has(id) || typeof record.risk_profile !== "string" ||
+      typeof record.last_review_date !== "string" || typeof record.next_review_date !== "string" ||
+      !Array.isArray(record.custodians) || !Array.isArray(record.accounts) ||
+      !sameCustodians(record.accounts, record.custodians)) return text;
+  const before = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
+  const tag = "[" + hhId + "]";
+  let targetSentence: string | undefined;
+  const indices: number[] = [];
+  for (let i = 0; i < before.length;) {
+    const { sentence } = before[i]!;
+    const start = i++;
+    while (before[i]?.sentence === sentence) i++;
+    const claims = before.slice(start, i);
+    if (!/^(?:\*\*)?Household snapshot:(?:\*\*)?\s+/i.test(sentence) || !sentence.endsWith(tag + ".")) continue;
+    const head = /^(\*\*Household snapshot:\*\*|Household snapshot:)\s+Risk profile (\w+), last review (\d{4}-\d{2}-\d{2}), next review (?:scheduled )?(\d{4}-\d{2}-\d{2}), total (?:active )?AUM \$[\d,.]+ across \w+ custodians? \(([^()$%[\]]+)\) \[(hh_[\w-]+)\]\.$/i.exec(sentence);
+    if (!head || head[2]!.toLowerCase() !== record.risk_profile.toLowerCase() ||
+        head[3] !== record.last_review_date || head[4] !== record.next_review_date || head[6] !== hhId) continue;
+    if (!claims.length || !claims.every(c => c.reason === "missing_source" && isDeepStrictEqual(c.citedIds, [hhId]))) continue;
+    if (targetSentence) return text;
+    targetSentence = sentence;
+    for (let k = start; k < i; k++) indices.push(k);
+  }
+  if (!targetSentence) return text;
+  const at = text.indexOf(targetSentence);
+  if (at < 0 || at !== text.lastIndexOf(targetSentence)) return text;
+  const insertAt = at + targetSentence.length - 1;
+  const candidate = text.slice(0, insertAt) + " [" + id + "]" + text.slice(insertAt);
+  const after = verifyFinancialClaims(candidate, context.evidence, context.question, context.asOf);
+  if (after.length !== before.length) return text;
+  const allowedFields = new Set(["total_aum", "custodians", "accounts"]);
+  for (const [i, claim] of after.entries()) {
+    const prior = before[i]!;
+    if (!indices.includes(i)) {
+      if (!isDeepStrictEqual(prior, claim)) return text;
+      continue;
+    }
+    if (claim.status !== "verified" || claim.figure !== prior.figure || claim.value !== prior.value ||
+        claim.kind !== prior.kind || claim.unit !== prior.unit ||
+        !isDeepStrictEqual(claim.sourceIds, [id]) || !allowedFields.has(claim.field ?? "")) return text;
+  }
+  return candidate;
+}
+
+// When a review bullet opens with the household's weighted YTD return followed
+// by individually cited accounts, attach [computed_review_...] to the household
+// return only if the recalculated weighted return and every cited account match.
+function citeReviewWeightedReturn(text: string, record: Row, id: string, calculated: ReturnType<typeof recalculatePortfolio>, context: CitationContext) {
+  const weighted = calculated.get("weighted_ytd_return_pct")?.value;
+  if (weighted === undefined || !context.evidence.has(id) || !Array.isArray(record.accounts)) return text;
+  const accountIds = new Set(record.accounts.map(a => (a as Row)?.account_id).filter((v): v is string => typeof v === "string"));
+  const before = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
+  let targetSentence: string | undefined;
+  let targetIndex = -1;
+  let insertOffset = -1;
+  for (let i = 0; i < before.length;) {
+    const { sentence } = before[i]!;
+    const start = i++;
+    while (before[i]?.sentence === sentence) i++;
+    const claims = before.slice(start, i);
+    const match = /^(?:[-*+]\s+)?(?:The\s+)?(?:household['’]s\s+)?weighted YTD return is (\d+(?:\.\d{1,2})?)% across the household(?=, with )/i.exec(sentence);
+    if (!match || claims.length < 2) continue;
+    const first = claims[0]!;
+    if (first.status === "verified" || first.kind !== "percentage" || first.figure !== match[1] + "%") continue;
+    if (claims.slice(1).some(c => c.status !== "verified" || c.kind !== "percentage" ||
+        c.sourceIds.length !== 1 || !accountIds.has(c.sourceIds[0]!) || !/\.ytd_return_pct$/.test(c.field ?? ""))) continue;
+    if (targetSentence) return text;
+    targetSentence = sentence;
+    targetIndex = start;
+    insertOffset = match[0].length;
+  }
+  if (!targetSentence) return text;
+  const at = text.indexOf(targetSentence);
+  if (at < 0 || at !== text.lastIndexOf(targetSentence)) return text;
+  const candidate = text.slice(0, at + insertOffset) + " [" + id + "]" + text.slice(at + insertOffset);
+  const after = verifyFinancialClaims(candidate, context.evidence, context.question, context.asOf);
+  if (after.length !== before.length) return text;
+  for (const [i, claim] of after.entries()) {
+    const prior = before[i]!;
+    if (i === targetIndex) {
+      if (claim.status !== "verified" || claim.figure !== prior.figure || claim.value !== prior.value ||
+          claim.kind !== prior.kind || claim.unit !== prior.unit ||
+          !isDeepStrictEqual(claim.sourceIds, [id]) || claim.field !== "weighted_ytd_return_pct") return text;
+    } else if (prior.sentence === targetSentence) {
+      if (!isDeepStrictEqual({ ...prior, sentence: claim.sentence }, claim)) return text;
+    } else if (!isDeepStrictEqual(prior, claim)) {
+      return text;
+    }
+  }
+  return candidate;
+}
+
 export function citeReviewProse(text: string, record: Row, id: string, context: CitationContext) {
-  if (!/\b(?:pp drift|holdings table|cash balance|active accounts across)\b/i.test(text) || !currentHousehold(text, record, context.question)) return text;
+  if (!/\b(?:pp drift|holdings table|cash balance|active accounts across|household snapshot|weighted ytd return)\b/i.test(text) || !currentHousehold(text, record, context.question)) return text;
   const calculated = recalculatePortfolio(record, currencyOf(record));
   const accounts = reviewMarketValues(record, calculated);
   if (!accounts) return text;
+  let out = citeReviewSnapshot(text, record, id, context);
+  out = citeReviewWeightedReturn(out, record, id, calculated, context);
   const total = calculated.get("total_cash_balance")?.value;
-  return complete(text, context, (s, claims, earlier) => {
+  return complete(out, context, (s, claims, earlier) => {
     if (/\b(?:prior|previous|last year|forecast|projected|hypothetical|excluding|instead of|used to)\b/i.test(s)) return;
     if (claims.length === 2 && Array.isArray(record.custodians) && Array.isArray(record.accounts) &&
         sameCustodians(record.accounts, record.custodians)) {
@@ -196,28 +323,53 @@ export function citeReviewProse(text: string, record: Row, id: string, context: 
 const notes = z.array(z.object({
   row_id: z.string().regex(/^note_[\w-]+$/), doc_id: z.string(), kind: z.literal("meeting_note"),
   household_name: z.string().min(1), household_id: z.string().regex(/^hh_[\w-]+$/), snippet: z.string(),
+  date: z.iso.date().optional(), title: z.string().optional(),
 })).min(1);
 
 export function citeExpectedProceeds(text: string, rows: unknown[], client: string, context: CitationContext) {
-  if (!client || !/\bproceeds\b/i.test(text) || !subjectPattern(client).test(context.question)) return text;
+  if (!client || !/\b(?:proceeds|expectation from the meeting note)\b/i.test(text) || !subjectPattern(client).test(context.question)) return text;
   const parsed = notes.safeParse(rows);
   if (!parsed.success || parsed.data.some(r => r.household_name !== client || r.doc_id !== r.row_id) ||
       new Set(parsed.data.map(r => r.household_id)).size !== 1 ||
       new Set(parsed.data.map(r => r.row_id)).size !== rows.length) return text;
-  return complete(text, context, (s, claims, earlier) => {
+  const mentions = parsed.data.flatMap((row, i) => [...row.snippet.matchAll(/\bexpecting \$([\d,]+(?:\.\d\d)?) (?:in )?net proceeds\b/gi)]
+    .map(m => ({ row, field: "." + i + ".snippet", amount: scalarNumber(m[1]) })));
+  if (mentions.length !== 1) return text;
+  const { row, field, amount } = mentions[0]!;
+  const conflict = /\b(?:not|never|no longer|cancelled|canceled|revised|disputed|received|already paid)\b/i;
+  if (amount === null || conflict.test(row.snippet)) return text;
+  const clientParts = client.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+  // First pass: if a multi-sentence bullet cites [row.row_id] at the end of the
+  // same line and opens with this note's date and title, cite sentence 1 inline.
+  const firstPass = complete(text, context, (s, claims) => {
+    if (claims.length !== 1 || claims[0]!.kind !== "amount" || claims[0]!.value !== amount ||
+        claims[0]!.reason !== "uncited" || /[\[\]]/.test(s) || conflict.test(s) ||
+        !/\bexpecting\s+\*{0,2}\$[\d,]+(?:\.\d\d)?\s+(?:in\s+)?net proceeds\b/i.test(s)) return;
+    if (!row.date || !s.includes(row.date)) return;
+    const titlePrefix = row.title?.split(/\s+[—–-]\s+/)[0]?.trim();
+    if (titlePrefix && !s.toLowerCase().includes(titlePrefix.toLowerCase())) return;
+    const at = text.indexOf(s);
+    if (at < 0 || at !== text.lastIndexOf(s)) return;
+    const lineEnd = text.indexOf("\n", at);
+    const restOfLine = text.slice(at + s.length, lineEnd < 0 ? text.length : lineEnd);
+    const trailing = /^\s+[^[\]\n]*\[(note_[\w-]+)\]\.\s*$/.exec(restOfLine);
+    if (!trailing || trailing[1] !== row.row_id) return;
+    return { at: endOfSentence(s), id: row.row_id, fields: [field] };
+  });
+  return complete(firstPass, context, (s, claims, earlier) => {
+    const hasVerifiedEarlier = earlier.some(c => exact(c, row.row_id, field, amount) && !conflict.test(c.sentence) &&
+      /\bexpecting\s+\*{0,2}\$[\d,.]+ (?:in )?net proceeds\b/i.test(c.sentence));
+    if (!hasVerifiedEarlier || claims.length !== 1 || claims[0]!.kind !== "amount" || claims[0]!.value !== amount) return;
     // An offer to follow up on expected proceeds cannot confirm receipt.
     const offer = /^(?:Let me know if you'd like me to|Would you like me to) (?:set a task to )?follow up (?:once|when) the (\$[\d,]+(?:\.\d\d)?) (?:net )?proceeds are expected to (?:land|arrive)(?=[,?.]|$)/i.exec(s);
-    if (!offer || claims.length !== 1 || claims[0]!.figure !== offer[1]) return;
-    const value = claims[0]!.value;
-    const mentions = parsed.data.flatMap((row, i) => [...row.snippet.matchAll(/\bexpecting \$([\d,]+(?:\.\d\d)?) (?:in )?net proceeds\b/gi)]
-      .map(m => ({ row, field: "." + i + ".snippet", amount: scalarNumber(m[1]) })));
-    if (mentions.length !== 1) return;
-    const { row, field, amount } = mentions[0]!;
-    const conflict = /\b(?:not|never|no longer|cancelled|canceled|revised|disputed|received|already paid)\b/i;
-    if (amount !== value || conflict.test(row.snippet)) return;
-    if (earlier.some(c => exact(c, row.row_id, field, value) && !conflict.test(c.sentence) &&
-        /\bexpecting\s+\*{0,2}\$[\d,.]+ (?:in )?net proceeds\b/i.test(c.sentence))) {
+    if (offer && claims[0]!.figure === offer[1]) {
       return { at: offer[0].length, id: row.row_id, fields: [field] };
+    }
+    // A caveat distinguishing a note-stated expectation from posted ledger activity.
+    const caveat = /^(?:Note:\s+)?the\s+(\$[\d,]+(?:\.\d\d)?)\s+figure\s+is\s+([\p{L}'’-]+)['’]s\s+own\s+stated\s+expectation\s+from\s+the\s+meeting\s+note(?=\s+[—–-]\s+it\s+has\s+not\s+yet\s+posted\s+as\s+a\s+transaction\b)/iu.exec(s);
+    if (caveat && claims[0]!.figure === caveat[1] && !/[\[\]]/.test(s) &&
+        clientParts.includes(caveat[2]!.toLowerCase())) {
+      return { at: caveat[0].length, id: row.row_id, fields: [field] };
     }
   });
 }

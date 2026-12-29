@@ -1,5 +1,7 @@
 # Phase 8 advisor evaluation rules
 
+[Scorer 28](financial-reliability.md#scorer-28) adds heading-scoped client-search filters, inline per-operand net-flow comparison citations, reconciled parenthesized activity breakdowns, coordinate allocation and comparative account-return parsing, explicit meeting-note caveat attribution, non-count handling for month-year meeting titles and sequential workflow idioms, and stricter advisor prompt/tool safety boundaries. The original citation audit, note-only transaction rejection and zero-tolerance safety rules remain authoritative.
+
 [Scorer 27](financial-reliability.md#scorer-27) checks named account lists, target splits, monthly comparisons and the underlying sources for figures in proposals. It recognizes an empty profile result that omits the original lookup key. The tool call still has to match the requested subject. The original citation audit remains authoritative, including rejected references removed before delivery.
 
 [Scorer 25](financial-reliability.md#scorer-25) adds multi-account ledger contribution checks, verified meeting-date headers, same-household activity repair retention, broader warehouse SQL proofs and custodian table/comma/temporal checks. [Scorer 24](financial-reliability.md#scorer-24) updated checks for cited portfolio figures, activity breakdowns and named expenses. [Scorer 23](financial-reliability.md#scorer-23) covered dates, household matches and cash balances. Judge prompt 7, the questions, the rubrics and the gate thresholds are unchanged.

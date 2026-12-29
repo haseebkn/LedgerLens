@@ -96,4 +96,26 @@ describe("itemized activity citations", () => {
     const replaced = extractEvidence(JSON.stringify({ ...may.transactions[0], household_id: "hh_elsewhere" }), ledger());
     expect(verify(line, replaced)[0]?.status).not.toBe("verified");
   });
+
+  it("verifies a parenthesized account-type sum breakdown only against a complete reconciled monthly statement", () => {
+    const line = "- Confirmed via the ledger: May 2026 contributions totaled $900 (RRSP $650 + TFSA $250) [computed_activity_may], consistent with what Ari described in the meeting.";
+    expect(verify(line).map(c => [c.status, c.field, c.sourceIds])).toEqual([
+      ["verified", "totals.contributions", [may.result_id]],
+      ["verified", "transactions.0.amount", [may.result_id]],
+      ["verified", "transactions.1.amount", [may.result_id]],
+    ]);
+    for (const bad of [
+      line.replace("RRSP $650 + TFSA $250", "TFSA $650 + RRSP $250"),
+      line.replace("$650", "$651"),
+      line.replace("$900", "$901"),
+      line.replace("May", "April"),
+      line.replace("Ari", "Sam"),
+      line.replace("$650", "USD $650"),
+      line.replace("contributions", "withdrawals"),
+    ]) expect(verify(bad).every(c => c.status !== "verified"), bad).toBe(true);
+    for (const record of [
+      { ...may, transactions_truncated: true },
+      { ...may, totals: { contributions: 1000, withdrawals: 0 }, transactions: [...may.transactions, { row_id: "txn_c", txn_type: "contribution", amount: 100, account_type: "Taxable", txn_date: "2026-05-22" }] },
+    ]) expect(verify(line, ledger(record)).every(c => c.status !== "verified")).toBe(true);
+  });
 });
