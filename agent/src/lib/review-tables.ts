@@ -5,8 +5,9 @@ import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarket
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
+import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileCounts, citeReviewProse, citeVerifiedNoteActivity } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citeReviewProse, citeVerifiedNoteActivity } from "./prose-citations.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
 const asset = ["equity","fixed_income","cash"] as const;
@@ -238,7 +239,8 @@ export class TurnReviewTables {
   private task?: {record:ToolRow; input:unknown};
   private initialProfile?: ToolRow;
   private lookup?: {query:string; record:ToolRow};
-  private notes?: {client:string; rows:unknown[]};
+  private notes?: {client?:string; rows:unknown[]};
+  private draftProfile?: ToolRow;
   private warehouse?: ToolRow;
   constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
 
@@ -293,10 +295,24 @@ export class TurnReviewTables {
       this.ambiguous=true;
       return;
     }
-    if (name==="search_notes" && Array.isArray(record) && rowObject(input) && typeof input.client_id==="string") {
-      this.notes={client:input.client_id.trim(),rows:record};
+    if (this.observations===1 && name==="search_notes" && Array.isArray(record) && rowObject(input) &&
+        (input.client_id===undefined || typeof input.client_id==="string")) {
+      this.notes={client:input.client_id?.trim(),rows:record};
     }
     if (!rowObject(record)) return;
+    // A draft receipt establishes the subject and action only. The amount
+    // must be independently supported by the preceding documents and profile.
+    if (this.observations===3 && name==="draft_follow_up" && this.notes && previousProfile &&
+        rowObject(input) && rowObject(record.proposal) && !record.error && !record.truncated && !record.partial_result) {
+      const p=record.proposal;
+      const subjects=[previousProfile.row_id,previousProfile.household_name];
+      if (typeof record.proposal_id==="string" && /^prop_[\w-]+$/.test(record.proposal_id) &&
+          record.proposal_id===p.proposalId && this.evidence?.has(record.proposal_id) &&
+          record.status==="pending" && p.status==="pending" && p.kind==="draft_follow_up" &&
+          p.householdId===previousProfile.row_id && p.householdName===previousProfile.household_name &&
+          typeof input.client_id==="string" && subjects.includes(input.client_id) &&
+          (this.notes.client===undefined || subjects.includes(this.notes.client))) this.draftProfile=previousProfile;
+    }
     if (name==="create_task" && this.current) this.task={record,input};
     if (name==="query_warehouse") this.warehouse=record;
     if (profile) {
@@ -307,6 +323,9 @@ export class TurnReviewTables {
         this.profileCalls++;
       }
       if (this.observations===1) this.initialProfile=this.profile;
+      if (this.notes && (!rowObject(input) || typeof input.client_id!=="string" ||
+          ![record.row_id,record.household_name].includes(input.client_id) ||
+          record.error || record.has_more || record.portfolio_projection)) this.notes=undefined;
       if (!id) this.activity=undefined;
       if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;
       this.current=previous;
@@ -343,6 +362,9 @@ export class TurnReviewTables {
     const context={evidence:this.evidence,question,asOf};
     if (this.observations===1 && this.lookup) return citeHouseholdMatches(text,this.lookup.record,this.lookup.query,context);
     if (this.ambiguous) return text;
+    if (this.observations===3 && this.draftProfile && this.notes && this.households.size===1) {
+      return citeEducationEstimate(text,this.draftProfile,this.notes.rows,context);
+    }
     if (this.task && this.current && this.households.size===1 && this.observations===2+this.failedTasks) {
       return citeTaskHolding(text,this.current.record,this.task,context);
     }
@@ -357,10 +379,10 @@ export class TurnReviewTables {
       (this.profileCalls+this.currentCalls<=1 || matchingPair || sameProfileReview);
     if (cleanActivity) out = citeVerifiedNoteActivity(out,this.activity!.record,this.activity!.id,context);
     if (this.observations===2 && matchingPair) {
-      return citeProfileCounts(out,this.initialProfile!,context,this.current!.record);
+      return citeProfileFacts(out,this.initialProfile!,context,this.current!.record);
     }
     if (cleanActivity && this.observations===2) {
-      if (this.profile && this.profileCalls===1) return citeProfileCounts(out,this.profile,context);
+      if (this.profile && this.profileCalls===1) return citeProfileFacts(out,this.profile,context);
       if (this.current && this.currentCalls===1) {
         const {record,id}=this.current;
         return citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
@@ -368,18 +390,19 @@ export class TurnReviewTables {
       return out;
     }
     if (cleanActivity && this.observations===3 && (matchingPair || sameProfileReview)) {
-      if (matchingPair) return citeProfileCounts(out,this.initialProfile!,context,this.current!.record);
+      if (matchingPair) return citeProfileFacts(out,this.initialProfile!,context,this.current!.record);
       const {record,id}=this.current!;
       return citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
     }
     if (this.observations!==1) return out;
     if (this.lookup) return citeHouseholdMatches(out,this.lookup.record,this.lookup.query,context);
-    if (this.notes) return citeExpectedProceeds(out,this.notes.rows,this.notes.client,context);
+    if (this.notes?.client) return citeExpectedProceeds(out,this.notes.rows,this.notes.client,context);
     if (this.warehouse) return citeCustodianGap(out,this.warehouse,context);
-    if (this.profile) return citeProfileCounts(out,this.profile,context);
+    if (this.profile) return citeProfileFacts(out,this.profile,context);
     if (!this.current || this.households.size!==1) return out;
     const {record,id}=this.current;
-    return citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
+    const cited=citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
+    return citeReviewEvidence(cited,record,context);
   }
 
   // A profile may be cited by household even though a bullet explicitly names

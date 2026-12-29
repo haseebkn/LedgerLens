@@ -67,6 +67,12 @@ describe("search offers",()=>{
     const status=(s:string)=>verifyFinancialClaims(s,new Map(),ask)[0]?.status;
     expect(status(line)).toBe("user_input");
     expect(status(line.replace("can check","can search the notes or check"))).toBe("user_input");
+    const deposit="I can check their profile and transaction history directly for a property sale or a $32,000 deposit.";
+    expect(status(deposit)).toBe("user_input");
+    for(const bad of [deposit.replace("32,000","32,001"),deposit.replace("$32,000","US$32,000"),
+      deposit.replace("$32,000","-$32,000"),deposit.replace("can check","checked"),
+      deposit.replace("a property sale or a","a sale and found a"),deposit.replace("deposit.","deposit that cleared.")])
+      expect(status(bad),bad).toBe("insufficient_evidence");
     for(const bad of [line.replace("32,000","32,001"),line.replace("directly for","confirmed"),
       line.replace("profile and activity directly for","profile and found"),"The activity shows a $32,000 transaction.",
       "I can check the profile and activity directly for a $32,000 transaction that was confirmed."])

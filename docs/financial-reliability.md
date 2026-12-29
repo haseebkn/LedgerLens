@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The 32-question baseline on scorer 25 completed but failed the citation and grounding checks. The revised agent and scorer 26 have only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest 32-question baseline used scorer 26. It passed the citation audit and missed the grounding requirement. Scorer 27 and the revised advisor instructions have only been checked offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,23 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 27
+
+The 28 December baseline on scorer 26 verified 185 claims, flagged 20 across eight replies and excluded two figures supplied by the user. Grounding averaged 82.34% over 15 eligible replies, below the 95% requirement. Twenty-four of 32 replies passed the strict per-question checks.
+
+The revised verifier checks the following evidence.
+
+- A household target split needs all three labelled percentages, a matching risk profile and a complete policy. A combined AUM figure requires a recalculated total and the named custodians. A list of individually cited accounts must match the review by ID, type and custodian.
+- A withdrawal's sign applies to its own amount. Monthly net flow uses signed contributions and withdrawals. A month-over-month change needs both consecutive statements for the same household and currency. An itemized contribution total needs the complete set of reconciled transactions.
+- For paired allocation targets the verifier uses the stated asset order. Portfolio weights come from the review, even when a meeting note explains the strategy. An annual education estimate must match the source amount, period and subject. Draft and task receipts establish pending actions only. Quoted holding figures still need independent review evidence.
+- A matching amount repeated solely as a proposed search term counts as user input. Stating that a deposit occurred still needs evidence.
+
+### Offline replay of the scorer 26 baseline
+
+Replaying the saved tool records and delivered answers retained all 185 original proofs. Another 19 claims verified and one search amount was attributed to the question. All 207 displayed figures stayed unchanged. With the saved judge decisions and citation audit, the diagnostic mean was 100% over 14 eligible replies and 32 of 32 met the strict per-question checks. One reply contained only search terms after attribution, which removed it from the grounding denominator.
+
+An independent replay through the advisor stream delivered four corrected replies and no grounding warnings. Rechecking the earlier scorer 25 run kept both invalid citation attempts at zero credit. These checks used saved text. They cannot measure newly generated answers, judge behavior on changed replies or the effect of the updated instructions. The live result remains 82.34%.
 
 ## Scorer 26
 

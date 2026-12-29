@@ -553,6 +553,30 @@ describe("offline portfolio rendering through the stream and saved thread", () =
     expect(events.some(e=>e.type==="citation_warning")).toBe(false);
     expect(events.at(-1)).toMatchObject({type:"done", repaired:true});
   });
+  it.each(["end_turn","max_tokens"])("only cites complete household policy summaries on a finished turn (%s)",async stop=>{
+    const summary="Balanced risk profile, target allocation 50% equity / 35% fixed income / 15% cash.";
+    const answer=makeStream({texts:[summary]});
+    (await answer.finalMessage()).stop_reason=stop;
+    const profile={row_id:"hh_park", household_name:"Ari Park",
+      household:{household_id:"hh_park",risk_profile:"balanced",custodians:["West"],
+        target_equity_pct:50,target_fixed_income_pct:35,target_cash_pct:15},
+      accounts:[{row_id:"acct_w",account_id:"acct_w",custodian:"West",status:"active"}]};
+    configureRunner([makeStream({tool:true,toolName:"get_client_profile",
+      toolInput:{client_id:"Ari Park"},texts:["Checking."]}),answer],JSON.stringify(profile));
+    const events:AgentStreamEvent[]=[], draft:string[]=[];
+    let claims:FinancialClaim[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Show Ari Park's allocation.",
+      onDraftCitations:ids=>draft.push(...ids),onFinancialClaims:value=>{claims=value;}})) events.push(e);
+    const finished=stop==="end_turn";
+    expect(draft).toEqual([]);
+    expect(events.reduce(advanceThreadAnswer,"")).toBe("Checking.\n\n"+
+      (finished ? summary.slice(0,-1)+" [hh_park]." : summary));
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(finished ? ["hh_park"] : []);
+    expect(claims).toHaveLength(3);
+    expect(claims.every(c=>finished ? c.status==="verified" && c.sourceIds[0]==="hh_park" : c.reason==="uncited")).toBe(true);
+    expect(events.at(-1)).toMatchObject({type:"done",repaired:finished});
+  });
   it.each(["end_turn","max_tokens"])("keeps the original account citation audit on %s", async stop=>{
     const bullet = "- RRSP acct_north — North Clearing (NC-134), market value $900, cash $80, YTD return 4.25%, as of 2026-11-30 [hh_park]";
     const reply = makeStream({texts:[bullet]});

@@ -7,11 +7,13 @@ const owner="Ari Park", client="hh_park", proposalId="prop_pending_01";
 const request="Review Ari Park's portfolio and propose a task for the next meeting.";
 const title="Discuss CPX concentration (24.5% of total AUM, $2,450 market value) with Ari Park at next review meeting";
 const holding={symbol:"CPX",market_value:2450,cost_basis:2300,weight_pct:24.5,unrealized_gain:150};
+const note="note_park", terms={priority:"medium",due_date:"2026-10-10"};
 
 function setup(opts:{
   review?:boolean; duplicate?:boolean; other?:boolean; extra?:boolean; draft?:string;
   id?:string; question?:string; pending?:boolean; retries?:boolean; inputTitle?:string;
   partial?:boolean; inconsistent?:boolean;
+  sourced?:boolean; inputNote?:string; proposalNote?:string; reviewNote?:string; currency?:string;
 }={}) {
   const evidence:Evidence=new Map(), turn=new TurnReviewTables(evidence);
   function observe(name:string,record:unknown,input:Record<string,unknown>) {
@@ -25,6 +27,10 @@ function setup(opts:{
     accounts:[{account_id:"acct_park",row_id:"acct_park",account_type:"RRSP",
       custodian:"West",as_of_date:"2026-10-01",market_value:10000,cash_balance:0}],
     holdings:opts.duplicate?[holding,holding]:[holding],
+    ...(opts.currency && {currency:opts.currency}),
+    ...(opts.sourced && {recent_meetings:[{
+      row_id:opts.reviewNote??note,note_id:opts.reviewNote??note,meeting_date:"2026-09-30",
+    }]}),
     allocation:{actual:{equity_pct:100,equity_value:10000,cash_pct:0,cash_value:0,fixed_income_pct:0,fixed_income_value:0}},
   };
   const reviewId=createResultId("review",portfolio);
@@ -35,9 +41,14 @@ function setup(opts:{
   observe("create_task",{
     proposal_id:proposalId,status,
     proposal:{kind:"create_task",proposalId,status,householdId:opts.other?"hh_unrelated":client,
-      householdName:owner,after:{title:task}},
-  },{title:opts.inputTitle??task,client_id:owner});
-  const answer='A pending task proposal has been created ['+(opts.id??proposalId)+']: "'+task+'," due tomorrow.';
+      householdName:owner,after:{title:task,...(opts.sourced && terms)},
+      ...(opts.sourced && {sources:[opts.proposalNote??note]})},
+  },{title:opts.inputTitle??task,client_id:owner,...(opts.sourced && {...terms,sources:[opts.inputNote??note]})});
+  const answer=opts.sourced
+    ? 'Task proposal created (pending your approval): **'+(opts.id??proposalId)+'** — "'+task+'," medium priority, '+
+      'due 2026-10-10, sourced from the 2026-09-30 pre-review check-in where Ari asked to check CPX weight ['+note+']. '+
+      'The 24.5% weight and $2,450 market value come from the current portfolio review ['+reviewId+'].'
+    : 'A pending task proposal has been created ['+(opts.id??proposalId)+']: "'+task+'," due tomorrow.';
   const question=opts.question??request;
   return {
     answer,reviewId,
@@ -47,6 +58,50 @@ function setup(opts:{
 }
 
 describe("independent review evidence for a proposed task",()=>{
+  it("keeps the source note and task terms separate from the two independently verified holding figures",()=>{
+    const {answer,repair,reviewId,claims}=setup({sourced:true,retries:true,currency:"CAD",draft:title.replace("review meeting","meeting")});
+    const before=claims();
+    expect(before.map(c=>c.status)).toEqual(["insufficient_evidence","insufficient_evidence","verified","insufficient_evidence"]);
+    const fixed=repair();
+    expect(fixed).toBe(answer.replace(proposalId,"["+proposalId+"]").replace(',"','," ['+reviewId+']')
+      .replace("market value come","market value for CPX come"));
+    expect(repair(fixed)).toBe(fixed);
+    const after=claims(fixed);
+    expect(after.map(c=>c.figure)).toEqual(before.map(c=>c.figure));
+    expect(after.map(c=>[c.status,c.field,c.sourceIds,c.currency])).toEqual(Array(2).fill([
+      ["verified","holdings.0.weight_pct",[reviewId],undefined],["verified","holdings.0.market_value",[reviewId],"CAD"],
+    ]).flat());
+  });
+  it("supports a pending receipt without a restatement or with equivalent source wording",()=>{
+    const {answer,repair,reviewId,claims}=setup({sourced:true});
+    const pending=answer.replace("Task proposal created (pending your approval)","Pending task proposal")
+      .replace("sourced from","based on").replace("come from the current","are from the");
+    for (const variant of [pending,pending.slice(0,pending.indexOf(" The "))]) {
+      const fixed=repair(variant);
+      expect(fixed).toContain('," ['+reviewId+']');
+      expect(claims(fixed).every(c=>c.status==="verified" && c.sourceIds[0]===reviewId)).toBe(true);
+    }
+  });
+  it.each([
+    {inputNote:"note_other"},{proposalNote:"note_other"},{reviewNote:"note_other"},
+    {other:true},{pending:false},{extra:true},{id:"prop_other"},{inputTitle:"Edited"},
+    {draft:title.replace("24.5%","25%")},{draft:title.replace("$2,450","$2,460")},
+  ])("requires consistent task and note provenance %o",options=>{
+    const {answer,repair}=setup({sourced:true,...options});
+    expect(repair()).toBe(answer);
+  });
+  it("declines altered task terms and does not overwrite a conflicting or differently scoped restatement",()=>{
+    const {answer,repair,reviewId,claims}=setup({sourced:true});
+    for (const altered of [answer.replace("medium","high"),answer.replace("10-10","10-11"),
+      answer.replace("09-30","09-29"),answer.replace(note,"note_other"),answer.replace("$2,450","USD $2,450")])
+      expect(repair(altered)).toBe(altered);
+    for (const changed of ["$2,451 market","USD $2,450 market","$2,450 overall portfolio market"]) {
+      const altered=answer.replace("and $2,450 market","and "+changed);
+      const fixed=repair(altered);
+      expect(fixed).toContain(changed+" value come from the current portfolio review ["+reviewId+"]");
+      expect(claims(fixed).slice(-2)).toEqual(claims(altered).slice(-2));
+    }
+  });
   it.each([false,true])("preserves the proposal citation and corroborates both figures (retry %s)",retries=>{
     const {answer,repair,reviewId,claims}=setup({retries});
     expect(claims().every(c=>c.status!=="verified")).toBe(true);

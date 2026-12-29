@@ -72,6 +72,11 @@ describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("requires both months for changes and direct evidence for planning estimates", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Cite both months again with the difference");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("cost estimate and its time unit directly to the note or email");
+  });
+
   it("requires ledger evidence for transaction amounts repeated from a meeting", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("even in a meeting recap, check get_client_activity");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("If the ledger does not confirm it, omit the amount");

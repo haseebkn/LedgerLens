@@ -4,18 +4,26 @@ import { currentRequest, type CitationContext } from "./answer-citations.js";
 import { verifyFinancialClaims } from "./grounding.js";
 import { reviewMarketValues } from "./portfolio-arithmetic.js";
 
+const taskDetails = z.object({
+  title:z.string(), priority:z.string().nullish(), due_date:z.string().nullish(),
+});
+const sources = z.array(z.string()).nullish();
 const receipt = z.object({
-  input: z.object({client_id:z.string(), title:z.string()}),
+  input: taskDetails.extend({client_id:z.string(), sources}),
   record: z.object({
     proposal_id:z.string().regex(/^prop_[\w-]+$/), status:z.literal("pending"),
     proposal:z.object({
       kind:z.literal("create_task"), status:z.literal("pending"), proposalId:z.string(),
       householdId:z.string(), householdName:z.string().min(1),
-      after:z.object({title:z.string()}),
+      after:taskDetails, sources,
     }),
   }),
 });
 
+const meetings = z.array(z.object({row_id:z.string(), note_id:z.string(), meeting_date:z.string()}));
+const pendingLabel = /\b(?:Task proposal (?:created )?\(pending (?:your )?approval\)|Pending task proposal): \*\*(prop_[\w-]+)\*\* [—–-] "$/;
+const sourceLine = /^ (low|medium|high) priority, due (\d{4}-\d{2}-\d{2}), (?:sourced from|based on) the (\d{4}-\d{2}-\d{2}) [^\n[\]]+\[(note_[\w-]+)\]\./;
+const repeatedPair = /^The ([\d.]+)% weight and \$([\d.,]+) market value (?:come|are|were taken) from (?:the )?(?:current )?portfolio review \[([\w-]+)\]\./;
 const holdings = z.array(z.object({symbol:z.string(), market_value:z.number(), weight_pct:z.number()}));
 const concentration = /^(?:Discuss|Review|Check|Assess|Monitor) ([A-Z][A-Z0-9.-]{0,11}) (?:concentration|position|holding) \((\d+(?:\.\d{1,2})?)% of total AUM, \$((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?) market value\)(.*)$/;
 
@@ -46,11 +54,38 @@ export function citeTaskHolding(
       holding.weight_pct!==Number(match[2]) || holding.market_value!==Number(match[3]!.replaceAll(",",""))) return text;
 
   const at=text.indexOf(title);
-  if (at<0 || at!==text.lastIndexOf(title) || !text.slice(0,at).endsWith("["+proposal_id+']: "')) return text;
+  if (at<0 || at!==text.lastIndexOf(title)) return text;
   const closing=/^,?"/.exec(text.slice(at+title.length));
   if (!closing) return text;
   const end=at+title.length+closing[0].length;
-  const candidate=text.slice(0,end)+" ["+id+"]"+text.slice(end);
+  let prefix=text.slice(0,at), suffix=text.slice(end), originalSource=proposal_id;
+  let restatement:string|undefined;
+  if (!prefix.endsWith("["+proposal_id+']: "')) {
+    // A note can explain why the task was requested. It must belong to both
+    // the pending proposal and this review before separating the citations.
+    const label=pendingLabel.exec(prefix);
+    const source=sourceLine.exec(suffix);
+    const notes=meetings.safeParse(review.recent_meetings);
+    if (label?.[1]!==proposal_id || !source || !notes.success) return text;
+    const note=source[4]!;
+    if (!context.evidence.has(note) || !isDeepStrictEqual(input.sources,[note]) ||
+        !isDeepStrictEqual(proposal.sources,[note]) || input.priority!==source[1] ||
+        proposal.after.priority!==source[1] || input.due_date!==source[2] || proposal.after.due_date!==source[2] ||
+        notes.data.filter(n=>n.row_id===note && n.note_id===note && n.meeting_date===source[3]).length!==1) return text;
+    originalSource=note;
+    prefix=prefix.slice(0,label.index)+label[0].replace(proposal_id,"["+proposal_id+"]");
+
+    // Only disambiguate an immediately repeated, independently cited pair.
+    // "Portfolio review" names the source, not the scope of the market value.
+    const adjacent=suffix.slice(source[0].length);
+    const pair=adjacent.startsWith(" ") && repeatedPair.exec(adjacent.slice(1));
+    if (pair && pair[1]===match[2] && pair[2]===match[3] && pair[3]===id) {
+      restatement=pair[0];
+      suffix=source[0]+" "+restatement.replace("market value","market value for "+holding.symbol)+
+        adjacent.slice(1+restatement.length);
+    }
+  }
+  const candidate=prefix+text.slice(at,end)+" ["+id+"]"+suffix;
   const verify=(answer:string)=>verifyFinancialClaims(answer,context.evidence,context.question,context.asOf);
   const before=verify(text), after=verify(candidate);
   if (before.length!==after.length) return text;
@@ -59,12 +94,17 @@ export function citeTaskHolding(
   for (const [i,c] of before.entries()) {
     const updated=after[i]!;
     if (isDeepStrictEqual(c,updated)) continue;
-    if (!c.sentence.includes(title) || c.status!=="insufficient_evidence" ||
-        !isDeepStrictEqual(c.citedIds,[proposal_id]) || c.figure!==updated.figure ||
+    const repeated=matched>=fields.length;
+    if (repeated ? !restatement || c.sentence!==restatement : !c.sentence.includes(title)) return text;
+    if (repeated && c.status==="verified") {
+      if (!isDeepStrictEqual({...c,sentence:updated.sentence},updated)) return text;
+    } else if (c.status!=="insufficient_evidence") return text;
+    if (!isDeepStrictEqual(c.citedIds,[repeated?id:originalSource]) || c.figure!==updated.figure ||
         c.value!==updated.value || c.kind!==updated.kind || c.unit!==updated.unit ||
+        (c.currency!==undefined && c.currency!==updated.currency) ||
         updated.status!=="verified" || !isDeepStrictEqual(updated.sourceIds,[id]) ||
-        updated.field!=="holdings."+index+"."+fields[matched]) return text;
+        updated.field!=="holdings."+index+"."+fields[matched%fields.length]) return text;
     matched++;
   }
-  return matched===fields.length ? candidate : text;
+  return matched===fields.length*(restatement?2:1) ? candidate : text;
 }

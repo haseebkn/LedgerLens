@@ -98,9 +98,15 @@ export function assetKey(label: string) {
 // Accept only a complete, explicitly labelled target split. A new heading
 // citation must never become the implicit source for uncited bullets below.
 const targetHeading = /^(?:#{1,6} +)?(?:\*\*(?:key )?(?:allocation|drift)(?: observations| summary)?\*\* +)?(?:\(vs\.? +)?(?:(\w+) +)?(?:targets?|policy)(?: of|:)? +(\d[^()[\]]*)\)?:$/i;
-function targetFields(match: RegExpExecArray, target: z.infer<typeof weights>) {
+function completeTarget(target: z.infer<typeof weights>) {
+  return Math.abs(target.equity_pct + target.fixed_income_pct + target.cash_pct - 100) <= 0.011;
+}
+
+export function targetFields(list: string, values: unknown) {
+  const target = weights.safeParse(values).data;
+  if (!target || !completeTarget(target)) return;
   const fields = new Set<string>();
-  for (const part of match[2]!.split(/[/,]/)) {
+  for (const part of list.split(/[/,]/)) {
     const pair = /^(\d{1,3}(?:\.\d{1,2})?)% +(equity|fixed[ -]income|cash)$/i.exec(part.trim());
     const asset = pair && assetKey(pair[2]!);
     if (!asset) return;
@@ -108,7 +114,7 @@ function targetFields(match: RegExpExecArray, target: z.infer<typeof weights>) {
     if (fields.has(key) || Number(pair[1]) !== target[key]) return;
     fields.add(key);
   }
-  if (fields.size === assets.length) return [...fields].map(key => "allocation.target." + key);
+  if (fields.size === assets.length) return [...fields];
 }
 
 export function citeAllocation(
@@ -122,7 +128,6 @@ export function citeAllocation(
   const policy = allocation.safeParse(record.allocation);
   if (!policy.success) return text;
   const { actual, target, drift_pct } = policy.data;
-  if (Math.abs(target.equity_pct + target.fixed_income_pct + target.cash_pct - 100) > 0.011) return text;
 
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
   const lines = text.split(newline);
@@ -136,12 +141,13 @@ export function citeAllocation(
     const match = targetHeading.exec(heading)!;
     if (match[1] && match[1].toLowerCase() !== record.risk_profile) return text;
     if (!reviewScope(lines.slice(0, index).map(line => line.trim()).filter(Boolean), record, id)) return text;
-    const fields = targetFields(match, target);
+    const fields = targetFields(match[2]!, target)?.map(key => "allocation.target." + key);
     if (!fields) return text;
     lines[index] = heading.slice(0, -1) + " [" + id + "]:";
     return checkedInsertion(text, lines.join(newline), context, fields.length, (claim, i) =>
       claim.sourceIds.length === 1 && claim.sourceIds[0] === id && claim.field === fields[i]);
   }
+  if (!completeTarget(target)) return text;
   // Append a source column only after checking all three assets and all
   // three measures. Never replace a supplied figure or an existing citation.
   if (headers.length !== 1) return text;

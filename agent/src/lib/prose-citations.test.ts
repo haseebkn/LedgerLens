@@ -108,6 +108,49 @@ describe("evidence for repeated figures", () => {
 describe("profile and meeting citations", () => {
   const profile = {row_id:"hh_park",household_name:owner,accounts,household:{household_id:"hh_park",custodians:["East","West"]}};
   const header = "**Accounts (2 active, spanning 2 custodians)**";
+  const policy = {...profile, household:{...profile.household, risk_profile:"balanced",
+    target_equity_pct:55, target_fixed_income_pct:35, target_cash_pct:10}};
+  const split = "**Household facts:** Balanced risk profile, target allocation 55% equity / 35% fixed income / 10% cash.";
+  it("attaches a matching profile only to an exact current policy split",()=>{
+    const {fix,verify}=observed("get_client_profile",policy);
+    const cited=split.slice(0,-1)+" [hh_park].";
+    expect(fix(split)).toBe(cited);
+    expect(fix(cited)).toBe(cited);
+    expect(verify(cited).map(c=>c.field)).toEqual(["household.target_equity_pct",
+      "household.target_fixed_income_pct","household.target_cash_pct"]);
+    for(const bad of [split.replace("55%","55.01%"),split.replace("Balanced","Growth"),
+      split.replace("cash","equity"),split.replace("target","current"),split.replace(" / 10% cash",""),
+      "## Ben Young\n"+split,split+" [hh_other]","Prior year "+split])
+      expect(fix(bad)).toBe(bad);
+    for(const change of [{partial_result:true},{accounts_truncated:true},
+      {household:{...policy.household,household_id:"hh_other"}},
+      {accounts:[accounts[0],accounts[0]]}])
+      expect(observed("get_client_profile",{...policy,...change}).fix(split)).toBe(split);
+    expect(observed("get_client_profile",policy,"Review Ari Park's prior target.").fix(split)).toBe(split);
+    const invalid={...policy,household:{...policy.household,target_cash_pct:9}};
+    const short=split.replace("10%","9%");
+    expect(observed("get_client_profile",invalid).fix(short)).toBe(short);
+  });
+  it("keeps an AUM total at household scope only for a complete, accurate pair of custodians",()=>{
+    const line="Dual-custodian (West & East), total AUM $1,000 [hh_park].";
+    const {verify}=observed("get_client_profile",profile);
+    expect(verify(line)[0]).toMatchObject({status:"verified",field:"total_aum",method:"sum"});
+    for(const bad of [line.replace("West","East"),line.replace("East","Other"),line.replace("West & ",""),
+      line.replace("1,000","999"),line.replace("1,000","650"),line.replace("total","prior year total")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+    for (const change of [{accounts_truncated:true},{household:{...profile.household,custodians:["West"]}},
+      {accounts:[accounts[0],{...accounts[1],household_id:"hh_other"}]},
+      {accounts:[accounts[0],{...accounts[1],as_of_date:"2026-08-31"}]}])
+      expect(observed("get_client_profile",{...profile,...change}).verify(line)[0]?.status).not.toBe("verified");
+  });
+  it("binds a household count to its review and checks each cited account in the breakdown",()=>{
+    const {verify,id}=review({custodians:["West","East"]});
+    const line="- **Total AUM** is $1,000 across two active accounts ["+id+"]: an RRSP at West [acct_w] and a Taxable account at East [acct_e].";
+    expect(verify(line).map(c=>c.field)).toEqual(["total_aum","accounts"]);
+    for(const bad of [line.replace("two","three"),line.replace("RRSP","TFSA"),line.replace("West","East"),
+      line.replace("acct_e","acct_w"),line.replace("acct_e","acct_unknown"),line.split(" and a Taxable")[0]+"."])
+      expect(verify(bad).find(c=>c.kind==="count")?.status,bad).not.toBe("verified");
+  });
   it("cites an account heading when the colon is inside the emphasis",()=>{
     const {fix,verify}=observed("get_client_profile",profile);
     const bold="**Accounts (2 active, spanning 2 custodians):**";

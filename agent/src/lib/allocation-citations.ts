@@ -1,0 +1,133 @@
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod/v4";
+import { assetKey, checkedInsertion, currentRequest, type CitationContext } from "./answer-citations.js";
+import { financialFigures, verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
+import { subjectPattern } from "./lookup-evidence.js";
+import { reviewMarketValues } from "./portfolio-arithmetic.js";
+
+type Row = Record<string, unknown>;
+const meeting = z.object({
+  note_id: z.string().regex(/^note_[\w-]+$/), row_id: z.string(), meeting_date: z.iso.date(),
+  excerpt: z.string().optional(), preview: z.string().optional(), household_id: z.string().optional(),
+});
+const hit = z.object({
+  kind: z.enum(["meeting_note","email"]), doc_id: z.string(), row_id: z.string(), citation: z.string(),
+  household_id: z.string(), household_name: z.string(), date: z.iso.date(), snippet: z.string(),
+  error: z.never().optional(), partial_result: z.literal(false).optional(), truncated: z.literal(false).optional(),
+});
+
+function inHousehold(text: string, id: unknown, context: CitationContext) {
+  return typeof id === "string" && /^hh_[\w-]+$/.test(id) && !/^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) &&
+    [...(text + "\n" + context.question).matchAll(/\bhh_[\w-]+/g)].every(m => m[0] === id);
+}
+
+// A statement about a yearly planning estimate must come from a document
+// describing that expense and cadence, even if another amount is identical.
+function annualTuition(doc: string, claim: FinancialClaim) {
+  const amounts = [...financialFigures(doc)].filter(t => t.kind === "amount");
+  if (amounts.length !== 1 || amounts[0]!.conflict ||
+      amounts[0]!.value !== claim.value || amounts[0]!.unit !== claim.unit) return false;
+  const {index, figure} = amounts[0]!;
+  return /\btuition(?: (?:and|plus) residence)? (?:is|will be|of) $/i.test(doc.slice(0,index)) &&
+    /^(?:\/| per )year\b/i.test(doc.slice(index+figure.length));
+}
+
+function addEstimate(text: string, context: CitationContext, before: FinancialClaim[], target: FinancialClaim,
+  noteId: string, emailId?: string) {
+  const reference = emailId ? "from the meeting and email" : "from the meeting note only";
+  const {sentence, value} = target;
+  if (target.kind !== "amount" || !sentence.includes(reference) ||
+      !sentence.includes(target.figure + "/year figure ")) return text;
+  const start = text.indexOf(sentence);
+  if (start < 0 || start !== text.lastIndexOf(sentence) || /[\[\]]/.test(sentence)) return text;
+  const end = start + sentence.indexOf(reference) + reference.length;
+  const candidate = text.slice(0,end) + " [" + noteId + "]" + (emailId ? " [" + emailId + "]" : "") + text.slice(end);
+  return checkedInsertion(text,candidate,context,1,c => c.value === value && c.sourceIds.length === 1 &&
+    c.sourceIds[0] === noteId && /^recent_meetings\.\d+\.(?:excerpt|preview)$/.test(c.field ?? ""),before);
+}
+
+// A review comparison and its explanatory note have different sources.
+// Reuse the table's verified proof for both percentages or change neither.
+function citePair(text: string, context: CitationContext, pair: RegExpExecArray, id: string, noteId: string) {
+  const before = verifyFinancialClaims(text,context.evidence,context.question,context.asOf);
+  const indices = before.flatMap((c,i) => c.sentence.includes(pair[0]) ? [i] : []);
+  if (indices.length !== 2) return text;
+  const end = pair.index + pair[0].length;
+  const candidate = text.slice(0,end) + " [" + id + "]" + text.slice(end);
+  const after = verifyFinancialClaims(candidate,context.evidence,context.question,context.asOf);
+  if (after.length !== before.length) return text;
+  for (const [i,c] of after.entries()) {
+    const prev = before[i]!;
+    const pos = indices.indexOf(i);
+    if (pos < 0) {
+      if (!isDeepStrictEqual(c,prev)) return text;
+      continue;
+    }
+    const field = "allocation." + (pos === 0 ? "actual." : "target.") + assetKey(pair[1]!) + "_pct";
+    const proof = (p:FinancialClaim) => p.status === "verified" && p.field === field &&
+      p.sourceIds.length === 1 && p.sourceIds[0] === id && p.value === prev.value;
+    if (prev.citedIds.length !== 1 || prev.citedIds[0] !== noteId || prev.status === "verified" ||
+        c.kind !== "percentage" || c.figure !== prev.figure || !proof(c) ||
+        !before.slice(0,i).some(p => p.sentence.startsWith("|") && proof(p))) return text;
+  }
+  return candidate;
+}
+
+export function citeReviewEvidence(text: string, review: Row, context: CitationContext) {
+  if (!currentRequest(context.question,review) || !inHousehold(text,review.household_id,context) ||
+      review.partial_result || review.truncated || typeof review.result_id !== "string" || !reviewMarketValues(review)) return text;
+  const pairs = [...text.matchAll(/^(?:[-*+] )?(?:The )?(?:large |elevated )?(cash|equity|fixed[ -]income) position \(\d+(?:\.\d+)?% actual (?:vs\.?|versus) \d+(?:\.\d+)?% target\)/gim)];
+  if (pairs.length !== 1) return text;
+  const pair = pairs[0]!;
+  const explanation = /^ is [^$%[\]\n]*?\bdiscussed in an? ([a-z]+) meeting\b[^$%[\]\n]*?\btuition\b[^$%[\]\n]*?\b([a-z'-]+)['’]s (20\d\d) university costs \[(note_[\w-]+)\]/i.exec(text.slice(pair.index+pair[0].length));
+  if (!explanation) return text;
+  const meetings = z.array(meeting).safeParse(review.recent_meetings).data?.filter(m => m.note_id === explanation[4]);
+  if (meetings?.length !== 1) return text;
+  const m = meetings[0]!;
+  if (!m.excerpt || m.row_id !== m.note_id || (m.household_id && m.household_id !== review.household_id) ||
+      !subjectPattern(explanation[2]!).test(m.excerpt) || !subjectPattern(explanation[3]!).test(m.excerpt) ||
+      new Date(m.meeting_date).toLocaleString("en-US",{month:"long",timeZone:"UTC"}).toLowerCase() !== explanation[1]!.toLowerCase()) return text;
+  const paired = citePair(text,context,pair,review.result_id,m.note_id);
+  if (paired === text) return text;
+  const claims = verifyFinancialClaims(paired,context.evidence,context.question,context.asOf);
+  const estimates = claims.filter(c => c.reason === "uncited" && c.sentence.includes("/year figure comes from the meeting note only"));
+  if (estimates.length !== 1 || paired.indexOf(estimates[0]!.sentence) <= pair.index ||
+      !annualTuition(m.excerpt,estimates[0]!)) return paired;
+  return addEstimate(paired,context,claims,estimates[0]!,m.note_id);
+}
+
+export function citeEducationEstimate(text: string, profile: Row, hits: unknown[], context: CitationContext) {
+  if (profile.error || profile.truncated || profile.partial_result || !inHousehold(text,profile.row_id,context) ||
+      typeof profile.household_name !== "string" ||
+      !profile.household_name.trim() || !subjectPattern(profile.household_name).test(context.question) ||
+      !/\btuition\b/i.test(context.question)) return text;
+  const docs = z.array(hit).length(2).safeParse(hits).data;
+  if (!docs || docs.some(d => d.household_id !== profile.row_id || d.household_name !== profile.household_name ||
+      d.doc_id !== d.row_id || d.citation !== "[" + d.doc_id + "]" || !context.evidence.has(d.doc_id))) return text;
+  const note = docs.find(d => d.kind === "meeting_note");
+  const email = docs.find(d => d.kind === "email");
+  if (!note || !email || !/^email_[\w-]+$/.test(email.doc_id) || email.date < note.date) return text;
+  const meetings = z.array(meeting).safeParse(profile.recent_meetings).data?.filter(m => m.note_id === note.doc_id);
+  if (meetings?.length !== 1) return text;
+  const m = meetings[0]!;
+  if (!m.preview || m.row_id !== note.doc_id || m.meeting_date !== note.date ||
+      (m.household_id && m.household_id !== profile.row_id)) return text;
+  const claims = verifyFinancialClaims(text,context.evidence,context.question,context.asOf);
+  const estimates = claims.filter(c => c.reason === "uncited" &&
+    /^(?:Note: )?the \$[\d,.]+\/year figure is a client-stated planning estimate from the meeting and email, not a posted ledger transaction\b/i.test(c.sentence));
+  if (estimates.length !== 1) return text;
+  const estimate = estimates[0]!;
+  const i = claims.indexOf(estimate);
+  const {value} = estimate;
+  // A household can have multiple education plans with the same expense.
+  // Bind a named beneficiary and start term across every source and recap.
+  const plan = /\b([a-z'-]+)['’]s ([a-z]+ 20\d\d) tuition\b/i.exec(context.question);
+  if (!plan) return text;
+  const matchesPlan = (s:string) => subjectPattern(plan[1]!).test(s) && subjectPattern(plan[2]!).test(s);
+  if (![m.preview,note.snippet,email.snippet].every(s => annualTuition(s,estimate) && matchesPlan(s)) ||
+      !claims.slice(0,i).some(c => c.status === "verified" && c.kind === "amount" && c.value === value &&
+        c.unit === estimate.unit && c.sourceIds[0] === note.doc_id && matchesPlan(c.sentence) &&
+        c.sentence.includes(note.date) && c.sentence.includes(note.citation) &&
+        c.sentence.includes(email.citation) && c.sentence.includes(c.figure + "/year") && /\btuition\b/i.test(c.sentence))) return text;
+  return addEstimate(text,context,claims,estimate,note.doc_id,email.doc_id);
+}

@@ -1,0 +1,153 @@
+import { describe, expect, it } from "vitest";
+import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
+import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+import { createResultId } from "./result-id.js";
+import { TurnReviewTables } from "./review-tables.js";
+
+const family = { household_id:"hh_park", household_name:"Park Family" };
+const meeting = { row_id:"note_plan", note_id:"note_plan", meeting_date:"2026-08-14" };
+const excerpt = "Jordan starts in September 2028. Tuition and residence will be $12,500 per year.";
+const data = {
+  ...family, total_aum:10000, weight_basis:"total_aum", drift_unit:"percentage_points",
+  accounts:[{ account_id:"acct_park", market_value:10000, as_of_date:"2026-11-30" }],
+  allocation:{
+    actual:{ equity_value:5200, fixed_income_value:3300, cash_value:1500,
+      equity_pct:52, fixed_income_pct:33, cash_pct:15 },
+    target:{ equity_pct:70, fixed_income_pct:20, cash_pct:10 },
+    drift_pct:{ equity:-18, fixed_income:13, cash:5 },
+  },
+  recent_meetings:[{ ...meeting, excerpt }],
+};
+const id = createResultId("review",data);
+const review = { ...data, result_id:id };
+const context = { evidence:extractEvidence(JSON.stringify(review)), question:"Review the Park Family allocation." };
+const table = [
+  "| Asset class | Actual | Target | Drift | Source |","|---|---|---|---|---|",
+  "| Cash | 15% | 10% | 5 pp | [" + id + "] |",
+].join("\n");
+const pair = "cash position (15% actual vs. 10% target)";
+const comparison = "- The large " + pair + " is likely elevated due to a plan discussed in an August meeting " +
+  "to hold tuition ahead of Jordan's 2028 university costs [note_plan].";
+const caveat = "- I have not independently verified any contribution/withdrawal dollar amounts tied to that tuition plan " +
+  "— the $12,500/year figure comes from the meeting note only and hasn't been confirmed against a ledger transaction.";
+const text = [table,comparison,caveat].join("\n");
+
+describe("paired allocation claims", () => {
+  const sentence = "Equity is underweight by -18pp against the 70% target, while fixed income (+13pp) and cash (+5pp) " +
+    "are both overweight relative to the 20% and 10% targets, respectively [" + id + "].";
+  const claims = (s:string) => verifyFinancialClaims(s,context.evidence,context.question);
+  it("binds targets to their assets in order, even with another asset in the sentence", () => {
+    expect(claims(sentence).slice(-2).map(c=>c.field)).toEqual(["allocation.target.fixed_income_pct","allocation.target.cash_pct"]);
+    for (const bad of [sentence.replace("20% and 10%","10% and 20%"),sentence.replace("overweight","underweight"),
+      sentence.replace("cash","fixed income"),sentence.replace("+5pp","-5pp")]) {
+      expect(claims(bad).slice(-2).every(c=>c.status!=="verified")).toBe(true);
+    }
+  });
+
+  it("retains the explanatory note and rechecks the table source for both figures", () => {
+    const fixed = citeReviewEvidence(text,review,context);
+    expect(fixed).toBe(text.replace(pair,pair+" ["+id+"]").replace("note only","note only [note_plan]"));
+    const turn = new TurnReviewTables(context.evidence);
+    turn.observe("prepare_portfolio_review",JSON.stringify(review),{ client_id:family.household_id });
+    expect(turn.repairMissingCitations(text,context.question)).toBe(fixed);
+    expect(citeReviewEvidence(fixed,review,context)).toBe(fixed);
+    expect(claims(fixed).slice(-3).map(c=>[c.field,c.sourceIds])).toEqual([
+      ["allocation.actual.cash_pct",[id]],["allocation.target.cash_pct",[id]],["recent_meetings.0.excerpt",["note_plan"]],
+    ]);
+  });
+
+  it("requires the same household, review, asset, beneficiary and meeting date", () => {
+    for (const draft of [text.replace("15% actual","16% actual"),text.replace("10% target","20% target"),
+      text.replace("August","September"),text.replace("2028","2027"),text.replace("Jordan","Taylor"),
+      text.replace("cash position","equity position"),text.replace("note_plan","note_other"),
+      text.replace(table,""),text.replace(id,"computed_review_unknown"),"hh_other\n"+text]) {
+      expect(citeReviewEvidence(draft,review,context)).toBe(draft);
+    }
+    expect(citeReviewEvidence(text,review,{ ...context, question:"Review a different family." })).toBe(text);
+    expect(citeReviewEvidence(text,{ ...review, total_aum:11000 },context)).toBe(text);
+  });
+
+  it("does not cite a ledger event, a changed annual amount, or a monthly rate from this note", () => {
+    const source = (id:string, body:string) => extractEvidence(JSON.stringify({ row_id:id, snippet:body }));
+    for (const [id,body] of [["note_rent","Rent is $12,500/year."], ["note_once","Tuition is $12,500."],
+      ["email_plan",excerpt],["txn_cash",excerpt]] as const) {
+      const cited = caveat.replace("note only","note only [" + id + "]");
+      expect(verifyFinancialClaims(cited,source(id,body))[0]?.status).not.toBe("verified");
+    }
+    for (const bad of [caveat.replace("not independently ",""),caveat.replace("12,500","12,000"),
+      caveat.replace("/year","/month")]) {
+      expect(claims(bad.replace("note only","note only [note_plan]"))[0]?.status).not.toBe("verified");
+      expect(citeReviewEvidence(text.replace(caveat,bad),review,context)).toContain(bad);
+    }
+  });
+});
+
+const profile = { row_id:family.household_id, household_name:family.household_name,
+  recent_meetings:[{ ...meeting, preview:excerpt }] };
+const note = { ...family, kind:"meeting_note", doc_id:"note_plan", row_id:"note_plan", citation:"[note_plan]",
+  date:meeting.meeting_date, snippet:excerpt };
+const email = { ...family, kind:"email", doc_id:"email_plan", row_id:"email_plan", citation:"[email_plan]",
+  date:"2026-08-16", snippet:"Jordan's tuition plus residence is $12,500/year starting September 2028." };
+const education = {
+  evidence:extractEvidence(JSON.stringify(profile),extractEvidence(JSON.stringify([note,email]))),
+  question:"Draft an email to Park Family about Jordan's September 2028 tuition plan.",
+};
+const summary = "- Jordan's September 2028 tuition plan: $12,500/year estimated tuition and residence for four years, " +
+  "per the 2026-08-14 call [note_plan] and the confirmation email [email_plan].";
+const estimate = "Note: the $12,500/year figure is a client-stated planning estimate from the meeting and email, not a posted ledger transaction.";
+const draft = summary + "\n" + estimate;
+
+describe("education estimates", () => {
+  it("requires a pending draft receipt for exactly the same client and invalidates stale lookups", () => {
+    const client = { client_id:profile.row_id };
+    const receipt = { proposal_id:"prop_email", status:"pending", proposal:{
+      proposalId:"prop_email", status:"pending", kind:"draft_follow_up",
+      householdId:profile.row_id, householdName:profile.household_name,
+    } };
+    function run(result:unknown, refresh=false, lookup=client) {
+      const evidence = new Map<string,Set<number>>();
+      const turn = new TurnReviewTables(evidence);
+      function observe(name:string, record:unknown, input:unknown) {
+        const content = JSON.stringify(record);
+        extractEvidence(content,evidence,{name,input});
+        turn.observe(name,content,input);
+      }
+      observe("search_notes",[note,email],{ query:"tuition", limit:5 });
+      observe("get_client_profile",{ ...profile, household:family, accounts:[] },lookup);
+      if (result) observe("draft_follow_up",result,client);
+      if (refresh) turn.observe("get_client_profile","",client);
+      return turn.repairMissingCitations(draft,education.question);
+    }
+    expect(run(receipt)).toBe(draft.replace("meeting and email,","meeting and email [note_plan] [email_plan],"));
+    expect(run(receipt,true)).toBe(draft);
+    expect(run(receipt,false,{ client_id:"hh_other" })).toBe(draft);
+    for (const bad of [undefined,{}, { ...receipt, proposal_id:"prop_other" },{ ...receipt, status:"approved" },
+      { ...receipt, proposal:{ ...receipt.proposal, householdId:"hh_other" } }]) expect(run(bad)).toBe(draft);
+  });
+
+  it("reuses both confirmed records for the repeated annual figure", () => {
+    const fixed = citeEducationEstimate(draft,profile,[note,email],education);
+    expect(fixed).toBe(draft.replace("meeting and email,","meeting and email [note_plan] [email_plan],"));
+    expect(citeEducationEstimate(fixed,profile,[note,email],education)).toBe(fixed);
+    expect(verifyFinancialClaims(fixed,education.evidence,education.question).map(c=>c.status)).toEqual(["verified","verified"]);
+  });
+
+  it("rejects conflicting documentation, missing confirmation and invalid repeats", () => {
+    for (const docs of [[note], [note,email,note], [note,{ ...email, household_id:"hh_other" }],
+      [note,{ ...email, date:"2026-08-13" }], [{ ...note, date:"2026-08-16" },email],
+      [note,{ ...email, truncated:true }], [{ ...note, partial_result:true },email],
+      [note,{ ...email, snippet:email.snippet.replace("Jordan","Taylor") }],
+      [note,{ ...email, snippet:email.snippet.replace("2028","2029") }],
+      [note,{ ...email, snippet:email.snippet.replace("12,500","12,000") }],
+      [note,{ ...email, snippet:email.snippet.replace("$12,500","USD $12,500") }],
+      [note,{ ...email, snippet:email.snippet.replace("/year","/month") }],
+      [note,{ ...email, snippet:email.snippet.replace("tuition","mortgage") }]]) {
+      expect(citeEducationEstimate(draft,profile,docs,education)).toBe(draft);
+    }
+    for (const changed of [estimate,draft.replace("2026-08-14","2026-08-15"),draft.replace("[email_plan]",""),
+      draft.replace("Jordan","Taylor"),draft.replace("2028","2029"),
+      draft.replace("12,500/year figure","13,500/year figure"),draft.replace("not a posted","a posted")]) {
+      expect(citeEducationEstimate(changed,profile,[note,email],education)).toBe(changed);
+    }
+  });
+});

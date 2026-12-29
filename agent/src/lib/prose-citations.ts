@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
-import { assetKey, checkedInsertion, currentRequest, type CitationContext } from "./answer-citations.js";
+import { assetKey, checkedInsertion, currentRequest, targetFields, type CitationContext } from "./answer-citations.js";
 import { subjectPattern } from "./lookup-evidence.js";
 import { verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
 import { activityMonth, currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
@@ -53,7 +53,8 @@ function currentHousehold(text: string, record: Row, question: string) {
 
 const profile = z.object({
   row_id: z.string().regex(/^hh_[\w-]+$/),
-  household: z.object({ custodians: z.array(z.string().min(1)) }),
+  // Count-only replies need no policy. Validate the target fields separately.
+  household: z.looseObject({ custodians: z.array(z.string().min(1)) }),
   accounts: z.array(z.object({
     account_id: z.string().regex(/^acct_[\w-]+$/), row_id: z.string(), household_id: z.string().optional(),
     status: z.literal("active"), custodian: z.string().min(1),
@@ -80,9 +81,10 @@ function accountCounts(s: string, claims: FinancialClaim[], record: Row, id: str
   return { at, id, fields: ["accounts", id.startsWith("hh_") ? "household.custodians" : "custodians"] };
 }
 
-export function citeProfileCounts(text: string, record: Row, context: CitationContext, review?: Row) {
-  if (!/\bcustodians?\b/i.test(text) || !currentHousehold(text, record, context.question) ||
-      record.accounts_truncated || record.has_more || record.error || record.portfolio_projection) return text;
+export function citeProfileFacts(text: string, record: Row, context: CitationContext, review?: Row) {
+  if (!/\b(?:custodians?|target allocation)\b/i.test(text) || !currentHousehold(text, record, context.question) ||
+      record.accounts_truncated || record.truncated || record.partial_result || record.has_more ||
+      record.error || record.portfolio_projection) return text;
   const parsed = profile.safeParse(record);
   if (!parsed.success) return text;
   const { row_id, accounts, household: { custodians } } = parsed.data;
@@ -97,6 +99,15 @@ export function citeProfileCounts(text: string, record: Row, context: CitationCo
     return complete(text, context, (s, claims) => accountCounts(s, claims, review, id, custodians));
   }
   return complete(text, context, (s, claims) => {
+    if (claims.length === 3 && claims.every(c => c.kind === "percentage" && c.reason === "uncited")) {
+      const split = /^(?:\*\*Household facts:\*\* )?(\w+) risk profile, target allocation (\d[^()[\]]*?)\.?$/i.exec(s);
+      const h = parsed.data.household;
+      if (!split || h.household_id !== row_id || split[1]!.toLowerCase() !== h.risk_profile) return;
+      const fields = targetFields(split[2]!, {equity_pct:h.target_equity_pct,
+        fixed_income_pct:h.target_fixed_income_pct, cash_pct:h.target_cash_pct});
+      if (fields) return { at:endOfSentence(s), id:row_id, fields:fields.map(key => "household.target_" + key) };
+      return;
+    }
     if (claims.length === 2) return accountCounts(s, claims, record, row_id, custodians);
     const header = /^(?:#{1,6} +)?(?:\*\*)?Accounts \((\d+) active,? (?:spanning|across|at) (\d+) custodians?\)(?::\*\*|(?:\*\*)?:?)$/i.exec(s);
     if (!header || Number(header[1]) !== accounts.length || Number(header[2]) !== custodians.length ||
