@@ -12,7 +12,7 @@ const note="note_park", terms={priority:"medium",due_date:"2026-10-10"};
 function setup(opts:{
   review?:boolean; duplicate?:boolean; other?:boolean; extra?:boolean; draft?:string;
   id?:string; question?:string; pending?:boolean; retries?:boolean; inputTitle?:string;
-  partial?:boolean; inconsistent?:boolean;
+  partial?:boolean; inconsistent?:boolean; shares?:number;
   sourced?:boolean; inputNote?:string; proposalNote?:string; reviewNote?:string; currency?:string;
 }={}) {
   const evidence:Evidence=new Map(), turn=new TurnReviewTables(evidence);
@@ -21,12 +21,13 @@ function setup(opts:{
     extractEvidence(content,evidence,{name,input});
     turn.observe(name,content,input);
   }
+  const position=opts.shares===undefined ? holding : {...holding,shares:opts.shares};
   const portfolio={
     household_id:client, household_name:owner, total_aum:opts.inconsistent?5000:10000, holdings_truncated:!!opts.partial,
     weight_basis:"total_aum", drift_unit:"percentage_points",
     accounts:[{account_id:"acct_park",row_id:"acct_park",account_type:"RRSP",
       custodian:"West",as_of_date:"2026-10-01",market_value:10000,cash_balance:0}],
-    holdings:opts.duplicate?[holding,holding]:[holding],
+    holdings:opts.duplicate?[position,position]:[position],
     ...(opts.currency && {currency:opts.currency}),
     ...(opts.sourced && {recent_meetings:[{
       row_id:opts.reviewNote??note,note_id:opts.reviewNote??note,meeting_date:"2026-09-30",
@@ -145,5 +146,30 @@ describe("independent review evidence for a proposed task",()=>{
       draft.replace("$2,450", "$2,451"),
       draft.replace("CPX", "XYZ"),
     ]) expect(repair(bad), bad).toBe(bad);
+  });
+
+  const withShares=title.replace("(24.5%","(1,250 shares, 24.5%");
+  it("checks a share count in the quoted title and accepts an unbracketed pending receipt",()=>{
+    const {repair,reviewId,claims}=setup({draft:withShares,shares:1250});
+    for (const draft of [
+      'A task proposal has been created and is pending your approval: '+proposalId+' — "'+withShares+'," priority medium.',
+      'Pending task proposal: '+proposalId+' — "'+withShares+'" (medium priority).',
+      'A pending task proposal has been created ['+proposalId+']: "'+withShares+'."',
+    ]) {
+      const fixed=repair(draft);
+      expect(fixed,draft).toContain('" ['+reviewId+']');
+      expect(repair(fixed)).toBe(fixed);
+      expect(claims(fixed).map(c=>[c.status,c.field,c.sourceIds])).toEqual(
+        ["shares","weight_pct","market_value"].map(f=>["verified","holdings.0."+f,[reviewId]]));
+    }
+  });
+  it("declines a wrong share count, another receipt or a task no longer pending",()=>{
+    const draft='A task proposal has been created and is pending your approval: '+proposalId+' — "'+withShares+'," priority medium.';
+    expect(setup({draft:withShares,shares:1251}).repair(draft)).toBe(draft);
+    expect(setup({draft:withShares}).repair(draft)).toBe(draft);
+    const {repair}=setup({draft:withShares,shares:1250});
+    for (const bad of [draft.replace("1,250","1,260"),draft.replace("24.5%","24.6%"),draft.replace("CPX","XYZ"),
+      draft.replace(proposalId,"prop_other"),draft.replace("is pending your approval","was approved"),
+      draft.replace("is pending","is no longer pending")]) expect(repair(bad),bad).toBe(bad);
   });
 });

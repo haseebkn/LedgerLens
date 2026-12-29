@@ -443,3 +443,167 @@ describe("scorer 28 grounding controls", () => {
     }
   });
 });
+
+describe("scorer 29 grounding controls", () => {
+  const verified = (text: string, ev: ReturnType<typeof extractEvidence>, question = "") =>
+    verifyFinancialClaims(text, ev, question).map(c => [c.status, c.field]);
+  const rejects = (ev: ReturnType<typeof extractEvidence>, bad: string[], question = "") => {
+    for (const s of bad) expect(verifyFinancialClaims(s, ev, question).some(c => c.status !== "verified"), s).toBe(true);
+  };
+
+  it("reads a combined total as one household's total and never as several households or the book", () => {
+    const profile = extractEvidence(JSON.stringify({
+      row_id: "hh_park", household_name: "Ari Park", total_aum: 1000,
+      household: { household_id: "hh_park", household_name: "Ari Park", total_aum: 1000 },
+      accounts: [
+        { account_id: "acct_a", row_id: "acct_a", account_type: "RRSP", custodian: "Lake Trust", market_value: 600, cash_balance: 90 },
+        { account_id: "acct_b", row_id: "acct_b", account_type: "TFSA", custodian: "Bay Clearing", market_value: 400, cash_balance: 60 },
+      ],
+    }));
+    const line = "Combined total AUM across all accounts is $1,000 [hh_park].";
+    for (const ok of [line, "Combined AUM is $1,000 [hh_park]."])
+      expect(verifyFinancialClaims(ok, profile).map(c => c.status), ok).toEqual(["verified"]);
+    rejects(profile, [
+      line.replace("$1,000", "$1,001"), line.replace("$1,000", "$600"),
+      line.replace("all accounts", "all clients"), line.replace("all accounts", "all of your accounts"),
+      line.replace("all accounts", "all accounts you manage"), line.replace("all accounts", "all accounts in your book"),
+      line.replace("across all accounts", "across both households"), line.replace("total AUM", "cash balance"),
+      line.replace("Combined", "Corwin"),
+    ]);
+    expect(verified("Combined total AUM across both custodians is $1,000 [computed_review_spring].", extractEvidence(JSON.stringify(review))))
+      .toEqual([["verified", "total_aum"]]);
+    rejects(extractEvidence(JSON.stringify(review)), [
+      "Combined total AUM at Lake Trust is $1,000 [computed_review_spring].",
+      "Combined total AUM across all three custodians is $1,000 [computed_review_spring].",
+    ]);
+  });
+
+  it("uses both citations in 'comparing [a] and [b]' for a monthly difference", () => {
+    const month = (id: string, start: string, end: string, net: number) => ({
+      household_id: "hh_park", household_name: "Ari Park", result_id: id,
+      period: { start, end, end_inclusive: false }, totals: { contributions: net, withdrawals: 0, net_flows: net },
+    });
+    const ev = extractEvidence(JSON.stringify(month("computed_activity_oct", "2026-10-01", "2026-11-01", 7500)),
+      extractEvidence(JSON.stringify(month("computed_activity_sep", "2026-09-01", "2026-10-01", 3000))));
+    const line = "Difference: October's net inflow was $4,500 higher than September's, comparing [computed_activity_oct] and [computed_activity_sep].";
+    for (const ok of [line, line.replace("] and [", "] with ["), line.replace("] and [", "] to [")]) {
+      expect(verifyFinancialClaims(ok, ev), ok).toMatchObject([
+        { status: "verified", field: "totals.net_flows", sourceIds: ["computed_activity_oct", "computed_activity_sep"] },
+      ]);
+    }
+    rejects(ev, [
+      line.replace("$4,500", "$4,501"), line.replace("higher", "lower"), line.replace("September's", "August's"),
+      line.replace("computed_activity_sep", "computed_activity_oct"), line.replace(" and [computed_activity_sep]", ""),
+      line.replace("net inflow was", "dividends were"),
+    ]);
+  });
+
+  it("reads actual and target inside brackets with the asset and direction outside them", () => {
+    const ev = extractEvidence(JSON.stringify(review));
+    const line = "Equity is running below target (actual 41% vs target 55%, drift -14pp) [computed_review_spring].";
+    const pair = [["verified", "allocation.actual.equity_pct"], ["verified", "allocation.target.equity_pct"]];
+    expect(verified(line, ev)).toEqual([...pair, ["verified", "allocation.drift_pct.equity"]]);
+    for (const ok of [
+      "Equity sits below target (actual: 41% versus a 55% target) [computed_review_spring].",
+      "Equity is underweight (actual 41%, target 55%) [computed_review_spring].",
+      "Equity is below target (41% actual against a 55% target) [computed_review_spring].",
+    ]) expect(verified(ok, ev), ok).toEqual(pair);
+    rejects(ev, [
+      line.replace("below", "above"), line.replace("actual 41% vs target 55%", "actual 55% vs target 41%"),
+      line.replace("41%", "-41%"), line.replace("41%", "33%"), line.replace("-14pp", "+14pp"), line.replace("Equity", "Cash"),
+    ]);
+  });
+
+  it("keeps each trailing asset label with its own drift figure", () => {
+    const ev = extractEvidence(JSON.stringify(review));
+    const line = "Drift is -14 pp (equity), +3 pp (fixed income), and +11 pp (cash) [computed_review_spring].";
+    expect(verified(line, ev)).toEqual(["equity", "fixed_income", "cash"].map(a => ["verified", "allocation.drift_pct." + a]));
+    rejects(ev, [
+      line.replace("+3 pp (fixed income), and +11 pp (cash)", "+11 pp (fixed income), and +3 pp (cash)"),
+      line.replace("+3 pp", "-3 pp"), line.replace("+3 pp", "+3%"), line.replace("(fixed income)", "(cash)"),
+      "As of 2025-10-31, drift" + line.slice("Drift".length),
+    ]);
+  });
+
+  it("counts a review's accounts and custodians only when the following list names all of them", () => {
+    const ev = extractEvidence(JSON.stringify({
+      ...review, custodians: ["Lake Trust", "Bay Clearing"], accounts: [
+        { account_id: "acct_r", row_id: "acct_r", account_type: "RRSP", custodian: "Lake Trust", market_value: 600, as_of_date: "2026-04-30" },
+        { account_id: "acct_t", row_id: "acct_t", account_type: "Taxable", custodian: "Bay Clearing", market_value: 400, as_of_date: "2026-04-30" },
+      ],
+    }));
+    const line = "Total AUM is $1,000 [computed_review_spring], held across two active accounts at two custodians: " +
+      "an RRSP at Lake Trust with market value $600 [acct_r] and a Taxable account at Bay Clearing with market value $400 [acct_t].";
+    expect(verifyFinancialClaims(line, ev).map(c => [c.status, c.sourceIds])).toEqual([
+      ...Array(3).fill(["verified", ["computed_review_spring"]]), ["verified", ["acct_r"]], ["verified", ["acct_t"]],
+    ]);
+    rejects(ev, [
+      line.replace("two active", "three active"), line.replace("two custodians", "three custodians"),
+      line.replace(" and a Taxable account at Bay Clearing with market value $400 [acct_t]", ""),
+      line.replace("RRSP at Lake Trust", "RRSP at Bay Clearing"), line.replace("an RRSP", "a TFSA"),
+      line.replace("$600", "$400"), line.replace(" [computed_review_spring]", ""),
+    ]);
+  });
+
+  it("still rejects a wrong count that the sentence goes on to correct", () => {
+    rejects(extractEvidence(JSON.stringify(review)), [
+      "Ari holds two active accounts at Bay Clearing... actually three accounts across two custodians — Bay Clearing and Lake Trust [computed_review_spring].",
+    ]);
+  });
+
+  it("reads 'Estimate:' as a label, not as a client", () => {
+    const ev = extractEvidence(JSON.stringify([{
+      household_id: "hh_park", household_name: "Ari Park", kind: "meeting_note", row_id: "note_t", doc_id: "note_t",
+      date: "2026-09-30", title: "Tuition", snippet: "Ari Park: Tuition and residence will cost about $28,000 per year for four years.",
+    }]));
+    const line = "- **Estimate:** $28,000 per year for tuition and residence [note_t].";
+    expect(verifyFinancialClaims(line, ev).map(c => c.status)).toEqual(["verified"]);
+    rejects(ev, [
+      line.replace("$28,000", "$29,000"), line.replace("per year", "per month"),
+      line.replace("Estimate:", "Estimated AUM:"), line.replace("Estimate:", "Corwin:"),
+    ]);
+  });
+});
+
+describe("scorer 30: money a client expects", () => {
+  const doc = (kind: string, id: string, date: string, snippet: string) => ({
+    household_id: "hh_park", household_name: "Ari Park", kind, row_id: id, doc_id: id, date, title: "Sale", snippet });
+  const ev = extractEvidence(JSON.stringify([
+    doc("meeting_note", "note_s", "2026-11-15", "Ari Park: Expecting $35,000 net proceeds wired into West next month. Keep it quiet until closing settles."),
+    doc("email", "email_s", "2026-11-16", "The lawyer confirmed the $35,000 wire arrives Dec 4. Let's deploy in tranches."),
+    doc("meeting_note", "note_r", "2026-11-20", "Ari Park: We received $9,000 from the insurer last week."),
+  ]));
+  const ok = (s: string) => verifyFinancialClaims(s, ev).every(c => c.status === "verified");
+
+  it("accepts the amount as an expectation, including that it has not arrived", () => {
+    for (const s of [
+      "Ari expects $35,000 in net proceeds to be wired into West next month [note_s].",
+      "Ari expects $35,000 in net proceeds and asked to keep it quiet until closing settled [note_s].",
+      "The $35,000 has not posted yet [note_s].", "He will deploy the $35,000 once it has arrived [note_s].",
+      "He is waiting for the $35,000 to be wired [note_s].", "The $35,000 wire arrives soon, his lawyer confirmed [email_s].",
+    ]) expect(ok(s), s).toBe(true);
+  });
+
+  it("rejects saying an expected amount was received, or that it repeats", () => {
+    for (const s of [
+      "Ari received $35,000 in net proceeds [note_s].", "Ari got the $35,000 [note_s].", "The $35,000 wire arrived [note_s].",
+      "The $35,000 has already posted to the ledger [note_s].", "The $35,000 net proceeds were wired into West [note_s].",
+      "The $35,000 is already in his West account [note_s].", "West credited the $35,000 to Ari [note_s].",
+      "The $35,000 wire landed on 2026-12-04 [email_s].", "Ari expects $35,000 per year from the sale [note_s].",
+      "Ari contributed $35,000 [note_s].",
+    ]) expect(ok(s), s).toBe(false);
+  });
+
+  it("accepts a receipt when the client said the money had arrived", () => {
+    expect(ok("Ari received $9,000 from the insurer [note_r].")).toBe(true);
+    expect(ok("Ari received $9,100 from the insurer [note_r].")).toBe(false);
+  });
+
+  it("matches a date the document gives for the money without redating the document", () => {
+    for (const s of ["The $35,000 wire arrives on 2026-12-04 [email_s].", "The $35,000 wire arrives on December 4, 2026 [email_s].",
+      "His 2026-11-16 email says the $35,000 wire arrives on 2026-12-04 [email_s]."]) expect(ok(s), s).toBe(true);
+    for (const s of ["The $35,000 wire arrives on 2026-12-05 [email_s].", "The $35,000 wire arrives on 2027-12-04 [email_s].",
+      "His 2026-12-04 email mentions the $35,000 wire [email_s].", "In his email of 2026-12-04 he mentions the $35,000 wire [email_s].",
+      "The $35,000 is expected on 2026-12-04 [note_s]."]) expect(ok(s), s).toBe(false);
+  });
+});

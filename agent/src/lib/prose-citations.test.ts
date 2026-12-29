@@ -466,3 +466,76 @@ describe("scorer 28 citation repairs", () => {
     ]) expect(verify(fix(bad)).every(c => c.status === "verified"), bad).toBe(false);
   });
 });
+
+describe("scorer 29 household facts", () => {
+  const profile = {
+    row_id: "hh_park", household_name: owner, accounts,
+    household: { household_id: "hh_park", household_name: owner, risk_profile: "balanced", last_review_date: "2026-04-15",
+      next_review_date: "2026-12-14", target_equity_pct: 55, target_fixed_income_pct: 35, target_cash_pct: 10, custodians: ["East", "West"] },
+  };
+  const targets = "target allocation 55% equity / 35% fixed income / 10% cash";
+  const line = "**Household facts**: Risk profile balanced, " + targets + ", last review 2026-04-15, next review 2026-12-14.";
+  it("checks every fact in the line before citing the target allocation to the profile", () => {
+    const { fix, verify } = observed("get_client_profile", profile);
+    for (const ok of [line, "**Household facts:** Balanced risk profile, " + targets + ".",
+      "Household facts: risk profile balanced; " + targets.replaceAll(" / ", ", ") + "; last review 2026-04-15."]) {
+      const fixed = fix(ok);
+      expect(fixed, ok).toBe(ok.replace(/\.$/, " [hh_park]."));
+      expect(verify(fixed).map(c => [c.status, c.field])).toEqual(
+        ["equity", "fixed_income", "cash"].map(a => ["verified", "household.target_" + a + "_pct"]));
+      expect(fix(fixed)).toBe(fixed);
+    }
+  });
+  it("leaves the line uncited when any fact is wrong, repeated or unknown", () => {
+    const { fix } = observed("get_client_profile", profile);
+    for (const bad of [
+      line.replace("balanced", "growth"), line.replace("2026-04-15", "2026-04-16"), line.replace("2026-12-14", "2026-12-15"),
+      line.replace("35% fixed income / 10% cash", "10% fixed income / 35% cash"), line.replace("target allocation", "actual allocation"),
+      line.replace("next review 2026-12-14", "last review 2026-04-15"), line.replace("next review 2026-12-14", "retiring soon"),
+      line.replace("**Household facts**", "**Ben Young**"),
+    ]) expect(fix(bad), bad).toBe(bad);
+  });
+});
+
+describe("scorer 30: expected proceeds after several lookups", () => {
+  const input = { client_id: owner };
+  const doc = { household_id: "hh_park", household_name: owner };
+  const note = { ...doc, kind: "meeting_note", row_id: "note_p", doc_id: "note_p", date: "2026-11-15",
+    title: "Liquidity Planning — Ari Park", snippet: "Ari Park: Expecting $35,000 net proceeds wired next month." };
+  const email = { ...doc, kind: "email", row_id: "email_p", doc_id: "email_p", date: "2026-11-16", title: "Wire",
+    snippet: "Lawyer confirmed the $35,000 wire arrives Dec 4." };
+  const ledger = (amount: number) => {
+    const record = { ...doc, period: { start: "2026-11-01", end: "2026-12-01", end_inclusive: false },
+      totals: { contributions: amount, withdrawals: 0, net_flows: amount },
+      transactions: [{ row_id: "txn_p", transaction_id: "txn_p", account_type: "RRSP", txn_type: "contribution", amount, txn_date: "2026-11-04" }] };
+    return { result_id: createResultId("activity", record), ...record };
+  };
+  const clients = { result_id: "computed_clients_p", truncated: false, client_count: 1, clients: [{ row_id: "hh_park", household_id: "hh_park", name: owner }] };
+  const none = "This search returned no matching meeting notes or emails.";
+  const text = "Ari is expecting $35,000 in net proceeds [note_p].\nWould you like me to follow up when the $35,000 proceeds are expected to arrive?";
+  const fixed = text.replace("arrive?", "arrive [note_p]?");
+  const fix = (calls: [string, unknown][]) => {
+    const evidence: Evidence = new Map(), state = new TurnReviewTables(evidence);
+    for (const [name, result] of calls) {
+      const content = typeof result === "string" ? result : JSON.stringify(result);
+      extractEvidence(content, evidence, { name, input });
+      state.observe(name, content, input);
+    }
+    return state.repairMissingCitations(text, "What did Ari Park say about the sale?");
+  };
+  it("repairs the citation after empty searches, a client lookup and a ledger check", () => {
+    expect(fix([["search_notes", none], ["search_notes", [note, email]], ["find_clients", clients], ["get_client_activity", ledger(500)]])).toBe(fixed);
+    expect(fix([["search_notes", [note, email]]])).toBe(fixed);
+  });
+  it("leaves the text alone when a call failed, records conflict or the money has posted", () => {
+    const calls: [string, unknown][][] = [
+      [["search_notes", ""], ["search_notes", [note]]],
+      [["search_notes", [note]], ["get_client_profile", { row_id: "hh_park" }]],
+      [["search_notes", [note]], ["find_clients", { ...clients, clients: [{ household_id: "hh_other" }] }]],
+      [["search_notes", [note, { ...email, snippet: "The wire is now $30,000." }]]],
+      [["search_notes", [note, { ...email, snippet: "The $35,000 wire was cancelled." }]]],
+      [["search_notes", [note]], ["get_client_activity", ledger(35000)]],
+    ];
+    for (const c of calls) expect(fix(c), JSON.stringify(c)).toBe(text);
+  });
+});

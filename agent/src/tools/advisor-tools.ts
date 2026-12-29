@@ -18,7 +18,7 @@ import {
 } from "../advisor/proposals.js";
 import { ALLOWED_ADVISOR_VIEWS } from "../advisor/sql-guard-pg.js";
 import { detailsMissingFromTitle } from "../advisor/task-details.js";
-import { NO_HOUSEHOLD_MATCH } from "../lib/citations.js";
+import { NO_HOUSEHOLD_MATCH, NO_NOTE_MATCH } from "../lib/citations.js";
 
 export interface AdvisorToolContext {
   pool: Pool;
@@ -128,7 +128,8 @@ const searchNotesTool = advisorTool({
   description:
     "Hybrid semantic (pgvector) + full-text search across meeting transcripts and client emails in the advisor's book. " +
     "Use for questions like 'What did the Chens say about their daughter's tuition?'. " +
-    "Copy the citation field from each relevant hit. There is no search-wide result ID.",
+    "Copy the citation field from each relevant hit. There is no search-wide result ID. " +
+    "To read a household's recent meeting notes without a topic, use get_client_profile instead.",
   inputSchema: z
     .object({
       query: z.string().trim().min(1).max(400).describe("Natural-language search query."),
@@ -145,7 +146,7 @@ const searchNotesTool = advisorTool({
       limit: args.limit,
     });
     if (hits.length === 0) {
-      return "This search returned no matching meeting notes or emails.";
+      return NO_NOTE_MATCH;
     }
     return JSON.stringify(
       hits.map((h) => ({

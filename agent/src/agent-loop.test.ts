@@ -646,6 +646,8 @@ describe("offline portfolio rendering through the stream and saved thread", () =
     expect((await deliver(line+".  \t")).answer).toContain("| KLM |");
     const missing=await deliver("Missing fact activity  ");
     expect(missing.answer).toContain("Check the transaction ledger");
+    // Text copied after the control line must not turn it into a generic notice.
+    expect((await deliver("Missing fact activity (note-only contribution)")).answer).toBe(missing.answer);
     expect(missing.trace).toMatchObject({citations_valid:true,repaired:false});
     const ordinary="The portfolio is ready.\nPortfolio facts are listed here.\nPortfolio tables are ready.\nMissing fact about dividends.\nPortfolio tables unavailable. Request a fresh review for a single household.";
     expect((await deliver(ordinary)).answer).toEqual(ordinary);

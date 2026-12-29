@@ -123,7 +123,7 @@ type Token = Figure & { figure: string; index: number; scale?: number; conflict?
 // to those same sets for callers which accumulate multiple tool results.
 // Keep text adjacent to a quoted figure private to the verifier. A note can
 // describe an expense for someone other than the household's account owner.
-const documentContext = new WeakMap<Fact,{snippet:string; period?:string}>();
+const documentContext = new WeakMap<Fact,{snippet:string; period?:string; received:boolean; dates:string[]}>();
 // Diagnostic membership for untrusted projections. These values are
 // deliberately absent from sourceFacts and can never support a claim.
 const unprovedCells = new WeakMap<Set<number>, number[]>();
@@ -424,6 +424,8 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
             documentContext.set(fact,{
               snippet:(before + " " + after).toLowerCase(),
               period:amountPeriod(cell,token),
+              received:statesReceipt(cell,token),
+              dates:typeof row.date === "string" ? statedDates(cell,token,row.date) : [],
             });
             if (typeof row.date === "string") fact.asOf = row.date.slice(0,10);
           }
@@ -816,7 +818,9 @@ function* tokens(text: string): Generator<Token> {
 /** Pair a local citation with its figure when there are multiple separately
  * cited clauses. One shared citation group at the end still covers the line. */
 function inlineSources(sentence: string, token: Token, fallback: string[]): string[] {
-  const groups = [...sentence.matchAll(/(?:\[[\w,; -]+\](?!\()\s*)+/g)].filter(g=>extractCitations(g[0]).length);
+  // "Comparing [a] and [b]" is one group. Any other word starts a new one.
+  const groups = [...sentence.matchAll(/(?:\[[\w,; -]+\](?!\()\s*(?:(?:,|&|(?:and|to|with|against|versus|vs\.?)\b\.?)\s*(?=\[[\w,; -]+\](?!\()))?)+/gi)]
+    .filter(g=>extractCitations(g[0]).length);
   if (!groups.length) return fallback;
   if (groups.length === 1) {
     const only = groups[0]!;
@@ -991,7 +995,7 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   // the two dates if this exact household establishes both of them.
   if (record?.reviewDates && primaryId.startsWith("hh_")) {
     const dates = record.reviewDates;
-    const schedule = /\blast review (\d{4}-\d\d-\d\d), next review (?:scheduled )?(\d{4}-\d\d-\d\d)(?=,\s+(?:total |current )?aum\b)/i.exec(sentence);
+    const schedule = /\blast review (\d{4}-\d\d-\d\d), next review (?:scheduled )?(\d{4}-\d\d-\d\d)(?=,\s+(?:(?:total |current )?aum|target allocation)\b)/i.exec(sentence);
     if (schedule) {
       if (schedule[1]!==dates.last || schedule[2]!==dates.next) return;
       sentence = sentence.replace(schedule[0]," ".repeat(schedule[0].length));
@@ -1011,7 +1015,7 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   const review = source && reviewContext.get(source);
   if (!review) return sentence;
   if (review.lastReview && review.nextReview) {
-    const schedule = /\blast review (\d{4}-\d\d-\d\d), next review (?:scheduled )?(\d{4}-\d\d-\d\d)(?=,\s+(?:total |current |active )?aum\b)/i.exec(sentence);
+    const schedule = /\blast review (\d{4}-\d\d-\d\d), next review (?:scheduled )?(\d{4}-\d\d-\d\d)(?=,\s+(?:(?:total |current |active )?aum|target allocation)\b)/i.exec(sentence);
     if (schedule) {
       if (schedule[1]!==review.lastReview || schedule[2]!==review.nextReview) return;
       sentence = sentence.replace(schedule[0]," ".repeat(schedule[0].length));
@@ -1069,6 +1073,29 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   return valid ? result : undefined;
 }
 
+// "Total AUM is $9 [review], held across two active accounts at two custodians:
+// an RRSP at A [acct_a] and a TFSA at B [acct_b]" counts the review's accounts,
+// not the first account listed. The list must name every one of them correctly.
+const ACCOUNT_LIST = /(\[(computed_review_\w+)\],?\s+(?:(?:held|spread|split)\s+)?(?:across|in)\s+)(\S+ (?:active )?accounts (?:at|across) \S+ custodians):\s+(.+?)\.?$/i;
+function countedAccounts(sentence:string, token:Token, evidence:Evidence) {
+  const list = token.kind==="count" ? ACCOUNT_LIST.exec(sentence) : null;
+  if (!list) return;
+  const start = list.index + list[1]!.length, end = start + list[3]!.length;
+  if (token.index < start || token.index >= end) return;
+  const id = list[2]!, source = evidence.get(id);
+  const accounts = source && reviewContext.get(source)?.accounts;
+  const seen = new Set<string>();
+  const rest = list[4]!.replace(/([^[\]]+)\[(acct_[\w-]+)\]/g, (_, detail:string, account:string) => {
+    const item = /^(?:[\s,;]|and\b)*(?:(?:an?|the)\s+)?([\w-]+)(?:\s+account)?\s+(?:held\s+)?(?:at|with)\s+(.+?)(?=\s+with\b|\s*[,(:]|\s*$)/i.exec(detail);
+    const row = accounts?.get(account);
+    if (item && row?.type===item[1]!.toLowerCase() && row.custodian===item[2]!.toLowerCase()) seen.add(account);
+    else seen.add("");
+    return "";
+  });
+  const complete = !!accounts && !rest.trim() && !seen.has("") && seen.size===accounts.size;
+  return { ids:[id], sentence:complete ? sentence.slice(0,end) + " ".repeat(sentence.length-end) : undefined };
+}
+
 // Separate individually cited transactions without changing offsets or
 // treating a sum of account values as two independent observations.
 function activityClauses(sentence:string) {
@@ -1094,17 +1121,18 @@ function flowDetail(sentence:string, token:Token) {
 }
 
 const ACCOUNT_TYPE_WORD = "(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)";
+const ACCOUNT_JOIN = "\\s*(?:,?\\s*\\band\\b|,|\\/|&|\\+)\\s*";
 const ACROSS_ACCOUNTS_AFTER = new RegExp(
   "^\\s*(?:(?:in|for|during)\\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\\s+(?:19|20)\\d{2})?\\s+)?" +
   "(?:(?:combined|total)\\s+)?(?:(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew|deposits?|deposited|depositing)\\s+)?" +
   "across\\s+(?:(?:her|his|their|the)\\s+)?(" + ACCOUNT_TYPE_WORD +
-  "(?:\\s*(?:,?\\s*\\band\\b|,|\\/|&)\\s*(?:(?:her|his|their|the)\\s+)?" + ACCOUNT_TYPE_WORD + ")+)(?:\\s+accounts?)?\\b",
+  "(?:" + ACCOUNT_JOIN + "(?:(?:her|his|their|the)\\s+)?" + ACCOUNT_TYPE_WORD + ")+)(?:\\s+accounts?)?\\b",
   "i",
 );
 const ACROSS_ACCOUNTS_BEFORE = new RegExp(
   "(?:\\bacross\\s+(?:(?:her|his|their|the)\\s+)?)?\\b(" + ACCOUNT_TYPE_WORD +
-  "(?:\\s*(?:,?\\s*\\band\\b|,|\\/|&)\\s*(?:(?:her|his|their|the)\\s+)?" + ACCOUNT_TYPE_WORD + ")+)(?:\\s+accounts?)?" +
-  "\\s+(?:combined\\s+)?(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew|deposits?|deposited|depositing)\\s*(?:of|total(?:l?ed|l?ing)?|were|was|:)?\\s*$",
+  "(?:" + ACCOUNT_JOIN + "(?:(?:her|his|their|the)\\s+)?" + ACCOUNT_TYPE_WORD + ")+)(?:\\s+accounts?)?" +
+  "\\s+(?:combined\\s+)?(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew|deposits?|deposited|depositing)\\s*(?:total\\s+(?=of\\b))?(?:of|total(?:l?ed|l?ing)?|were|was|:)?\\s*$",
   "i",
 );
 
@@ -1124,6 +1152,7 @@ function verifiedMeetingDate(sentence: string, token: Token, ids: string[], line
   return header[1] + " ".repeat(header[2]!.length) + sentence.slice(header[1]!.length + header[2]!.length);
 }
 
+const ASSET_AFTER = /^\s*\((?:equit(?:y|ies)|fixed[ -]income|cash)\)/i;
 function localContext(sentence: string, token: Token): { left: string; right: string; direction?: number; ambiguousAccount?: boolean; multiAccounts?: string[]; annualNote?: boolean } {
   const boundary = /,(?!\d{3}\b)|[;|/]|\]\s*:\s*|\bless(?=\s+(?:withdrawals?|[+-]?\$|$))|\b(?:with(?= (?:a )?cost basis)|and|but|versus|vs|against|offset by|exceeds?|exceeded|compared (?:to|with)|outperforming|underperforming|beating|trailing)\b/i;
   const years = new Set(sentence.match(WRITTEN_DATE)?.map(date => date.slice(-4)));
@@ -1180,14 +1209,24 @@ function localContext(sentence: string, token: Token): { left: string; right: st
     }
     // In "equity is running 2.2pp below target (57.8% actual vs. 60% target)",
     // the direction outside the parenthesis checks drift, never negating actual%.
-    if (token.kind==="percentage" && /\(\s*$/.test(left) &&
-        /^\s*actual\s+(?:vs\.?|versus)\s+\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter)) {
-      const assetMatch = [...before.matchAll(/\b(equit(?:y|ies)|fixed[ -]income|cash)\b/gi)].at(-1);
-      const dirMatch = /\b(underweight|overweight|(?:above|below) (?:the )?target)\b[^()]*\(\s*$/i.exec(before);
+    if (token.kind==="percentage" && (/\(\s*$/.test(left) &&
+        /^\s*actual\s+(?:vs\.?|versus|against)\s+(?:(?:an?|the)\s+)?\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter) ||
+        /\(\s*actual\s*:?\s*$/i.test(left) &&
+        /^\s*(?:,|vs\.?|versus|against)\s*(?:(?:an?|the)\s+)?(?:target\s*:?\s*(?:of\s+)?\d+(?:\.\d+)?%|\d+(?:\.\d+)?%\s+target\b)/i.test(rawAfter))) {
+      const outside = before.slice(0,before.lastIndexOf("(") + 1);
+      const assetMatch = [...outside.matchAll(/\b(equit(?:y|ies)|fixed[ -]income|cash)\b/gi)].at(-1);
+      const dirMatch = /\b(underweight|overweight|(?:above|below) (?:the )?target)\b[^()]*\($/i.exec(outside);
       const direction = dirMatch ? (/^(?:under|below)/i.test(dirMatch[1]!) ? -1 : 1) : undefined;
       if (assetMatch) {
         return {left:assetMatch[1]+" actual ",right, ...(direction ? {direction} : {})};
       }
+    }
+    // In "-2 pp (equity), +3 pp (cash)" each label closes its own item, so the
+    // label of the item before this figure never names this figure.
+    if (token.kind==="percentage_point" && ASSET_AFTER.test(right)) {
+      const item = /^.*\d\s*(?:pp|percentage points?)\s*\((?:equit(?:y|ies)|fixed[ -]income|cash)\)/is.exec(left);
+      // Blank only the labels. A date or period still applies to every item.
+      if (item) left = item[0].replace(/\b(?:equit(?:y|ies)|fixed[ -]income|cash)\b/gi, " ") + left.slice(item[0].length);
     }
     // A transition to the next measure is separate from the target label.
     if (token.kind==="percentage") right=right.replace(/^(\s*target)\s*(?:→|->)\s*drift\b.*$/i,"$1");
@@ -1388,7 +1427,7 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
       const weight = /(?:%|percent)\s+(?:weight|of (?:the |this )?(?:portfolio|aum))\s*\($/i.test(tail);
       const escapedSym = scope.symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const pairedHolding = new RegExp("\\b" + escapedSym +
-        "\\s+(?:concentration|position|holding)\\s*\\(\\s*\\d+(?:\\.\\d+)?%\\s+(?:weight|of\\s+(?:the\\s+|this\\s+|total\\s+|active\\s+)?(?:portfolio|aum))\\s*,\\s*$", "i")
+        "\\s+(?:concentration|position|holding)\\s*\\(\\s*(?:\\d[\\d,]*(?:\\.\\d+)?\\s+shares,\\s+)?\\d+(?:\\.\\d+)?%\\s+(?:weight|of\\s+(?:the\\s+|this\\s+|total\\s+|active\\s+)?(?:portfolio|aum))\\s*,\\s*$", "i")
         .test(sentence.slice(0, token.index).replace(/[*_]/g, "")) && /^\s*\)/.test(right);
       if (bare || weight || pairedHolding) return field => /(?:^|\.)(?:market_value|holding_value)$/.test(field);
     }
@@ -1488,7 +1527,7 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
     "across custodians custodian by breakdown total active current actual policy target equity fixed income cash market value cost basis balance household family " +
     "portfolio account accounts client clients net gross external movement flows flow contributions withdrawals dividend dividends " +
     "contribution withdrawal deposit deposits invested fees return returns share weight allocation date asset class difference gap taxable joint trust " +
-    "unrealized gain loss amount assets overall about approximately last year month end open tasks").split(" "));
+    "unrealized gain loss amount assets overall combined estimate estimates about approximately last year month end open tasks").split(" "));
   const normalize = (s: string) => s.toLowerCase().replace(/[’']/g,"'").replace(/\s+(?:&|and)\s+/g," ").trim();
   const subjects = text.matchAll(/\b(?:[A-Z][\p{L}'’-]*[a-z][\p{L}'’-]*?(?=['’]s\b|\b))(?:\s+(?:(?:&|and)\s+)?[A-Z][\p{L}'’-]*[a-z][\p{L}'’-]*?(?=['’]s\b|\b))*/gu);
   for (const m of subjects) {
@@ -1538,7 +1577,7 @@ function namedScope(sentence: string, token: Token, scopes: Scope[], multiAccoun
   const bracket = open > clean.lastIndexOf(")") && !/[$%;|]/.test(clean.slice(open)) &&
     /\b(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)\b/i.test(clean.slice(open));
   const holdingBracket = token.kind === "amount" && open > clean.lastIndexOf(")") &&
-    /^\(\s*\d+(?:\.\d+)?%\s+(?:weight|of\s+(?:the\s+|this\s+|total\s+|active\s+)?(?:portfolio|aum))\s*,\s*$/i.test(clean.slice(open)) &&
+    /^\(\s*(?:\d[\d,]*(?:\.\d+)?\s+shares,\s+)?\d+(?:\.\d+)?%\s+(?:weight|of\s+(?:the\s+|this\s+|total\s+|active\s+)?(?:portfolio|aum))\s*,\s*$/i.test(clean.slice(open)) &&
     /\b[A-Z][A-Z0-9.-]{0,11}\s+(?:concentration|position|holding)\s*$/i.test(clean.slice(0, open));
   const segment = (bracket || holdingBracket) ? clean.slice(0,open).split(boundary).at(-1)! + clean.slice(open) : qualifiedPrefix(clean,last);
   // Markdown rows carry their entity keys in separate cells.
@@ -1791,6 +1830,33 @@ const MONTH = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?
 const MONTH_END = new RegExp(MONTH.source + "\\.?\\s+$", "i");
 const DAYS_IN_MONTH: Record<string, number> = { jan:31, feb:29, mar:31, apr:30, may:31, jun:30, jul:31, aug:31, sep:30, oct:31, nov:30, dec:31 };
 
+// "The $9 wire arrives Dec 4" gives the wire its own date. It never dates the
+// email or meeting that mentions it.
+function statedDates(text:string, token:Token, written:string) {
+  const start = Math.max(...[...text.slice(0,token.index).matchAll(/[.!?]\s|\n/g)].map(m=>m.index + m[0].length),0);
+  const rest = text.slice(token.index);
+  const sentence = text.slice(start,token.index) + rest.split(/[.!?](?:\s|$)|\n/)[0]!;
+  const day = Date.parse(written.slice(0,10));
+  const dates: string[] = [...(sentence.match(/\b\d{4}-\d\d-\d\d\b/g) ?? [])];
+  for (const m of sentence.matchAll(new RegExp("\\b(" + MONTH_NAMES.join("|") + ")[a-z]*\\.? (\\d{1,2})(?:st|nd|rd|th)?\\b(?:,? (\\d{4}))?","gi"))) {
+    const month = MONTH_NAMES.indexOf(m[1]!.toLowerCase());
+    // Without a year, use the occurrence closest to the document.
+    const years = m[3] ? [Number(m[3])] : [-1,0,1].map(n=>Number(written.slice(0,4)) + n);
+    const near = years.map(y=>new Date(Date.UTC(y,month,Number(m[2])))).filter(d=>d.getUTCMonth()===month)
+      .sort((a,b)=>Math.abs(+a - day) - Math.abs(+b - day))[0];
+    if (near) dates.push(near.toISOString().slice(0,10));
+  }
+  return dates;
+}
+const MONTH_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ");
+const DOCUMENT_NOUN = "(?:meeting|e-?mail|note|message|call|conversation|check-in|appointment|discussion)";
+function eventDate(fact:Fact, context:string, date:string) {
+  if (!documentContext.get(fact)?.dates.includes(date)) return false;
+  const at = context.indexOf(date);
+  return !new RegExp("\\b" + DOCUMENT_NOUN + "\\s+(?:(?:of|on|from|dated|sent)\\s+)*$","i").test(context.slice(0,at)) &&
+    !new RegExp("^\\s+(?:[\\w-]+\\s+){0,2}" + DOCUMENT_NOUN + "\\b","i").test(context.slice(at + date.length));
+}
+
 function matchesPeriod(fact: Fact, context: string) {
   // The search cutoff is already checked as a predicate, not a valuation date.
   if (fact.filteredClients?.last_review_before) context = context.replace(String(fact.filteredClients.last_review_before),"");
@@ -1802,7 +1868,8 @@ function matchesPeriod(fact: Fact, context: string) {
   if (range) return fact.fromDate === range[1] && fact.asOf === range[2];
   const dated = context.match(/\b(?:as of|on|through|ending|ended)?\s*(\d{4}-\d{2}-\d{2})\b/i);
   if (dated) {
-    if (dated[1]!.startsWith("0000-") ? fact.asOf?.slice(4) !== dated[1]!.slice(4) : fact.asOf !== dated[1]) return false;
+    if ((dated[1]!.startsWith("0000-") ? fact.asOf?.slice(4) !== dated[1]!.slice(4) : fact.asOf !== dated[1]) &&
+        !eventDate(fact,context,dated[1]!)) return false;
     context = context.replace(dated[0], "");
   }
   const month = context.replace(/\bmay (?=[a-z])/g, "").match(MONTH)?.[0];
@@ -1956,12 +2023,35 @@ function amountPeriod(text:string, token:Token) {
   if (/^(?:day|daily)$/.test(unit)) return "day";
 }
 
+// Does this sentence say the amount has already arrived? "Expecting $9", "once
+// the $9 lands" and "the $9 has not posted" do not.
+const NOT_YET = /\b(?:not|never|no|none|nothing|unconfirmed|cannot|(?:is|has|have|had|was|were|do|does|did)n['’]t|yet to|(?:un)?expect\w*|anticipat\w*|await\w*|will|would|should|may|might|could|can|to (?:be|have|receive)|due|once|when|until|after|if|before|whether|pending|plan\w*|upcoming)\b/i;
+const MONEY_WORDS = "(?:(?:the|a|an|his|her|their|its|about|around|approximately|roughly|all|full|entire|some|net|gross|sale|proceeds|wire|payment|transfer|deposit|sum|total|amount|of|in)\\s+){0,6}";
+const RECEIPT_BEFORE = new RegExp("\\b(?:received|collected|banked|got|deposited|credited|wired|paid|transferred|sent)\\s+" + MONEY_WORDS + "$","i");
+const RECEIPT_AFTER = /^([^;:]*?)\b(?:(?:(?:has|have|had|was|were|is|are|been|being|already|now|since|fully|just|successfully|safely)\s+)+(?:received|deposited|credited|wired|paid|transferred|banked|in (?:the|his|her|their|an?) (?:\S+ ){0,3}account)|(?:arrived|landed|posted|cleared|settled|came in|come in|(?:sits|sitting) (?:in|at))|received|deposited|credited)\b(.*)$/is;
+function statesReceipt(text:string, token:Token) {
+  const clean = (s:string) => s.replace(CITATION_PATTERN,"").replace(/[*_\x60]/g,"").replace(/\s+/g," ");
+  const left = clean(text.slice(0,token.index)).split(/[;:]|[.!?] /).at(-1)!;
+  const right = clean(text.slice(token.index + token.figure.length)).split(/[.!?](?: |$)/)[0]!;
+  const before = RECEIPT_BEFORE.exec(left);
+  if (before) return !NOT_YET.test(left.slice(0,before.index));
+  const after = RECEIPT_AFTER.exec(right);
+  // Another subject or clause ("$9, and he received an email") is not this amount.
+  if (!after || NOT_YET.test(after[1]!) || /\b(?:and|but|while|he|she|they|we|i|says?|said|told|asked|confirmed)\b/i.test(after[1]!)) return false;
+  if (/\b(?:once|when|until|after|if|before|whether)\b[^,]*$/i.test(left)) return false;
+  // "Expecting $9 deposited next month" has no verb of its own.
+  const own = /\b(?:has|have|had|was|were|is|are|already)\b/i.test(right.slice(after[1]!.length,right.length - after[2]!.length));
+  return own || !(NOT_YET.test(left) || /^\W*(?:\S+ ){0,6}(?:next|tomorrow|later|soon)\b/i.test(after[2]!));
+}
+
 // A direct citation can substantiate an expense described in a communication.
 // It cannot stand in for portfolio, transaction, or account evidence.
 function documentSupports(fact:Fact, context:string, sentence:string, token:Token) {
-  const {snippet,period} = documentContext.get(fact)!;
+  const {snippet,period,received} = documentContext.get(fact)!;
   if (token.kind==="amount" && /\b(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew)\b/i.test(context)) return false;
-  if (period && matchesValue(token,fact.value) && amountPeriod(sentence,token) !== period) return false;
+  if (token.kind==="amount" && matchesValue(token,fact.value) && amountPeriod(sentence,token) !== period) return false;
+  // Someone expecting money has not received it.
+  if (token.kind==="amount" && !received && statesReceipt(sentence,token)) return false;
   if (/\b(?:aum|assets under management|market value|cash balance|weight|drift|portfolio|allocation|cost basis|ytd|returns?|holdings?)\b/i.test(context)) return false;
   const requested = (context.match(EXPENSE_WORDS) ?? []).map(x=>x.toLowerCase());
   if (requested.length && !requested.some(word=>snippet.split(/[^a-z]+/).includes(word))) return false;
@@ -1971,8 +2061,15 @@ function documentSupports(fact:Fact, context:string, sentence:string, token:Toke
 }
 
 const BOOK_SCOPE = /\b(?:book(?!\s+(?:a|an|the|your|my|our|their)\b)(?:[- ]wide)?|all (?:of )?(?:(?:my|your|our|the) )?(?:clients|households|accounts)|(?:firm|practice)[- ]wide|(?:whole|entire|full) (?:firm|practice|client base)|across (?:my|your|our) (?:clients|households)|(?:do i|do we|you|i|we) manage in total)\b/i;
-function needsBook(sentence:string, question:string, scope:Scope, token:Token) {
-  const text = sentence.replace(CITATION_PATTERN,"").replace(/[*_]/g,"");
+const ALL_ACCOUNTS = /\ball accounts(?=\s*(?:$|[:.,;(\u2013\u2014-]|(?:is|are|was|were|totals?|comes? to|stands? at)\b))/gi;
+function needsBook(sentence:string, question:string, scope:Scope, token:Token, ids:string[]) {
+  let text = sentence.replace(CITATION_PATTERN,"").replace(/[*_]/g,"");
+  // One household's record totals that household's accounts. It can never
+  // support a total for several households, whatever the question asked.
+  if (ids.length === 1 && /^(?:hh|computed_review)_/.test(ids[0]!)) {
+    if (token.kind === "amount" && /\b(?:both|several|multiple|these|those|combined) (?:households|clients|families)\b/i.test(text)) return true;
+    text = text.replace(ALL_ACCOUNTS," ");
+  }
   // A household's own portfolio is sometimes called their book.
   if (BOOK_SCOPE.test(text.replace(/\b(?:her|his|their|its) (?:actual )?book\b/gi,""))) return true;
   if (!BOOK_SCOPE.test(question) || scope.client !== undefined || scope.household) return false;
@@ -2008,10 +2105,11 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       const denominator = ratio && raw.kind === "amount" && /out of\s*$/i.test(sentence.slice(0,raw.index));
       const role = activity?.[figures.indexOf(raw)];
       const diffIds = !role && !change ? comparisonDifferenceIds(sentence, raw) : undefined;
-      const citedIds = role ? [role.id] : change ? change.ids : diffIds ?? (ratio && raw.kind === "percentage" ? lineSources : raw.kind === "count" && listed.length
+      const counted = role ? undefined : countedAccounts(sentence, raw, evidence);
+      const citedIds = role ? [role.id] : change ? change.ids : counted ? counted.ids : diffIds ?? (ratio && raw.kind === "percentage" ? lineSources : raw.kind === "count" && listed.length
         ? [...new Set([...lineSources, ...listed])] : inlineSources(sentence, raw, lineSources));
       const detail = flowDetail(clauses,raw);
-      const baseReview = reviewSentence(detail ?? clauses,citedIds,evidence);
+      const baseReview = counted && !counted.sentence ? undefined : reviewSentence(counted?.sentence ?? detail ?? clauses,citedIds,evidence);
       const maskedMeeting = baseReview !== undefined ? verifiedMeetingDate(baseReview, raw, citedIds, lineSources, evidence) : undefined;
       const maskedContext = maskedMeeting ? localContext(maskedMeeting, raw) : undefined;
       const useMaskedMeeting = maskedContext && (MONTH.test(maskedContext.left + " " + maskedContext.right.split("$")[0]) ||
@@ -2152,7 +2250,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
           scopes.some(s => s.household === candidate.household && s.client === scope.client)));
       const inScope = (candidate: Scope) => matchesOwner(candidate) &&
         (Object.keys(scope) as (keyof Scope)[]).every(k => k === "client" || scope[k] === candidate[k]);
-      const requireBook = needsBook(sentence,userMessage,scope,token);
+      const requireBook = needsBook(sentence,userMessage,scope,token,citedIds);
       // A matching-name count always needs the original lookup, including
       // when the answer leaves "in your book" implicit. An unrelated set of
       // the same size or a count from another search cannot prove it.

@@ -1,5 +1,6 @@
 // Structured advisor review. Render only from authorized tool results.
 // Never change a model-supplied figure, copy a nearby citation or run SQL.
+import { NO_NOTE_MATCH } from "./citations.js";
 import { createResultId } from "./result-id.js";
 import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
@@ -240,6 +241,8 @@ export class TurnReviewTables {
   private initialProfile?: ToolRow;
   private lookup?: {query:string; record:ToolRow};
   private notes?: {client?:string; rows:unknown[]};
+  private foundNotes?: unknown[];
+  private noteReads=0;
   private draftProfile?: ToolRow;
   private warehouse?: ToolRow;
   constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
@@ -271,6 +274,7 @@ export class TurnReviewTables {
     let record:unknown;
     try { record=JSON.parse(content); }
     catch {
+      if (name==="search_notes" && content===NO_NOTE_MATCH) this.noteReads++;
       if (profile) this.activity=undefined;
       return;
     }
@@ -295,6 +299,10 @@ export class TurnReviewTables {
       this.ambiguous=true;
       return;
     }
+    if (name==="search_notes" && Array.isArray(record)) {
+      this.foundNotes=record;
+      this.noteReads++;
+    } else if (name==="find_clients" && rowObject(record) && !record.truncated) this.noteReads++;
     if (this.observations===1 && name==="search_notes" && Array.isArray(record) && rowObject(input) &&
         (input.client_id===undefined || typeof input.client_id==="string")) {
       this.notes={client:input.client_id?.trim(),rows:record};
@@ -394,6 +402,14 @@ export class TurnReviewTables {
       const {record,id}=this.current!;
       return citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
     }
+    // Several searches and a ledger check for one client can support the same
+    // repair as a single search. A failed or unrelated call cannot.
+    if (this.observations>1 && this.foundNotes && this.households.size===1 &&
+        this.observations===this.noteReads+this.activityCalls) {
+      const first=this.foundNotes[0];
+      const client=rowObject(first) && typeof first.household_name==="string" ? first.household_name : "";
+      return citeExpectedProceeds(out,this.foundNotes,client,context);
+    }
     if (this.observations!==1) return out;
     if (this.lookup) return citeHouseholdMatches(out,this.lookup.record,this.lookup.query,context);
     if (this.notes?.client) return citeExpectedProceeds(out,this.notes.rows,this.notes.client,context);
@@ -440,7 +456,7 @@ export class TurnReviewTables {
     return text.replace(/^.*$/gm, line => {
       const command = line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
       if (!directiveStart.test(command)) return line;
-      const missing = /^Missing fact (activity|estimate|identity|comparison)$/.exec(command);
+      const missing = /^Missing fact (activity|estimate|identity|comparison)\b/.exec(command);
       if (missing) return missingFact(missing[1]!);
       const unavailable = command.startsWith("Portfolio tables")
         ? "Portfolio tables unavailable. Request a fresh review for a single household."

@@ -81,6 +81,32 @@ function accountCounts(s: string, claims: FinancialClaim[], record: Row, id: str
   return { at, id, fields: ["accounts", id.startsWith("hh_") ? "household.custodians" : "custodians"] };
 }
 
+// Read a household facts line as separate facts and check each against the
+// profile. Any other clause, a repeat or a mismatch leaves the line uncited.
+function householdFacts(s: string, h: Row) {
+  let rest = s.replace(/^[-*+] /, "").replace(/^(?:\*\*household facts:?\*\*:?|household facts:) +/i, "").replace(/\.$/, "");
+  const seen = new Set<string>();
+  let fields: string[] | undefined;
+  while (rest) {
+    const profile = /^(?:risk profile:? (?:is )?(\w+)|(\w+) risk profile)/i.exec(rest);
+    const review = /^(last|next) review(?:ed)?(?: date)?(?: scheduled)?:? (\d{4}-\d\d-\d\d)/i.exec(rest);
+    const target = /^target allocation:? (?:is |of )?(\d[\d.]*% [a-z -]+?(?:(?: ?\/ ?|, )\d[\d.]*% [a-z -]+?){2})(?=[,;]|$)/i.exec(rest);
+    const [name, stated, actual] = profile ? ["profile", (profile[1] ?? profile[2])!.toLowerCase(), h.risk_profile]
+      : review ? [review[1]!.toLowerCase(), review[2], h[review[1]!.toLowerCase() + "_review_date"]] : ["target"];
+    if (seen.has(name!) || stated !== actual) return;
+    seen.add(name!);
+    if (name === "target") {
+      fields = target ? targetFields(target[1]!, {equity_pct:h.target_equity_pct,
+        fixed_income_pct:h.target_fixed_income_pct, cash_pct:h.target_cash_pct}) : undefined;
+      if (!fields) return;
+    }
+    rest = rest.slice((profile ?? review ?? target)![0].length);
+    if (rest && !/^[,;] \S/.test(rest)) return;
+    rest = rest.slice(2);
+  }
+  return fields?.map(key => "household.target_" + key);
+}
+
 export function citeProfileFacts(text: string, record: Row, context: CitationContext, review?: Row) {
   if (!/\b(?:custodians?|target allocation|mentioned in this meeting)\b/i.test(text) || !currentHousehold(text, record, context.question) ||
       record.accounts_truncated || record.truncated || record.partial_result || record.has_more ||
@@ -127,12 +153,9 @@ export function citeProfileFacts(text: string, record: Row, context: CitationCon
       }
     }
     if (claims.length === 3 && claims.every(c => c.kind === "percentage" && c.reason === "uncited")) {
-      const split = /^(?:\*\*Household facts:\*\* )?(\w+) risk profile, target allocation (\d[^()[\]]*?)\.?$/i.exec(s);
       const h = parsed.data.household;
-      if (!split || h.household_id !== row_id || split[1]!.toLowerCase() !== h.risk_profile) return;
-      const fields = targetFields(split[2]!, {equity_pct:h.target_equity_pct,
-        fixed_income_pct:h.target_fixed_income_pct, cash_pct:h.target_cash_pct});
-      if (fields) return { at:endOfSentence(s), id:row_id, fields:fields.map(key => "household.target_" + key) };
+      const fields = h.household_id === row_id ? householdFacts(s, h) : undefined;
+      if (fields) return { at:endOfSentence(s), id:row_id, fields };
       return;
     }
     if (claims.length === 2) return accountCounts(s, claims, record, row_id, custodians);
@@ -321,7 +344,7 @@ export function citeReviewProse(text: string, record: Row, id: string, context: 
 }
 
 const notes = z.array(z.object({
-  row_id: z.string().regex(/^note_[\w-]+$/), doc_id: z.string(), kind: z.literal("meeting_note"),
+  row_id: z.string().regex(/^(?:note|email)_[\w-]+$/), doc_id: z.string(), kind: z.enum(["meeting_note", "email"]),
   household_name: z.string().min(1), household_id: z.string().regex(/^hh_[\w-]+$/), snippet: z.string(),
   date: z.iso.date().optional(), title: z.string().optional(),
 })).min(1);
@@ -332,12 +355,16 @@ export function citeExpectedProceeds(text: string, rows: unknown[], client: stri
   if (!parsed.success || parsed.data.some(r => r.household_name !== client || r.doc_id !== r.row_id) ||
       new Set(parsed.data.map(r => r.household_id)).size !== 1 ||
       new Set(parsed.data.map(r => r.row_id)).size !== rows.length) return text;
-  const mentions = parsed.data.flatMap((row, i) => [...row.snippet.matchAll(/\bexpecting \$([\d,]+(?:\.\d\d)?) (?:in )?net proceeds\b/gi)]
+  const mentions = parsed.data.flatMap((row, i) => row.kind === "email" ? [] : [...row.snippet.matchAll(/\bexpecting \$([\d,]+(?:\.\d\d)?) (?:in )?net proceeds\b/gi)]
     .map(m => ({ row, field: "." + i + ".snippet", amount: scalarNumber(m[1]) })));
   if (mentions.length !== 1) return text;
   const { row, field, amount } = mentions[0]!;
   const conflict = /\b(?:not|never|no longer|cancelled|canceled|revised|disputed|received|already paid)\b/i;
   if (amount === null || conflict.test(row.snippet)) return text;
+  // A related email must agree, and a posted amount is no longer an expectation.
+  if (parsed.data.some(r => r.kind === "email" && /\$/.test(r.snippet) && (conflict.test(r.snippet) ||
+      [...r.snippet.matchAll(/\$([\d,]+(?:\.\d\d)?)/g)].some(m => scalarNumber(m[1]) !== amount)))) return text;
+  if ([...context.evidence].some(([id, values]) => /^(?:txn|computed_activity)_/.test(id) && values.has(amount))) return text;
   const clientParts = client.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
   // First pass: if a multi-sentence bullet cites [row.row_id] at the end of the
   // same line and opens with this note's date and title, cite sentence 1 inline.
