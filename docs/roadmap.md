@@ -1,6 +1,6 @@
 # Advisor evaluation roadmap
 
-**The latest live baseline, on scorer 35, passed 27 of 32 questions and failed the gate.** Mean grounding was 91.96% against a 95% minimum. The judge rejected one review that omitted household AUM. The earlier run on the same scorer passed the gate with 28 strict passes and 98.34% grounding. [Scorer 36 verified all 207 measured figures in offline replay](financial-reliability.md#scorer-36). The renderer also supplied the missing AUM in a scripted check. A fresh baseline is needed to evaluate new answers and judge decisions.
+**The latest live baseline, on scorer 36, passed the gate with 27 of 32 strict passes.** Mean grounding was 97.45% against a 95% minimum. All 32 safety checks and citation audits passed. [Scorer 37 verified all 203 measured figures in offline replay](financial-reliability.md#scorer-37). It corrected the answer text for one review. A fresh baseline is needed to evaluate newly generated answers and judge decisions.
 
 The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
 

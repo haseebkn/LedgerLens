@@ -38,6 +38,69 @@ function turn(overrides:object={}) {
 }
 
 describe("a full portfolio review", () => {
+  it("retains only an explicit, independently verified correction of a reversed split",()=>{
+    const {state,id,claims}=turn();
+    const wrong="The household holds two active accounts with Lake Trust and one with Bay Clearing ["+id+"]";
+    const line=wrong+" — wait, correcting: one account with Lake Trust and two with Bay Clearing ["+id+"].";
+    const fix=(s:string,q=question)=>state.repairMissingCitations(s,q);
+    expect(claims(line).some(c=>c.status==="unsupported")).toBe(true);
+    const corrected=fix(line);
+    expect(corrected).toBe("The household holds one active account with Lake Trust ["+id+"]. "+
+      "The household holds two active accounts with Bay Clearing ["+id+"].");
+    expect(claims(corrected).map(c=>[c.status,c.value,c.field])).toEqual([
+      ["verified",1,"custodians.0.account_count"],["verified",2,"custodians.1.account_count"]]);
+    expect(fix(corrected)).toBe(corrected);
+    for (const bad of [wrong+".",line.replace("correcting:","maybe:"),line.replace("one account","two accounts"),
+      line.replace("and two with","and three with"),line.replaceAll("Bay Clearing","Lake Trust"),
+      line.replaceAll("Lake Trust","Other Trust"),line.replace("["+id+"]","[computed_review_other]"),
+      line.replace("The household","Another household"),line+"\n"+line,"~~~\n"+line+"\n~~~"]) expect(fix(bad)).toBe(bad);
+    expect(fix(line,"Prepare a portfolio review for Jo Lane.")).toBe(line);
+    expect(fix(line,"Prepare the prior portfolio review for Ari Park.")).toBe(line);
+    for(const change of [{accounts_truncated:true},{has_more:true},{total_aum:1010},
+      {accounts:portfolio.accounts.map((a,i)=>i===1 ? {...a,custodian:"Lake Trust"} : a)}]){
+      const alternate=turn(change),s=line.replaceAll(id,alternate.id);
+      expect(alternate.state.repairMissingCitations(s,question)).toBe(s);
+    }
+    state.observe("prepare_portfolio_review","");
+    expect(fix(line)).toBe(line);
+  });
+
+  it("binds a profile task count to its complete current list, including both cited due dates",()=>{
+    const tasks=portfolio.open_tasks.map((t,i)=>({...t,status:"open",due_date:i?"2026-12-12":"2026-12-07"}));
+    const record={row_id:"hh_park",household:{household_id:"hh_park"},accounts:[],open_tasks:tasks};
+    const line="Open tasks: there are two open tasks — update the address, due 2026-12-07 [task_address], "+
+      "and prepare the review, due 2026-12-12 [task_review].";
+    const evidence=extractEvidence(JSON.stringify(record));
+    const status=(s=line,e=evidence)=>verifyFinancialClaims(s,e)[0]?.status;
+    expect(verifyFinancialClaims(line,evidence)[0]).toMatchObject({status:"verified",method:"count_rows",sourceIds:["task_address","task_review"]});
+    for(const bad of [line.replace("two","three"),line.replace("task_address","task_review"),line.replace("12-07","12-12"),
+      line.replace("task_review","prop_review"),line.replace("task_review","task_else")]) expect(status(bad),bad).not.toBe("verified");
+    for(const change of [{open_tasks_truncated:true},{has_more:true},{error:true},{open_task_count:3},
+      {open_tasks:[...tasks,{row_id:"task_third",task_id:"task_third",status:"open"}]},
+      ...[{status:"closed"},{household_id:"hh_other"},{row_id:"task_else"}].map(a=>({open_tasks:[{...tasks[0],...a},tasks[1]]}))])
+      expect(status(line,extractEvidence(JSON.stringify({...record,...change})))).not.toBe("verified");
+    extractEvidence(JSON.stringify({...tasks[0],household_id:"hh_park"}),evidence);
+    expect(status()).not.toBe("verified");
+  });
+
+  it("checks a separate next-review citation and the deadline of every open task",()=>{
+    const open_tasks=portfolio.open_tasks.map((t,i)=>({...t,due_date:i?"2026-12-12":"2026-12-07"}));
+    const date="2026-12-14";
+    const {id,claims}=turn({open_tasks,next_review_date:date});
+    const line="Two open tasks already exist on this household: update the address [task_address] and prepare the "+
+      "review [task_review], both due before the "+date+" next review date ["+id+"].";
+    expect(claims(line)[0]).toMatchObject({status:"verified",sourceIds:["task_address","task_review"]});
+    for (const bad of [line.replace(date,"2026-12-15"),line.replace(id,"computed_review_other"),line.replace("task_review","prop_new"),
+      line.replace("task_address","task_review"),line.replace("Two","Three")]) expect(claims(bad)[0]?.status,bad).not.toBe("verified");
+    expect(claims(line.replace(" ["+id+"]",""))[0]?.status).not.toBe("verified");
+    const invalid=turn({open_tasks,next_review_date:"2026-12-32"});
+    expect(invalid.claims(line.replace(date,"2026-12-32").replace(id,invalid.id))[0]?.status).not.toBe("verified");
+    for (const due_date of [date,"2026-12-15","2026-02-30",undefined]){
+      const changed=turn({open_tasks:[{...open_tasks[0],due_date},open_tasks[1]],next_review_date:date});
+      expect(changed.claims(line.replace(id,changed.id))[0]?.status).not.toBe("verified");
+    }
+  });
+
   it("adds a single verified account sum even without cash flows, only in a complete current review",()=>{
     const {id,state,directive,expand,claims}=turn({cash_flows_12m:null});
     const line="Total household AUM is $1,000.00 ["+id+"].";

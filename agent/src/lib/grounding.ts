@@ -136,6 +136,8 @@ const documentContext = new WeakMap<Fact,{snippet:string; period?:string; receiv
 // deliberately absent from sourceFacts and can never support a claim.
 const unprovedCells = new WeakMap<Set<number>, number[]>();
 const factsBySource = new WeakMap<Set<number>, { facts: Fact[]; scope: Scope }>();
+// A refreshed task row must not complete an earlier household's list.
+const openTaskLists = new WeakMap<Set<number>,Map<string,Set<number>>>();
 
 // The market comparison is keyed to the exact verified review. When that
 // source is superseded its numeric index and these operands expire together.
@@ -150,7 +152,6 @@ const reviewContext = new WeakMap<Set<number>, {
   riskProfile?: string;
   custodians?: Set<string>;
   accounts?: ReadonlyMap<string,{custodian:string; type?:string}>;
-  openTasks?: Set<string>;
   lastReview?: string;
   nextReview?: string;
   household?: string;
@@ -649,16 +650,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
                 type:typeof account.account_type==="string" ? account.account_type.toLowerCase() : undefined});
           }
         }
-        const tasks = row.open_tasks;
-        let openTasks:Set<string>|undefined;
-        if (!incomplete && !row.open_tasks_truncated && Array.isArray(tasks) && tasks.every(t =>
-            t && typeof t.task_id==="string" && /^task_[\w-]+$/.test(t.task_id) && t.task_id===t.row_id &&
-            (t.status===undefined || t.status==="open") && (t.household_id===undefined || t.household_id===row.household_id))) {
-          const ids = new Set<string>(tasks.map(t=>t.task_id));
-          if (ids.size===tasks.length) openTasks=ids;
-        }
         reviewContext.set(source, {
-          openTasks,
           riskProfile:typeof row.risk_profile==="string" ? row.risk_profile.toLowerCase() : undefined,
           accounts:accounts.size===cents.size ? accounts : undefined,
           cents, custodians:complete ? custodians : undefined,
@@ -689,6 +681,24 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
     return valid;
   }
   visit(parsed, "", {});
+  if (root && typeof owner==="string" && /^hh_[\w-]+$/.test(owner) && Array.isArray(root.open_tasks) &&
+      !root.open_tasks_truncated && !root.error && !root.truncated && !root.partial_result && !root.has_more &&
+      !root.portfolio_projection && root.status!=="ambiguous") {
+    const profile=root.row_id===owner && (root.household as {household_id?:unknown})?.household_id===owner;
+    const source=evidence.get(reviewUpdate ? String(root.result_id) : owner);
+    const tasks=root.open_tasks;
+    if (source && (reviewUpdate ? reviewContext.get(source)?.household===owner : profile) &&
+        [root.open_task_count,root.open_tasks_count].every(n=>n===undefined || n===tasks.length)) {
+      const rows=new Map<string,Set<number>>();
+      for (const task of tasks) {
+        const id=task?.task_id, row=evidence.get(id);
+        if (row && typeof id==="string" && /^task_[\w-]+$/.test(id) && id===task.row_id &&
+            (task.status==="open" || (reviewUpdate && task.status===undefined)) &&
+            (task.household_id===undefined || task.household_id===owner) && !task.error) rows.set(id,row);
+      }
+      if (rows.size===tasks.length) openTaskLists.set(source,rows);
+    }
+  }
   // A limited meeting history still provides direct evidence about an
   // individual preview. Keep both source identities so refreshes invalidate it.
   if (call?.name==="get_client_profile" && root && typeof owner==="string" && /^hh_[\w-]+$/.test(owner) &&
@@ -1318,30 +1328,47 @@ function groupedAccounts(sentence:string, figures:Token[], evidence:Evidence) {
     return {id, clauses:sentence.replaceAll(" + "," ; ")};
 }
 
+function calendarDate(value?:string):value is string {
+  return !!value && /^\d{4}-\d\d-\d\d$/.test(value) && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString().slice(0,10)===value;
+}
+
 // A count introducing an inline list belongs to the full set of tasks.
-// Require the current review's complete open set and its individual rows.
+// Require a current profile or review and all its individual task rows.
 function countedTasks(sentence:string, token:Token, evidence:Evidence) {
-  if (token.unit!=="task") return;
-  const intro = /^(?:\*\*Open tasks:\*\* )?(?:(?:There (?:are|is) )?\w+ open tasks? (?:for|on) this household: |(?:(?:she|he) has |they have )?\w+ open tasks? (?:(?:are|is) )?(?:already )?on file(?:: | [—–-] ))/i.exec(sentence);
-  if (!intro || token.index>=intro[0].length) return;
-  const list = sentence.slice(intro[0].length).split(/ [—–] /,1)[0]!;
+  if (token.unit!=="task" || !/\bopen tasks?$/i.test(token.figure)) return;
+  const subject=sentence.slice(0,token.index).replace(/^(?:\*\*)?Open tasks:(?:\*\*)? /i,"");
+  if (!/^(?:there (?:is|are) |(?:she|he) has |they have )?$/i.test(subject)) return;
+  const end=token.index+token.figure.length;
+  const separator=/^(?: (?:(?:already )?exists? )?(?:for|on) this household: | [—–-] | (?:(?:are|is) )?(?:already )?on file(?:: | [—–-] ))/i.exec(sentence.slice(end));
+  if (!separator) return;
+  const body = sentence.slice(end+separator[0].length).split(/ [—–] /,1)[0]!;
+  const deadline = /, (?:both|all) due before the (\d{4}-\d\d-\d\d) next review date \[(computed_review_\w+)\]\.?$/i.exec(body);
+  const list = body.slice(0,deadline?.index);
   const entries = [...list.matchAll(/\[(task_[\w-]+)\]/g)];
   const ids = entries.map(m=>m[1]!);
-  if (!ids.length || extractCitations(list).length!==ids.length || new Set(ids).size!==ids.length)
+  if (!ids.length || extractCitations(list).length!==ids.length || new Set(ids).size!==ids.length ||
+      !/\[task_[\w-]+\]\.?$/.test(list) ||
+      (deadline && (!calendarDate(deadline[1]) || (/^, both/i.test(deadline[0]) && ids.length!==2))))
     return {ids,sentence:undefined};
-  const reviews = [...evidence.values()].map(value=>reviewContext.get(value)).filter(r =>
-    r?.openTasks?.size===ids.length && ids.every(id=>r.openTasks!.has(id)));
-  const owner = reviews[0]?.household;
-  const complete = reviews.length===1 && owner && ids.every((id,i)=>{
+  const lists = [...evidence.values()].filter(source=>{
+    const tasks=openTaskLists.get(source);
+    return tasks?.size===ids.length && ids.every(id=>tasks.has(id) && tasks.get(id)===evidence.get(id)) &&
+      (!deadline || (source===evidence.get(deadline[2]!) && reviewContext.get(source)?.nextReview===deadline[1]));
+  });
+  const owner=lists[0] && factsBySource.get(lists[0])?.scope.household;
+  const complete = lists.length===1 && owner && ids.every((id,i)=>{
     const source = evidence.get(id);
     const row = source && recordDetails.get(source);
     const previous=entries[i-1];
     const detail=list.slice(previous ? previous.index+previous[0].length : 0,entries[i]!.index);
     const dates=detail.match(/\b\d{4}-\d\d-\d\d\b/g) ?? [];
     return source && row?.status==="open" && !row.incomplete && factsBySource.get(source)?.scope.household===owner &&
-      (!dates.length || (dates.length===1 && dates[0]===row.dueDate && /\bdue (?:on )?\d{4}-\d\d-\d\d\s*$/i.test(detail)));
+      (!deadline || (calendarDate(row.dueDate) && row.dueDate<deadline[1]!)) &&
+      (!dates.length || (dates.length===1 && calendarDate(row.dueDate) && dates[0]===row.dueDate &&
+        /\bdue (?:on )?\d{4}-\d\d-\d\d\s*$/i.test(detail)));
   });
-  return {ids,sentence:complete ? intro[0] : undefined};
+  return {ids,sentence:complete ? sentence.slice(0,end) : undefined};
 }
 
 // Separate individually cited transactions without changing offsets or
@@ -1471,8 +1498,8 @@ function localContext(sentence: string, token: Token): { left: string; right: st
     // "Fixed income is overweight at 34.16% versus a 15% target" states the
     // actual weight alongside the drift direction; "overweight by 19%" stays rejected.
     const actualAt = /\b(equity|fixed[ -]income|cash) (?:is |are )?(?:(?:significantly|slightly|well|modestly) )?(overweight|underweight|(?:above|below|close to) (?:the )?target)\s+at\s*$/i.exec(left);
-    if (actualAt && token.kind==="percentage" && !right.trim() &&
-        /^\s*(?:vs\.?|versus|against)\s+(?:an?\s+|the\s+)?\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter)) {
+    if (actualAt && token.kind==="percentage" && /^\s*(?:actual\s*)?$/i.test(right) &&
+        /^\s*(?:actual\s+)?(?:vs\.?|versus|against)\s+(?:an?\s+|the\s+)?\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter)) {
       const label = actualAt[2]!;
       const direction = /^(?:under|below)/i.test(label) ? -1 : /^(?:over|above)/i.test(label) ? 1 : 0;
       return {left:left.slice(0,actualAt.index)+actualAt[1]+" actual ",right,direction};
@@ -2003,7 +2030,7 @@ type ActivityRole = {
   accountType?: string; multiAccounts?: string[]; skipCalc?: boolean;
 };
 
-function monthlyActivity(sentence:string, figures:Token[], ids:string[], evidence:Evidence, preceding:string): ActivityRole[] | undefined {
+function monthlyActivity(sentence:string, figures:Token[], ids:string[], evidence:Evidence, preceding:string): (ActivityRole | undefined)[] | undefined {
   if (figures.length < 2 || figures.some(t => t.kind !== "amount") || sentence.includes("#")) return;
   const text = sentence.replace(CURRENCY_PATTERN,"#").replace(/\*/g,"").trim().replace(/^[-+]\s+/,"")
     .replace(/^(?:confirmed|verified)(?:\s+(?:via|against|in))?\s+(?:the\s+)?(?:transaction\s+)?ledger:\s*/i,"");
@@ -2100,6 +2127,22 @@ function monthlyActivity(sentence:string, figures:Token[], ids:string[], evidenc
 function monthlyChange(sentence:string, figures:Token[], ids:string[], claims:FinancialClaim[], recent:string[]) {
   if (figures.length !== 1 || figures[0]!.kind !== "amount" || sentence.includes("#")) return;
   const text = sentence.replace(CURRENCY_PATTERN,"#").replace(/\*/g,"").trim();
+  // A comparison can follow a single sentence giving both monthly net
+  // flows. Require the stated direction, month order and source order to
+  // agree before compareFlows checks the two ledgers and the difference.
+  const relative = /^(?:that['’]s|this is|that is) (?:an? )?(increase|decrease) of # month[- ]over[- ]month \(([a-z]+(?: (?:19|20)\d\d)?) (higher|lower) than ([a-z]+(?: (?:19|20)\d\d)?)\) \[(computed_activity_[\w-]+)\]\s*\[(computed_activity_[\w-]+)\]\.?$/i.exec(text);
+  if (relative) {
+    const [,change,current,direction,previous,first,second]=relative;
+    const ordered=[first!,second!], months=[current!,previous!];
+    const prior=claims.slice(-2), last=recent.at(-1);
+    const valid=!!last && prior.length===2 && !figures[0]!.conflict && first!==second &&
+      (/^increase$/i.test(change!)===/^higher$/i.test(direction!)) && months.every(m=>MONTH.test(m)) &&
+      NET_FLOW.test(last) && [...financialFigures(last)].length===2 &&
+      prior.every((c,i)=>c.sentence===last && c.status==="verified" && c.method==="sum" &&
+        c.field==="totals.net_flows" && c.sourceIds.length===1 && c.sourceIds[0]===ordered[i] &&
+        ids.includes(ordered[i]!));
+    return {valid,ids:ordered,months,direction:direction!,inflow:false};
+  }
   const difference = /^(?:the )?difference (?:is|was) (?:an? )?(increase|decrease) of #(.*)$/i.exec(text);
   if (difference && ids.some(id => id.startsWith("computed_activity_"))) {
     // "The difference" does not name a measure. Inherit net flow only from

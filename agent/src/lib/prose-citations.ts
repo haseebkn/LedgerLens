@@ -371,6 +371,43 @@ function citeReviewWeightedReturn(text: string, record: Row, id: string, calcula
   return candidate;
 }
 
+// Drop the explicitly retracted split, keeping only the verified correction.
+// Both clauses must refer to the same two institutions and review. Never
+// infer a correction from a disagreement between prose and account rows.
+export function resolveCustodianCorrection(text:string, record:Row, id:string, context:CitationContext) {
+  const {accounts,custodians}=record;
+  if (!/\bcorrect(?:ing|ion):/i.test(text) || /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) ||
+      !currentHousehold(text,record,context.question) || !Array.isArray(accounts) ||
+      !Array.isArray(custodians) || custodians.length!==2 ||
+      !reviewMarketValues(record) || !sameCustodians(accounts,custodians)) return text;
+  const pattern=/^The household (?:holds|has) (.{1,200}?) \[(computed_review_\w+)\] [—–-] (?:wait, )?correct(?:ing|ion): (.{1,200}?) \[(computed_review_\w+)\]\.(?=\s|$)/gim;
+  const matches=[...text.matchAll(pattern)];
+  if (matches.length!==1) return text;
+  const [original,retracted,oldId,revision,newId]=matches[0]!;
+  if (oldId!==id || newId!==id) return text;
+  const split=/^(\w+) (?:active )?accounts? (?:with|at) ([^$%[\]]+?) and (\w+) (?:with|at) ([^$%[\]]+)$/i;
+  const old=split.exec(retracted!), updated=split.exec(revision!);
+  if (!old || !updated || old[2]!==updated[2] || old[4]!==updated[4] ||
+      old[1]!==updated[3] || old[3]!==updated[1]) return text;
+  const [,first,a,second,b]=updated;
+  if (first===second || a===b || !custodians.includes(a) || !custodians.includes(b)) return text;
+  const line=(count:string,name:string)=>"The household holds "+count+" active account"+
+    (/^(?:one|1)$/i.test(count) ? "" : "s")+" with "+name+" ["+id+"].";
+  const corrected=[line(first!,a!),line(second!,b!)];
+  const candidate=text.replace(original,()=>corrected.join(" "));
+  const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+  const before=check(text), after=check(candidate);
+  const previous=before.filter(c=>c.sentence===original);
+  const counts=after.filter(c=>corrected.includes(c.sentence));
+  if (!previous.some(c=>c.unit==="account" && c.status==="unsupported") ||
+      counts.length!==2 || new Set(counts.map(c=>c.field)).size!==2 ||
+      !counts.every((c,i)=>c.sentence===corrected[i] && c.status==="verified" && c.method==="sum" &&
+        /^custodians\.\d+\.account_count$/.test(c.field ?? "") && c.sourceIds.length===1 && c.sourceIds[0]===id &&
+        c.value===accounts.filter(row=>row.custodian===(i===0 ? a : b)).length)) return text;
+  return isDeepStrictEqual(before.filter(c=>c.sentence!==original),after.filter(c=>!corrected.includes(c.sentence)))
+    ? candidate : text;
+}
+
 export function citeReviewProse(text: string, record: Row, id: string, context: CitationContext) {
   if (!/\b(?:pp drift|holdings table|cash balance|active accounts across|household snapshot|weighted ytd return)\b/i.test(text) || !currentHousehold(text, record, context.question)) return text;
   const calculated = recalculatePortfolio(record, currencyOf(record));
@@ -483,7 +520,7 @@ export function citeExpectedProceeds(text: string, rows: unknown[], client: stri
 // the verified ledger ID beside the note citation. Never add without full ledger proof.
 export function citeVerifiedNoteActivity(text: string, record: Row, id: string, context: CitationContext) {
   if (/^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) || typeof id !== "string" || !/^computed_activity_\w+$/.test(id) ||
-      record.partial_result || record.transactions_truncated || !activityMonth(record) ||
+      record.error || record.truncated || record.has_more || record.partial_result || record.transactions_truncated || !activityMonth(record) ||
       typeof record.household_id !== "string" || !/^hh_[\w-]+$/.test(record.household_id) ||
       [...text.matchAll(/\bhh_[\w-]+/g)].some(m => m[0] !== record.household_id)) return text;
   const before = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
@@ -495,6 +532,21 @@ export function citeVerifiedNoteActivity(text: string, record: Row, id: string, 
     while (before[i]?.sentence === sentence) i++;
     if (sentence.startsWith("|")) continue;
     const claims = before.slice(start, i);
+    // The individual transaction citations cannot stand in for the monthly
+    // total. Insert the statement ID at the total only if the two posting
+    // proofs survive unchanged and the complete statement verifies the sum.
+    const head=claims[0]!;
+    if (claims.length===3 && head.reason==="uncited" && head.kind==="amount" && currentHousehold(text,record,context.question) &&
+        /^(?:her|his|their) [a-z]+(?: \d{4})? [\w-]+\/[\w-]+ contributions totall?ed /i.test(sentence) &&
+        claims.slice(1).every(c=>c.status==="verified" && c.sourceIds.length===1 && c.sourceIds[0]!.startsWith("txn_"))) {
+      const pos=text.indexOf(sentence,offset);
+      if (pos<0 || pos!==text.lastIndexOf(sentence)) continue;
+      const end=pos+sentence.indexOf(head.figure)+head.figure.length;
+      candidate+=text.slice(offset,end)+" ["+id+"]";
+      offset=end;
+      targets.add(start);
+      continue;
+    }
     const failing = claims.flatMap((c, k) =>
       c.status !== "verified" && c.kind === "amount" && c.citedIds.length > 0 &&
       c.citedIds.every(cid => /^(?:note|email)_/.test(cid)) &&

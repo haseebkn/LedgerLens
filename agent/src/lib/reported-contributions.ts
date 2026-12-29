@@ -70,6 +70,33 @@ export function completeMovements(facts: Fact[]) {
       (f.field !== "totals.withdrawal_count" || f.value === rows.length - contributions));
 }
 
+// A ledger recap can cite each deposit inside parentheses. Those receipts
+// identify the postings, but only the complete activity can prove the total.
+const deposits = /^(?:her|his|their) ([a-z]+)(?: (\d{4}))? ([\w-]+)\/([\w-]+) contributions totall?ed #(?: \[(computed_activity_[\w-]+)\])? \(# ([\w-]+) \[(txn_[\w-]+)\] \+ # ([\w-]+) \[(txn_[\w-]+)\]\), (?:confirmed|verified) (?:against|in|by) the ledger\.?$/i;
+function depositBreakdown(match:RegExpExecArray, figures:Amount[], factsFor:(id:string)=>Fact[]) {
+  const [,month,year,first,second,id,typeA,idA,typeB,idB]=match;
+  const accounts=[first!,second!].map(s=>s.toLowerCase());
+  const label=month+(year ? " "+year : "")+" contributions";
+  const parts=[{id:idA!,type:typeA!.toLowerCase()},{id:idB!,type:typeB!.toLowerCase()}];
+  const rows=parts.map(p=>factsFor(p.id).find(f=>f.transactionType==="contribution" &&
+    f.movementGroup?.datedRows && !f.incomplete && f.scope.accountType===p.type));
+  const valid=idA!==idB && accounts[0]!==accounts[1] && parts[0]!.type!==parts[1]!.type &&
+    rows[0]?.movementGroup===rows[1]?.movementGroup &&
+    (!rows[0]?.scope.account || rows[0].scope.account!==rows[1]?.scope.account) &&
+    rows.every((f,i)=>!!f && accounts.includes(parts[i]!.type) && f.value>0 && matches(figures[i+1]!,f) &&
+      f.period?.month.toLowerCase()===month!.toLowerCase() && (!year || f.period.year===year));
+  const facts=id ? factsFor(id) : [];
+  const total=facts.find(f=>f.field==="totals.contributions" && !f.incomplete);
+  const complete=valid && !!total && matches(figures[0]!,total) && completeMovements(facts) &&
+    facts.filter(f=>f.transactionType==="contribution").length===parts.length &&
+    rows.every(f=>!!f && facts.includes(f));
+  return [
+    id ? {id,field:"totals.contributions",valid:complete,left:label,right:"",multiAccounts:accounts,skipCalc:true} : undefined,
+    ...parts.map((p,i)=>({id:p.id,field:rows[i]?.field ?? "",accountType:p.type,valid,
+      left:label,right:"",skipCalc:true})),
+  ];
+}
+
 // A recap cites each leg individually. A split with one trailing activity
 // citation must identify both legs inside that same monthly statement.
 export function reportedContributions(
@@ -77,6 +104,8 @@ export function reportedContributions(
 ) {
   if (figures.length !== 3 && figures.length !== 4) return;
   const recap = figures.length === 4;
+  const itemized = !recap && deposits.exec(text);
+  if (itemized) return depositBreakdown(itemized,figures,factsFor);
   const netRecap = recap && netPattern.exec(text)?.groups;
   const report = netRecap || (recap ? recapPattern : splitPattern).exec(text)?.groups;
   if (!report?.id) return;

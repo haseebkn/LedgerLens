@@ -712,6 +712,32 @@ describe("offline portfolio rendering through the stream and saved thread", () =
     const ordinary="The portfolio is ready.\nPortfolio facts are listed here.\nPortfolio tables are ready.\nMissing fact about dividends.\nPortfolio tables unavailable. Request a fresh review for a single household.";
     expect((await deliver(ordinary)).answer).toEqual(ordinary);
   });
+  it("keeps a retracted account split out of the streaming preview and validates the final two counts",async()=>{
+    const {result_id:original,...payload}=JSON.parse(reviewExample().content);
+    payload.household_name="Ari Park";
+    payload.custodians=["Lake Trust","Bay Clearing"];
+    payload.accounts=payload.custodians.concat("Bay Clearing").map((custodian:string,i:number)=>({
+      custodian,account_id:"acct_"+i,market_value:[300,300,400][i],as_of_date:"2026-11-30",
+    }));
+    const source=createResultId("review",payload);
+    const wrong="The household holds two active accounts with Lake Trust and one with Bay Clearing ["+source+"]";
+    const revision=wrong+" — wait, correcting: one account with Lake Trust and two with Bay Clearing ["+source+"].";
+    const answer=reviewExample().line.replace(original,source)+"\n\n"+revision+"\nThe household has a meeting.";
+    const preview=new ReviewStream();
+    const visible=[...answer].map(c=>preview.push(c)).join("")+preview.finishLine();
+    expect(visible.trim()).toBe("The household has a meeting.");
+    configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[answer]})],JSON.stringify({result_id:source,...payload}));
+    const events:AgentStreamEvent[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await(const event of runAgentTurn({history:[],advisorContext,userMessage:"Prepare a portfolio review for Ari Park."})) events.push(event);
+    expect(events.flatMap(e=>e.type==="text_delta"?[e.text]:[]).join("")).not.toContain(wrong);
+    const final=events.find(e=>e.type==="text_correction");
+    expect(final?.text).toContain("one active account with Lake Trust ["+source+"].");
+    expect(final?.text).toContain("two active accounts with Bay Clearing ["+source+"].");
+    expect(final?.text).not.toContain("correcting:");
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
+
   it("withholds directives even when split across SDK chunks",()=>{
     const stream=new ReviewStream();
     const chunks="Hello.\n  - "+line+"\r\nMissing fact activity \nPortfolio fact cash.value for hh_sierra ["+id+"]\nEnd.";

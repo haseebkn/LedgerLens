@@ -49,6 +49,27 @@ describe("monthly cash flow statements", () => {
 });
 
 describe("month-over-month changes", () => {
+  it("inherits the measure from two verified monthly net flows in the immediately preceding comparison",()=>{
+    const prior="Ari Park's net cash flow for May 2026 was $900 [computed_activity_may], compared to $500 in April 2026 [computed_activity_apr]. ";
+    const line="That's an increase of $400 month-over-month (May higher than April) [computed_activity_may][computed_activity_apr].";
+    const answer=prior+line;
+    expect(verify(answer).at(-1)).toMatchObject({status:"verified",method:"difference",
+      sourceIds:[may.result_id,april.result_id],field:"totals.net_flows"});
+    const falling={...may,transactions:[{...may.transactions[0],amount:100},may.transactions[1]],totals:{contributions:350,withdrawals:0}};
+    const lower=answer.replace("$900","$350").replace("increase","decrease").replace("$400","$150").replace("higher","lower");
+    expect(verify(lower,ledger(falling)).at(-1)?.status).toBe("verified");
+    for (const bad of [line,prior+"Now consider the fees. "+line,answer.replace("net cash flow","contributions"),
+      answer.replace("$500","$600"),answer.replace("higher","lower"),answer.replace("increase","decrease"),
+      answer.replace("May higher","April higher"),answer.replace("than April","than June"),
+      answer.replace("$400","-$400"),answer.replace("$400","$399"),answer.replace("$400","USD $400"),
+      answer.replace("[computed_activity_may][computed_activity_apr]","[computed_activity_apr][computed_activity_may]"),
+      answer.replace("][computed_activity_apr]","][computed_activity_may]")])
+      expect(verify(bad).at(-1)?.status,bad).not.toBe("verified");
+    for (const current of [{...may,transactions_truncated:true},{...may,household_id:"hh_other"},
+      {...may,transactions:[may.transactions[0]]},{...may,transactions:may.transactions.map(t=>({...t,txn_date:"2026-04-10"}))}])
+      expect(verify(answer,ledger(current)).at(-1)?.status).not.toBe("verified");
+  });
+
   const change = "That's a $400 increase in net inflows month-over-month, comparing [computed_activity_may] to [computed_activity_apr].";
   const amounts = "- May 2026 net flow: $900 [computed_activity_may]\n- April 2026 net flow: $500 [computed_activity_apr]\n\n";
   const difference = "The difference is an increase of $400 (May minus April), comparing [computed_activity_may] and [computed_activity_apr].";

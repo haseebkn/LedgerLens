@@ -20,6 +20,16 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("keeps a weight labelled actual separate from its direction, target and percentage point gap",()=>{
+    const line="Fixed income is overweight at 33% actual versus 30% target (+3 pp), and cash is overweight at 26% actual versus 15% target (+11 pp)";
+    expect(check(line).map(c=>c.field)).toEqual(["allocation.actual.fixed_income_pct","allocation.target.fixed_income_pct",
+      "allocation.drift_pct.fixed_income","allocation.actual.cash_pct","allocation.target.cash_pct","allocation.drift_pct.cash"]);
+    for (const bad of [line.replace("overweight","underweight"),line.replace("at 33%","by 33%"),
+      line.replace("33% actual","30% actual"),line.replace("30% target","33% target"),line.replace("26% actual","33% actual"),
+      line.replace("+11 pp","-11 pp"),line.replace("Fixed income","Cash"),line.replace("33% actual","33 pp actual")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
   it("checks each direction before separating the overview from the signed gaps",()=>{
     const data={...review,risk_profile:"balanced"};
     const line="Their actual equity allocation sits well below the balanced target, with fixed income and cash both overweight relative to target — "+

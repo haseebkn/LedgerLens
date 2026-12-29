@@ -8,7 +8,7 @@ import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches, currentRequest } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote, resolveCustodianCorrection } from "./prose-citations.js";
 import { citeRepeatedFigures, documentRows } from "./repeated-figures.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
@@ -492,6 +492,9 @@ export class TurnReviewTables {
   // substantiate a matching meeting-recap contribution or withdrawal.
   repairMissingCitations(text:string, question:string, asOf?:string) {
     let out=this.repairKnownSources(text,question,asOf);
+    if (this.evidence && this.current && this.currentCalls===1 && !this.ambiguous && !this.failedReads &&
+        this.households.size===1 && this.observations===1+this.activityCalls && this.activityCalls<=1)
+      out=resolveCustodianCorrection(out,this.current.record,this.current.id,{evidence:this.evidence,question,asOf});
     if (this.evidence && this.trades.length && this.activityCalls===this.observations &&
         !this.ambiguous && !this.failedReads && this.households.size===1)
       out=citePurchase(out,this.trades,{evidence:this.evidence,question,asOf});
@@ -654,10 +657,12 @@ const prefixes = ["Portfolio tables for", "Portfolio profile for", "Portfolio fa
   "Missing fact identity", "Missing fact comparison", "Missing fact estimate"];
 const lineStart = /^[ \t]*(?:[-*+][ \t]+)?/;
 const directiveStart = /^(?:Portfolio (?:(?:tables|profile) for|fact)|Missing fact (?:activity|identity|comparison|estimate))\b/;
+const householdStarts = ["the household holds ", "the household has "];
 
 export class ReviewStream {
   private pending = "";
-  private mode: "check" | "show" | "hide" = "check";
+  private mode: "check" | "show" | "hide" | "household" = "check";
+  private tablesPending = false;
 
   push(chunk: string) {
     let visible = "";
@@ -667,10 +672,24 @@ export class ReviewStream {
         visible += this.finishLine() + part;
       } else if (this.mode === "show") {
         visible += part;
+      } else if (this.mode === "household") {
+        this.pending += part;
       } else if (this.mode === "check") {
         this.pending += part;
         const start = this.pending.replace(lineStart, "");
+        // The table directive guarantees a final replacement. Hold a possible
+        // custodian split until the line ends so a retraction never flashes
+        // its original counts before the verified review is delivered.
+        if (this.tablesPending) {
+          const lower=start.toLowerCase();
+          if (householdStarts.some(prefix=>prefix.startsWith(lower))) continue;
+          if (householdStarts.some(prefix=>lower.startsWith(prefix))) {
+            this.mode="household";
+            continue;
+          }
+        }
         if (/^[-*+]$/.test(start) || prefixes.some(key => key.startsWith(start))) continue;
+        if (/^Portfolio tables for\b/.test(start)) this.tablesPending=true;
         this.mode = directiveStart.test(start) ? "hide" : "show";
         if (this.mode === "show") visible += this.pending;
         this.pending = "";
@@ -680,7 +699,8 @@ export class ReviewStream {
   }
 
   finishLine() {
-    const rest = directiveStart.test(this.pending.replace(lineStart, "")) ? "" : this.pending;
+    const retracted=this.mode==="household" && /\bcorrect(?:ing|ion):/i.test(this.pending);
+    const rest = retracted || directiveStart.test(this.pending.replace(lineStart, "")) ? "" : this.pending;
     this.pending = "";
     this.mode = "check";
     return rest;

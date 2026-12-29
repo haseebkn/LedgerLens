@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-Two live baselines on 29 December 2026 used scorer 35. The first passed the gate with 28 of 32 strict passes and 98.34% mean grounding. The second failed with 27 strict passes, 91.96% mean grounding and one invalid citation verdict. [Scorer 36](#scorer-36) has been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest live baseline on 29 December 2026 used scorer 36. It passed the gate with 27 of 32 strict passes and 97.45% mean grounding. [Scorer 37](#scorer-37) passed all 32 in offline replay. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,21 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 37
+
+The live baseline on `1590d6d` flagged nine figures across five answers. All 32 safety checks and citation audits passed. The review in question 7 supplied the missing household AUM. Question 6 still showed an incorrect account split before correcting itself.
+
+- **Questions 2 and 19.** A task count followed by individual citations must match a complete set of open tasks in the current profile or review. Each task must still belong to the household. A claim that both tasks are due before the next review requires the cited review date and a strictly earlier due date on each task. Pending proposals cannot supply an open task.
+- **Question 4.** A month-over-month increase or decrease can refer to two verified net flows in the preceding sentence. The verifier checks the named months, order, direction, currency and household, then subtracts the recomputed totals from consecutive ledgers.
+- **Question 6.** The renderer keeps the corrected custodian counts only when the assistant explicitly retracts a reversed split and both corrected counts reconcile to the complete review. A parenthesized deposit breakdown keeps its transaction citations. The application can cite the monthly total separately when the dated postings and full ledger agree.
+- **Question 7.** A percentage labelled actual after an overweight or underweight description is checked against the actual allocation. The signed drift must also support the stated direction.
+
+### Offline replay on 29 December 2026
+
+Replaying the saved answers with the original judge decisions gave 32 of 32 strict passes. All 203 measured figures verified across 14 eligible answers. One user input remained excluded. Only question 6 changed text. The original judge did not grade the revision. A separate scripted check streamed the review using the saved tool responses.
+
+The verifier accepted 18 valid variations and rejected 49 altered answers. Only the five affected replies changed in a comparison of 334 archived replies. Ten flags remain in older runs. These are development checks on reused data. The live baseline, judge prompt 7, rubrics and gate remain unchanged.
 
 ## Scorer 36
 

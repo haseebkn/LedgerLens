@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
+import { createResultId } from "./result-id.js";
+import { TurnReviewTables } from "./review-tables.js";
 
 const household = { household_id: "hh_park", household_name: "Ari Park" };
 const excerpt = "Advisor: How did the transfer go?\nAri Park: Also, I put $900 across my RRSP and TFSA in May. Let's check it.";
@@ -24,6 +26,45 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
 };
 
 describe("reported contributions reconciled with itemized ledger activity", () => {
+  it("cites an uncited total only when both individually cited postings reconcile to the exact month",()=>{
+    const summary="Her May RRSP/TFSA contributions totaled $900 ($650 RRSP [txn_a] + $250 TFSA [txn_b]), confirmed against the ledger.";
+    const question="Prepare a portfolio review for Ari Park.";
+    function fixture(change:object={}){
+      const {result_id,...payload}={...ledger,...change};
+      const id=createResultId("activity",payload);
+      const raw=JSON.stringify({...payload,result_id:id});
+      const evidence=extractEvidence(raw);
+      const state=new TurnReviewTables(evidence);
+      state.observe("get_client_activity",raw);
+      return {id,state,fix:(s=summary,q=question)=>state.repairMissingCitations(s,q),verify:(s:string)=>verifyFinancialClaims(s,evidence)};
+    }
+    const f=fixture();
+    expect(f.verify(summary).map(c=>c.reason)).toEqual(["uncited","matched","matched"]);
+    const fixed=summary.replace("$900","$900 ["+f.id+"]");
+    expect(f.fix()).toBe(fixed);
+    expect(f.fix(fixed)).toBe(fixed);
+    expect(f.verify(fixed).map(c=>[c.status,c.field,c.sourceIds[0]])).toEqual([
+      ["verified","totals.contributions",f.id],["verified","transactions.2.amount","txn_a"],["verified","transactions.0.amount","txn_b"]]);
+    const swapped=summary.replace("$650 RRSP [txn_a] + $250 TFSA [txn_b]","$250 TFSA [txn_b] + $650 RRSP [txn_a]");
+    expect(f.fix(swapped)).toContain("$900 ["+f.id+"]");
+    expect(f.fix(summary,"Prepare a portfolio review for Bea Lane.")).toBe(summary);
+    for(const bad of [summary.replace("May","April"),summary.replace("May","May 2025"),
+      summary.replace("RRSP/TFSA","RRSP/RRIF"),summary.replace("RRSP/TFSA","RRSP/RRSP"),
+      summary.replace("$650 RRSP","$650 TFSA"),summary.replace("txn_a","txn_b"),summary.replace("txn_b","txn_buy"),
+      summary.replace("$900","$901"),summary.replace("$900","USD $900"),summary.replace("$650","-$650"),
+      summary.replace("$250","$251"),summary.replace("Her","Bea's")]) expect(f.fix(bad),bad).toBe(bad);
+    for (const record of [{transactions_truncated:true},{truncated:true},{partial_result:true},{has_more:true},{error:true},
+      {totals:{...ledger.totals,transaction_count:4}},
+      {transactions:ledger.transactions.map(t=>({...t,account_id:"acct_same"}))},
+      {transactions:ledger.transactions.map(t=>({...t,txn_date:"2026-04-25"}))},
+      {transactions:ledger.transactions.map(t=>({...t,txn_date:undefined}))},
+      {transactions:[...ledger.transactions,{...first,row_id:"txn_c",amount:50}],
+       totals:{...ledger.totals,contributions:950,transaction_count:4,contribution_count:3}}])
+      expect(fixture(record).fix()).toBe(summary);
+    f.state.observe("get_client_activity","");
+    expect(f.fix()).toBe(summary);
+  });
+
   it("requires a reconciled net when the reported deposits are said to make up all net flows", () => {
     const summary=header+"She mentioned contributing $900 across RRSP and TFSA in May, which the ledger confirms as "+
       "a $650 RRSP contribution [txn_a] and a $250 TFSA contribution [txn_b], totaling $900 in net flows for that window [computed_activity_may].";
