@@ -2,7 +2,9 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 35 and judge prompt 7
+## Scorer 36 and judge prompt 7
+
+[Scorer 36](financial-reliability.md#scorer-36) adds verified household AUM to full current reviews and checks cited account and task lists, allocation directions, monthly net flows and individual filtered notes. Two live runs on scorer 35 gave different gate outcomes. The latest failed on grounding and citation validity. Replaying its saved answers with the original judge decisions gave 31 of 32 strict passes. The missing AUM was checked separately through the renderer. Scorer 36 has no live result yet.
 
 [Scorer 35](financial-reliability.md#scorer-35) checks named monthly differences, split contributions, household returns and allocation comparisons. It also verifies written counts against the relevant custodian or each household in a complete search. The offline replay passed 31 of 32 questions and exposed an incorrect account count. The gate, question set and judge prompt are unchanged.
 

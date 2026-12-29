@@ -8,7 +8,7 @@ import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches, currentRequest } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote } from "./prose-citations.js";
 import { citeRepeatedFigures, documentRows } from "./repeated-figures.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
@@ -258,6 +258,17 @@ type ToolRow=Record<string,unknown>;
 const rowObject=(x:unknown):x is ToolRow=>!!x && typeof x==="object" && !Array.isArray(x);
 const householdId=(x:unknown):x is string=>typeof x==="string" && /^hh_[\w-]+$/.test(x);
 type Current={id:string;household:string;record:ToolRow};
+
+// A complete allocation table doesn't establish the account sum by itself.
+function reviewAum({record,id,household}:Current, text:string, turn?:ReturnType<typeof extractEvidence>) {
+  if (typeof record.total_aum!=="number" || !reviewMarketValues(record)) return;
+  const evidence=turn ?? extractEvidence(JSON.stringify(record));
+  const verifiedTotal=(line:string)=>verifyFinancialClaims(line,evidence).some(c=>
+    c.status==="verified" && c.field==="total_aum" && c.method==="sum" &&
+    c.sourceIds.length===1 && (c.sourceIds[0]===id || c.sourceIds[0]===household));
+  const line="Total household AUM is "+profileMoney(record.total_aum)+" ["+id+"].";
+  if (verifiedTotal(line) && !verifiedTotal(text)) return line;
+}
 
 const cashFlows = z.object({
   period_end:z.iso.date(), contributions:z.number().nonnegative(), withdrawals:z.number().nonpositive(),
@@ -538,7 +549,7 @@ export class TurnReviewTables {
     if (this.lookup) return citeHouseholdMatches(out,this.lookup.record,this.lookup.query,context);
     if (this.notes?.client) return citeExpectedProceeds(out,this.notes.rows,this.notes.client,context);
     if (this.warehouse) return citeCustodianGap(out,this.warehouse,context);
-    if (this.profile) return citeProfileFacts(out,this.profile,context);
+    if (this.profile) return citeWithheldNote(citeProfileFacts(out,this.profile,context),context);
     if (!this.current || this.households.size!==1) return out;
     const {record,id}=this.current;
     const cited=citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
@@ -593,7 +604,9 @@ export class TurnReviewTables {
         }
       } catch { /* Preserve the unavailable message for invalid tables. */ }
     }
-    return text.replace(/^.*$/gm, line => {
+    // Expand other facts first. A profile or breakdown suppresses the AUM
+    // line only when it actually produced a verified total.
+    const expanded=text.replace(/^.*$/gm, line => {
       const command = commandOf(line);
       if (!directiveStart.test(command)) return line;
       const missing = /^Missing fact (activity|estimate|identity|comparison)\b/.exec(command);
@@ -620,13 +633,17 @@ export class TurnReviewTables {
       if (!current || this.households.size !== 1 || current.household !== household || current.id !== id)
         return unavailable;
       try {
-        if (what === "tables") return rendered && !activity ? "\n"+rendered+"\n" : unavailable;
+        if (what === "tables") return rendered && !activity ? line : unavailable;
         const field = what!.slice(5);
         if (activity) return field === "contributions" || /^txn_\w+$/.test(field)
           ? contributionFact(current.record,field) : unavailable;
         return reviewFact(current.record,field);
       } catch { return unavailable; }
     });
+    if (!rendered || !review) return expanded;
+    const aum=full && reviewAum(review,expanded,this.evidence);
+    const block="\n"+(aum ? aum+"\n\n" : "")+rendered+"\n";
+    return expanded.replace(/^.*$/gm,line=>commandOf(line)===tables[0] ? block : line);
   }
 }
 

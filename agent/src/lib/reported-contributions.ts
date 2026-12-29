@@ -22,14 +22,20 @@ const matches = (figure: Amount, fact: Fact) => !figure.conflict && figure.value
 
 const lead = "^(?:she|he|they) (?:also )?(?:mentioned|reported) contributing ";
 const accountPair = "(?:her |his |their )?(?<first>[\\w-]+) (?:and|&) (?<second>[\\w-]+) " +
-  "in (?<month>[a-z]+)(?: (?<year>\\d{4}))?\\s+[—–-]\\s+";
+  "in (?<month>[a-z]+)(?: (?<year>\\d{4}))?";
+const dash = "\\s+[—–-]\\s+";
 const activityId = " \\[(?<id>computed_activity_[\\w-]+)\\]\\.?$";
-const recapPattern = new RegExp(lead + "# across " + accountPair +
+const recapPattern = new RegExp(lead + "# across " + accountPair + dash +
   "(?:confirmed|verified) (?:in|by) the ledger as # (?<typeA>[\\w-]+) \\[(?<idA>txn_[\\w-]+)\\] " +
   "and # (?<typeB>[\\w-]+) \\[(?<idB>txn_[\\w-]+)\\], totall?ing # for (?<closingMonth>[a-z]+)" +
   "(?: (?<closingYear>\\d{4}))?" + activityId, "i",
 );
-const splitPattern = new RegExp(lead + "to " + accountPair +
+const netPattern = new RegExp(lead + "# across " + accountPair +
+  ", which the ledger (?:confirms|shows) as (?:a )?# (?<typeA>[\\w-]+) contribution \\[(?<idA>txn_[\\w-]+)\\] " +
+  "and (?:a )?# (?<typeB>[\\w-]+) contribution \\[(?<idB>txn_[\\w-]+)\\], totall?ing # in net (?:cash )?flows for that window" +
+  activityId, "i",
+);
+const splitPattern = new RegExp(lead + "to " + accountPair + dash +
   "the ledger (?:confirms|shows) # in contributions that month, split (?:as|into) " +
   "(?:a )?# (?<typeA>[\\w-]+) contribution and (?:a )?# (?<typeB>[\\w-]+) contribution" + activityId, "i",
 );
@@ -71,7 +77,8 @@ export function reportedContributions(
 ) {
   if (figures.length !== 3 && figures.length !== 4) return;
   const recap = figures.length === 4;
-  const report = (recap ? recapPattern : splitPattern).exec(text)?.groups;
+  const netRecap = recap && netPattern.exec(text)?.groups;
+  const report = netRecap || (recap ? recapPattern : splitPattern).exec(text)?.groups;
   if (!report?.id) return;
   const { first, second, month, year, typeA, typeB, idA, idB, closingMonth, closingYear, id } = report;
   const accounts = [first!.toLowerCase(), second!.toLowerCase()];
@@ -81,6 +88,8 @@ export function reportedContributions(
   ];
   const facts = factsFor(id);
   const incoming = facts.find(f => f.field === "totals.contributions" && !f.incomplete);
+  // "Totaling ... in net flows" attributes the whole net to these deposits.
+  const net = facts.find(f => f.field === "totals.net_flows" && f.method === "sum" && !f.incomplete);
   const period = incoming?.period;
   const label = (period?.month ?? month) + " contributions";
   const contributions = facts.filter(f => f.transactionType === "contribution");
@@ -93,8 +102,9 @@ export function reportedContributions(
     (note[2]!.toLowerCase() === owner || note[2]!.toLowerCase() === owner.split(" ")[0]) &&
     month!.toLowerCase() === period.month.toLowerCase() && (!year || year === period.year) &&
     matches(figures[0]!, incoming) &&
-    (!recap || (closingMonth!.toLowerCase() === month!.toLowerCase() && (!closingYear || closingYear === period.year) &&
-      matches(figures[3]!, incoming) && idA !== idB)) &&
+    (!recap || (idA !== idB && matches(figures[3]!, incoming) && (netRecap
+      ? !!net && matches(figures[3]!, net) && !facts.some(f => f.transactionType === "withdrawal")
+      : closingMonth!.toLowerCase() === month!.toLowerCase() && (!closingYear || closingYear === period.year)))) &&
     contributions.length === 2 && accounts[0] !== accounts[1] && parts[0]!.type !== parts[1]!.type &&
     legs[0] !== legs[1] && legs[0]?.movementGroup === legs[1]?.movementGroup &&
     (!legs[0]?.scope.account || legs[0].scope.account !== legs[1]?.scope.account) &&
@@ -108,6 +118,6 @@ export function reportedContributions(
       id: p.id, field: legs[i]?.field ?? "", accountType: p.type, valid,
       left: label, right: "", skipCalc: true,
     })),
-    ...(recap ? [total] : []),
+    ...(recap ? [netRecap ? { ...total, field: "totals.net_flows", left: "net flows" } : total] : []),
   ];
 }

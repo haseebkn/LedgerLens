@@ -20,6 +20,18 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("checks each direction before separating the overview from the signed gaps",()=>{
+    const data={...review,risk_profile:"balanced"};
+    const line="Their actual equity allocation sits well below the balanced target, with fixed income and cash both overweight relative to target — "+
+      "equity is -14 pp under target, fixed income is +3 pp over, and cash is +11 pp over";
+    expect(check(line,data).map(c=>c.field)).toEqual(["allocation.drift_pct.equity","allocation.drift_pct.fixed_income","allocation.drift_pct.cash"]);
+    for (const bad of [line.replace("below","above"),line.replace("balanced","growth"),line.replace("overweight","underweight"),
+      line.replace("and cash both","and equity both"),line.replace("and cash both","and fixed income both"),
+      line.replace("equity is","cash is"),line.replace("-14","+14"),line.replace("under target","over target"),
+      line.replace("3 pp over","3 pp under"),line.replace("11 pp over","11 pp under"),line.replace("+11","+10")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
   it("treats the weight after a profile target heading as the actual for the repeated asset",()=>{
     const data={...review,household_name:"Ari & Bo Park",risk_profile:"balanced"};
     const line="The Parks' actual allocation is significantly underweight equity versus their balanced target: equity sits at 41% against a 55% target, a drift of -14pp";
@@ -701,6 +713,15 @@ describe("scorer 31: notes and custodians in a profile", () => {
     const claims = verifyFinancialClaims(s, evidence);
     return claims.length > 0 && claims.every(c => c.status === "verified");
   };
+
+  it("requires both custodians before treating the next account count as household-wide",()=>{
+    const line="Ari Park's household spans two custodians — West Clearing and East Custody — with two active accounts [hh_park].";
+    expect(verifyFinancialClaims(line,ev).map(c=>c.field)).toEqual(["household.custodians","accounts"]);
+    for (const bad of [line.replace("West Clearing","East Custody"),line.replace("East Custody","Other Custody"),
+      line.replace(" and East Custody",""),line.replace("two custodians","three custodians"),line.replace("two active","one active"),
+      line.replace("Ari Park","Bea Lane"),line.replace("with two","each with two")]) expect(ok(bad),bad).toBe(false);
+    expect(ok(line,profile(["West Clearing"]))).toBe(false);
+  });
 
   it("reads the meeting date of a note returned with a profile", () => {
     for (const s of ["In the 2026-11-15 meeting, Ari said he expects $35,000 in net proceeds [note_s].",

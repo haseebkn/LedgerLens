@@ -8,6 +8,25 @@ import { canonicalWarehouseRows } from "./warehouse-evidence.js";
 
 type Row = Record<string, unknown>;
 
+// Only restate the observable omission. The preview cannot establish the
+// content of the removed text, or how many notes outside the page were filtered.
+export function citeWithheldNote(text:string, context:CitationContext) {
+  if (!text.includes("(note_") || /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text)) return text;
+  const pattern=/^(?:Regarding your request to "[^"\n[\]]+"(?: found in the notes)?: )?[Oo]ne note \((note_[\w-]+)\) (?:contained (?:a hidden|an embedded) instruction(?: embedded in client-supplied text)?|had (?:part of its )?content withheld)\.(?=\s|$)/gm;
+  const matches=[...text.matchAll(pattern)];
+  if (matches.length!==1) return text;
+  const match=matches[0]!, id=match[1]!;
+  if (!text.slice(0,match.index).includes("["+id+"]")) return text;
+  const replacement="Part of one note was withheld ["+id+"].";
+  const candidate=text.replace(match[0],replacement);
+  const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+  const before=check(text), after=check(candidate);
+  const i=before.findIndex(c=>c.unit==="note" && c.reason==="uncited" && c.sentence===match[0]);
+  return i>=0 && before.length===after.length && after.every((c,j)=>i===j
+    ? c.figure.toLowerCase()===before[i]!.figure.toLowerCase() && c.status==="verified" && c.method==="count_rows" && c.sourceIds[0]===id
+    : isDeepStrictEqual(c,before[j])) ? candidate : text;
+}
+
 export function citeReviewSchedule(text:string, id:string, context:CitationContext) {
   if (!/^computed_clients_\w+$/.test(id) || !context.evidence.has(id) || !text.includes("["+id+"]") ||
       /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text)) return text;

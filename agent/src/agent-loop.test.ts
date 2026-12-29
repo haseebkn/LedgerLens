@@ -448,6 +448,27 @@ it("delivers current review tables through the advisor stream before final citat
   expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(0);
   expect(events.at(-1)?.type).toBe("done");
 });
+it("streams the missing household total as a verified part of a full review",async()=>{
+  const example=reviewExample();
+  const {result_id:original,...payload}=JSON.parse(example.content);
+  payload.household_name="Ari Park";
+  payload.accounts[0].as_of_date="2026-11-30";
+  const id=createResultId("review",payload);
+  const line=example.line.replace(original,id);
+  configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[line]})],
+    JSON.stringify({result_id:id,...payload}));
+  const events:AgentStreamEvent[]=[];
+  let claims:FinancialClaim[]=[];
+  const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+  for await (const e of runAgentTurn({history:[],advisorContext,
+    userMessage:"Prepare a portfolio review for Ari Park and compare the allocation against the target.",
+    onFinancialClaims:value=>{claims=value;}})) events.push(e);
+  const correction=events.find(e=>e.type==="text_correction");
+  expect(correction?.correctionType).toBe("portfolio_render");
+  expect(correction?.text).toContain("Total household AUM is $1,000.00 ["+id+"].\n\n| Asset class");
+  expect(claims.filter(c=>c.field==="total_aum")).toMatchObject([{status:"verified",method:"sum",sourceIds:[id]}]);
+  expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+});
 it.each([
   ["market_difference.acct_left.acct_right","Market value difference (acct_left minus acct_right) is $500.00"],
   ["cash.breakdown","Total cash balance is $150.00"],

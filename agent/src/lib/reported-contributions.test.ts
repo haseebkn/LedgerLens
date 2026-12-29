@@ -24,6 +24,27 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
 };
 
 describe("reported contributions reconciled with itemized ledger activity", () => {
+  it("requires a reconciled net when the reported deposits are said to make up all net flows", () => {
+    const summary=header+"She mentioned contributing $900 across RRSP and TFSA in May, which the ledger confirms as "+
+      "a $650 RRSP contribution [txn_a] and a $250 TFSA contribution [txn_b], totaling $900 in net flows for that window [computed_activity_may].";
+    expect(verify(summary).map(c=>[c.status,c.field,c.sourceIds[0]])).toEqual([
+      ["verified","totals.contributions",ledger.result_id],["verified","transactions.2.amount","txn_a"],
+      ["verified","transactions.0.amount","txn_b"],["verified","totals.net_flows",ledger.result_id],
+    ]);
+    for (const bad of [summary.replace("May","April"),summary.replace("$900","$901"),summary.replace("$900 in","$901 in"),
+      summary.replace("txn_a","txn_b"),summary.replace("RRSP contribution","TFSA contribution"),summary.replace("$250","-$250"),
+      summary.replace("note_meeting","note_other"),summary.replace("Ari","Taylor"),summary.replace(header,"")])
+      expect(verify(bad).every(c=>c.status!=="verified"),bad).toBe(true);
+    const withdrawal={...first,row_id:"txn_out",txn_type:"withdrawal",amount:-150};
+    const stale={...ledger,totals:{...ledger.totals,net_flows:901}};
+    expect(verify(summary,stale).at(-1)).toMatchObject({status:"verified",method:"sum",value:900});
+    expect(verify(summary.replace("$900 in","$901 in"),stale).at(-1)?.status).not.toBe("verified");
+    for (const activity of [{...ledger,transactions_truncated:true},{...ledger,household_id:"hh_other"},
+      {...ledger,totals:{...ledger.totals,withdrawals:-1}},
+      {...ledger,transactions:[...ledger.transactions,withdrawal],totals:{...ledger.totals,withdrawals:-150,net_flows:750,transaction_count:4}}])
+      expect(verify(summary,activity).every(c=>c.status!=="verified")).toBe(true);
+  });
+
   it("binds a single activity citation to the total and both typed legs even when net flows differ", () => {
     const withdrawal = { ...first, row_id: "txn_out", txn_type: "withdrawal", amount: -150 };
     const activity = { ...ledger, transactions: [...ledger.transactions, withdrawal],

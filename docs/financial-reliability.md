@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The completed 29 December 2026 baseline on scorer 34 passed 27 of 32 questions. All citations passed the audit. Mean grounding was 93.71%, below the 95% gate. [Scorer 35](#scorer-35) has only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+Two live baselines on 29 December 2026 used scorer 35. The first passed the gate with 28 of 32 strict passes and 98.34% mean grounding. The second failed with 27 strict passes, 91.96% mean grounding and one invalid citation verdict. [Scorer 36](#scorer-36) has been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,21 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 36
+
+The second live run on `e90d895` flagged eight figures across five answers. The records supported all eight. A separate omission in question 7 led the judge to reject the citations and award 3/5. The review showed the allocation and holdings but left out total household assets under management.
+
+- **Portfolio reviews.** The renderer includes total household AUM once in a full current review when it can reconcile the active accounts, currency and valuation date. It checks for a verified total after expanding other portfolio facts. The verifier checks all three asset directions and the risk profile before reading the signed gaps that follow a summary.
+- **Accounts and tasks.** Household counts can accompany named custodians and individually cited rows. The lists must reconcile to the complete set. The verifier checks account types, valuation date, task status and stated due dates.
+- **Contributions.** A meeting recap can cite the client statement, each deposit and the monthly ledger. Saying the deposits account for the entire net requires the same household, month, accounts and amounts, a recomputed net and no withdrawals.
+- **Filtered notes.** The application can cite an explicitly identified note again when its preview ends with the omission marker. It states only that part of the note was withheld. A limited page cannot establish the total number of notes.
+
+### Offline replay on 29 December 2026
+
+The saved answers verified 207 of 207 measured figures across 15 eligible answers. Two user inputs remained excluded. Only the filtered-note explanation changed. The original judge decisions gave 31 of 32 strict passes because the saved review still lacked AUM.
+
+A separate scripted run used the saved records and reconstructed the table directives for questions 6 and 7. The renderer kept the existing verified total in question 6 and added the missing total in question 7. All 32 passed the deterministic checks with a simulated judge. The new wording controls accepted 16 valid variations and rejected 46 altered answers. No previously verified figure lost support in the comparison of 302 archived replies. These checks reuse development data. Judge prompt 7, the rubrics and the gate are unchanged.
 
 ## Scorer 35
 

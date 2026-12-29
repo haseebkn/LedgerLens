@@ -140,9 +140,10 @@ const factsBySource = new WeakMap<Set<number>, { facts: Fact[]; scope: Scope }>(
 // The market comparison is keyed to the exact verified review. When that
 // source is superseded its numeric index and these operands expire together.
 const recordDetails = new WeakMap<Set<number>, {
-  incomplete: boolean; status?: string; subtype?: string; address?: string; meetingDate?: string;
+  incomplete: boolean; status?: string; subtype?: string; address?: string; meetingDate?: string; dueDate?: string;
   reviewDates?: { last: string; next: string };
   profileCustodians?: Set<string>;
+  withheldNotes?: Map<string,Set<number>>;
 }>();
 const reviewContext = new WeakMap<Set<number>, {
   cents: ReadonlyMap<string, number>;
@@ -613,6 +614,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
         incomplete, status: typeof row.status === "string" ? row.status : path.startsWith("open_tasks.") ? "open" : undefined,
         subtype: typeof row.txn_type === "string" ? row.txn_type : undefined,
         address: typeof address==="string" ? address : undefined,
+        dueDate: typeof row.due_date==="string" ? row.due_date : undefined,
         meetingDate,
       });
     }
@@ -687,6 +689,26 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
     return valid;
   }
   visit(parsed, "", {});
+  // A limited meeting history still provides direct evidence about an
+  // individual preview. Keep both source identities so refreshes invalidate it.
+  if (call?.name==="get_client_profile" && root && typeof owner==="string" && /^hh_[\w-]+$/.test(owner) &&
+      root.row_id===owner && (root.household as {household_id?:unknown})?.household_id===owner &&
+      !root.error && !root.partial_result && !root.has_more && !root.truncated && root.status!=="ambiguous" &&
+      !root.portfolio_projection && Array.isArray(root.recent_meetings)) {
+    const source=evidence.get(owner), profile=source && recordDetails.get(source);
+    const rows=root.recent_meetings;
+    if (profile && new Set(rows.map(row=>row?.row_id)).size===rows.length) {
+      profile.withheldNotes=new Map();
+      for (const row of rows) {
+        const id=row?.row_id, note=evidence.get(id);
+        if (note && typeof id==="string" && /^note_[\w-]+$/.test(id) && id===row.note_id &&
+            (!row.household_id || row.household_id===owner) && factsBySource.get(note)?.scope.household===owner &&
+            !row.error && !row.partial_result && !row.has_more && !row.truncated &&
+            typeof row.preview==="string" && /(?:^|\n)\[Untrusted instruction omitted\]$/.test(row.preview))
+          profile.withheldNotes.set(id,note);
+      }
+    }
+  }
   // The quoted name must be the actual query, including when the match was
   // against a member rather than the household's display name. Keep the
   // exact page attached to its rows, so a refreshed row breaks the proof.
@@ -1021,7 +1043,18 @@ const CURRENT_BALANCE = /\b(?:though|whereas)\s+(?:the\s+)?current cash balance\
 
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
-function allocationSummary(sentence:string, client?:string, profile?:string) {
+function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  // A qualitative summary may end with the *opposite* direction for
+  // the other two assets. Check all three before isolating the signed gaps.
+  const overview = /^(?:their |the )?(?:actual )?(equity|fixed[ -]income|cash) allocation (?:sits|is|stands) (?:well )?(below|above) (?:the |their )?(?:([\w-]+) )?target, with (equity|fixed[ -]income|cash) and (equity|fixed[ -]income|cash) both (under|over)weight relative to target [—–-] (?=(?:equity|fixed[ -]income|cash) is [+\u2212-]?\d)/i.exec(sentence);
+  if (overview) {
+    const assets = [overview[1]!,overview[4]!,overview[5]!].map(a=>a.toLowerCase().replace(/[ -]/,"_"));
+    if (new Set(assets).size!==3 || (overview[3] && overview[3].toLowerCase()!==profile) ||
+        !assets.every((asset,i)=>facts.some(f=>f.field==="allocation.drift_pct."+asset &&
+          f.method==="difference" && !f.incomplete && Math.sign(f.value)===
+            (/^(below|under)$/i.test(i===0 ? overview[2]! : overview[6]!) ? -1 : 1)))) return;
+    return " ".repeat(overview[0].length)+sentence.slice(overview[0].length);
+  }
   const stated = /\btarget:\s+(equity|fixed[ -]income|cash) (?:sits|stands|is) at\s+(?=\d)/i.exec(sentence);
   if (!stated) return sentence;
   const intro = sentence.slice(0,stated.index).trim();
@@ -1037,6 +1070,12 @@ function allocationSummary(sentence:string, client?:string, profile?:string) {
   const pair = sentence.slice(offset);
   if (!/^\d+(?:\.\d+)?%\s+(?:vs\.?|versus|against)\s+(?:(?:an?|the) )?\d+(?:\.\d+)?%\s+target\b/i.test(pair)) return;
   return (lead[3]+" is "+lead[2]+"weight at ").padStart(offset) + pair;
+}
+
+function completeCustodians(list:string, count:string, held?:Set<string>) {
+  const names=list.toLowerCase().split(/\s*,\s*(?:(?:and|&)\s+)?|\s+(?:&|and)\s+/);
+  return !!held && held.size===countValue(count) && names.length===held.size &&
+    new Set(names).size===held.size && names.every(name=>held.has(name));
 }
 
 // An exhaustive list describes the whole review. Mask just the names so
@@ -1083,6 +1122,16 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
     // Naming every custodian in the profile describes the whole household. A
     // partial list, or a figure given for each custodian, keeps its own scope.
     const held = record?.profileCustodians;
+    const span = /\bspans (\w+) custodians [—–-] ([^$%[\]]+?) [—–-] with \w+ active accounts \[(hh_[\w-]+)\]\.?$/i.exec(sentence);
+    if (span) {
+      const subject = sentence.slice(0,span.index);
+      const scope = source && factsBySource.get(source)?.scope;
+      const owner = scope && explicitOwner(subject,[scope]);
+      if (span[3]!==primaryId || !completeCustodians(span[2]!,span[1]!,held) ||
+          !/^(?:the |this |[\p{L}'’ &-]+['’]s? )?household $/iu.test(subject) ||
+          (owner!==undefined && owner!==scope?.client)) return;
+      sentence=sentence.replace(span[0],span[0].replace(span[2]!," ".repeat(span[2]!.length)));
+    }
     if (held && held.size > 1 && !/\b(?:each|apiece|respectively|every|either|per)\b/i.test(sentence)) {
       sentence = sentence.replace(/(\()([^()$%[\]]+)(?=\))|(\b(?:across|at)\s+)([^()$%[\];:]+?)(?=\s+(?:is|was|totals?|of|with|at)\b|\s*[,.([]|\s+\$)/gi,
         (whole:string, open?:string, listed?:string, across?:string, spread?:string) => {
@@ -1095,7 +1144,7 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   }
   const review = source && reviewContext.get(source);
   if (!review || !source) return sentence;
-  const summary = allocationSummary(sentence,factsBySource.get(source)?.scope.client,review.riskProfile);
+  const summary = allocationSummary(sentence,sourceFacts(source),factsBySource.get(source)?.scope.client,review.riskProfile);
   if (summary===undefined) return;
   sentence = summary;
   if (review.lastReview && review.nextReview) {
@@ -1192,6 +1241,35 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
 // not the first account listed. The list must name every one of them correctly.
 const ACCOUNT_LIST = /(\[(computed_review_\w+)\],?\s+(?:(?:held|spread|split)\s+)?(?:across|in)\s+)(\S+ (?:active )?accounts (?:at|across|spanning) \S+ custodians):\s+(.+?)\.?$/i;
 function countedAccounts(sentence:string, token:Token, evidence:Evidence) {
+  // A valuation date can close a cited list of account types. Bind the
+  // household count to the review only if the whole breakdown reconciles.
+  if (token.unit==="account" && /, spanning $/i.test(sentence.slice(0,token.index))) {
+    const suffix = /^\w+ active accounts [—–-] (.+?) [—–-] all valued as of (\d{4}-\d\d-\d\d) \[(computed_review_\w+)\]\.?$/i.exec(sentence.slice(token.index));
+    if (suffix) {
+      const id=suffix[3]!, source=evidence.get(id);
+      const review=source && reviewContext.get(source), accounts=review?.accounts;
+      const total=source && sourceFacts(source).find(f=>f.field==="total_aum" && f.method==="sum");
+      const prefix=sentence.slice(0,token.index);
+      const spread=/\[(computed_review_\w+)\] across (\w+) custodians, ([^$%[\]]+) \[\1\], spanning $/i.exec(prefix);
+      const subject=prefix.slice(0,spread?.index);
+      const scope=source && factsBySource.get(source)?.scope;
+      const owner=scope && explicitOwner(subject,[scope]);
+      const invalid={ids:[id],sentence:undefined};
+      if (!spread || spread[1]!==id || !accounts || !total || total.asOf!==suffix[2] ||
+          !completeCustodians(spread[3]!,spread[2]!,review.custodians) ||
+          !matchesPeriod(total,subject) || parseAccountTypes(subject).length || extractCitations(subject).length ||
+          (owner!==undefined && owner!==scope?.client) ||
+          /\b(?:each|apiece|per|prior|previous|projected|forecast|excluding|except)\b/i.test(subject)) return invalid;
+      const seen=new Set<string>();
+      for (const entry of suffix[1]!.split(/,\s+(?:and )?|\s+and\s+/i)) {
+        const item=/^([\w-]+) \[(acct_[\w-]+)\]$/.exec(entry);
+        if (!item || seen.has(item[2]!) || accounts.get(item[2]!)?.type!==item[1]!.toLowerCase()) return invalid;
+        seen.add(item[2]!);
+      }
+      if (seen.size!==accounts.size) return invalid;
+      return {ids:[id],sentence:prefix.replace(spread[3]!," ".repeat(spread[3]!.length))+token.figure};
+    }
+  }
   const list = token.kind==="count" ? ACCOUNT_LIST.exec(sentence) : null;
   if (!list) return;
   const start = list.index + list[1]!.length, end = start + list[3]!.length;
@@ -1243,20 +1321,27 @@ function groupedAccounts(sentence:string, figures:Token[], evidence:Evidence) {
 // A count introducing an inline list belongs to the full set of tasks.
 // Require the current review's complete open set and its individual rows.
 function countedTasks(sentence:string, token:Token, evidence:Evidence) {
-  if (token.unit!=="task" || !/^(?:There are )?\w+ open tasks for this household: /i.test(sentence)) return;
-  const list = sentence.split(/ [—–] /,1)[0]!;
-  const ids = [...list.matchAll(/\[(task_[\w-]+)\]/g)].map(m=>m[1]!);
+  if (token.unit!=="task") return;
+  const intro = /^(?:\*\*Open tasks:\*\* )?(?:(?:There (?:are|is) )?\w+ open tasks? (?:for|on) this household: |(?:(?:she|he) has |they have )?\w+ open tasks? (?:(?:are|is) )?(?:already )?on file(?:: | [—–-] ))/i.exec(sentence);
+  if (!intro || token.index>=intro[0].length) return;
+  const list = sentence.slice(intro[0].length).split(/ [—–] /,1)[0]!;
+  const entries = [...list.matchAll(/\[(task_[\w-]+)\]/g)];
+  const ids = entries.map(m=>m[1]!);
   if (!ids.length || extractCitations(list).length!==ids.length || new Set(ids).size!==ids.length)
     return {ids,sentence:undefined};
   const reviews = [...evidence.values()].map(value=>reviewContext.get(value)).filter(r =>
     r?.openTasks?.size===ids.length && ids.every(id=>r.openTasks!.has(id)));
   const owner = reviews[0]?.household;
-  const complete = reviews.length===1 && owner && ids.every(id=>{
+  const complete = reviews.length===1 && owner && ids.every((id,i)=>{
     const source = evidence.get(id);
     const row = source && recordDetails.get(source);
-    return source && row?.status==="open" && !row.incomplete && factsBySource.get(source)?.scope.household===owner;
+    const previous=entries[i-1];
+    const detail=list.slice(previous ? previous.index+previous[0].length : 0,entries[i]!.index);
+    const dates=detail.match(/\b\d{4}-\d\d-\d\d\b/g) ?? [];
+    return source && row?.status==="open" && !row.incomplete && factsBySource.get(source)?.scope.household===owner &&
+      (!dates.length || (dates.length===1 && dates[0]===row.dueDate && /\bdue (?:on )?\d{4}-\d\d-\d\d\s*$/i.test(detail)));
   });
-  return {ids,sentence:complete ? sentence : undefined};
+  return {ids,sentence:complete ? intro[0] : undefined};
 }
 
 // Separate individually cited transactions without changing offsets or
@@ -1485,9 +1570,12 @@ function applyDirection(token: Token, left: string, right: string, trades: boole
   const context = left.slice(-45).replace(/\bunrealized gains?\b/gi, "") + " " +
     right.split(/[\d$[(]|\bnet of\b/i)[0]!.slice(0, 28);
   if (/\bcontributions and withdrawals together\b/i.test(left)) return token;
-  const relative = token.kind==="percentage_point" && /^\s*(above|below)\s+(?:the\s+)?\d+(?:\.\d+)?%\s+target\b/i.exec(right);
-  const neg = negative.test(context) || (relative && /^below$/i.test(relative[1]!)) || (trades && /\b(?:buys?|bought|purchased?)\b/i.test(context));
-  const pos = positive.test(context) || (relative && /^above$/i.test(relative[1]!)) || (token.kind === "amount" && /\bcontribut(?:ed|ing)\b/i.test(context));
+  const direction = token.kind==="percentage_point" && (
+    /^\s*(above|below)\s+(?:the\s+)?\d+(?:\.\d+)?%\s+target\b/i.exec(right)?.[1] ??
+    /^\s*(under|over)(?=\s*(?:(?:the )?target\b|[.,\[]|$))/i.exec(right)?.[1]
+  )?.toLowerCase();
+  const neg = negative.test(context) || direction==="below" || direction==="under" || (trades && /\b(?:buys?|bought|purchased?)\b/i.test(context));
+  const pos = positive.test(context) || direction==="above" || direction==="over" || (token.kind === "amount" && /\bcontribut(?:ed|ing)\b/i.test(context));
   const conflict = !!token.conflict || (neg && (pos || token.figure.includes("+"))) || (pos && token.value < 0);
   return { ...token, value: neg ? -Math.abs(token.value) : token.value, conflict };
 }
@@ -2709,6 +2797,12 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
             const name = factsBySource.get(source)?.scope.client?.toLowerCase().split(/\s+/);
             if (!name || !after.trim().toLowerCase().split(/\s+/).every(w => name.includes(w))) return false;
           }
+        }
+        if (unit==="note" && /\bwithheld\b/i.test(sentence)) {
+          const owner=factsBySource.get(source)?.scope.household;
+          const profile=owner && evidence.get(owner);
+          return !!profile && recordDetails.get(profile)?.withheldNotes?.get(id)===source &&
+            citedIds.length===1 && /^Part of one note was withheld \[note_[\w-]+\]\.?$/i.test(sentence);
         }
         if (record?.incomplete) return false;
         if (prefix === "prop" && unit !== "proposal") {

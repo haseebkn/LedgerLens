@@ -38,6 +38,78 @@ function turn(overrides:object={}) {
 }
 
 describe("a full portfolio review", () => {
+  it("adds a single verified account sum even without cash flows, only in a complete current review",()=>{
+    const {id,state,directive,expand,claims}=turn({cash_flows_12m:null});
+    const line="Total household AUM is $1,000.00 ["+id+"].";
+    expect(expand()).toContain(line);
+    expect(claims(expand())[0]).toMatchObject({status:"verified",method:"sum",field:"total_aum",sourceIds:[id]});
+    const prior="Ari Park holds $1,000 total AUM ["+id+"].";
+    expect(expand(prior+"\n\n"+directive)).not.toContain(line);
+    const breakdown=directive.replace("tables","fact aum.breakdown");
+    expect(claims(expand(directive+"\n\n"+breakdown)).filter(c=>c.field==="total_aum")).toHaveLength(1);
+    const detailed=turn({accounts:portfolio.accounts.map(a=>({...a,cash_balance:10}))});
+    const both=detailed.expand(detailed.directive+"\n\n"+detailed.directive.replace("tables","fact aum.breakdown"));
+    expect(both).toContain("Total active AUM is $1000.00");
+    expect(detailed.claims(both).filter(c=>c.field==="total_aum")).toHaveLength(1);
+    expect(expand(prior.replace("1,000","1,001")+"\n\n"+directive)).toContain(line);
+    expect(expand(directive,"Show the holdings and allocation.")).not.toContain(line);
+    expect(expand(directive,"Prepare a portfolio review for Ari Park as of 2025.")).not.toContain(line);
+    expect(state.expand(directive,false,question)).not.toContain(line);
+    expect(expand(directive+"\n"+directive)).not.toContain(line);
+    for (const change of [{partial_result:true},{accounts_truncated:true},{has_more:true},{error:true},
+      ...[{market_value:601},{as_of_date:"2026-11-29"},{household_id:"hh_other"},{status:"closed"}].map(a=>({
+        accounts:[{...portfolio.accounts[0],...a},...portfolio.accounts.slice(1)],
+      }))]) expect(turn(change).expand()).not.toContain("Total household AUM");
+    state.observe("prepare_portfolio_review","");
+    expect(expand()).not.toContain(line);
+  });
+
+  it("recognizes an already verified AUM from a matching profile in the same turn",()=>{
+    const evidence=new Map(),state=new TurnReviewTables(evidence);
+    const id=createResultId("review",portfolio);
+    const observe=(name:string,record:object)=>{
+      const data=JSON.stringify(record);
+      extractEvidence(data,evidence);
+      state.observe(name,data);
+    };
+    observe("get_client_profile",{row_id:"hh_park",household_name:"Ari Park",household:{household_id:"hh_park",
+      total_aum:portfolio.total_aum},accounts:portfolio.accounts.map(a=>({...a,status:"active"}))});
+    observe("prepare_portfolio_review",{...portfolio,result_id:id});
+    const directive="Portfolio tables for hh_park ["+id+"]";
+    const output=state.expand("Total AUM is $1,000 [hh_park].\n\n"+directive,true,question);
+    expect(output).toContain("| Asset class");
+    expect(verifyFinancialClaims(output,evidence).filter(c=>c.field==="total_aum")).toMatchObject([
+      {status:"verified",sourceIds:["hh_park"]},
+    ]);
+  });
+
+  it("checks each typed account, custodian and common date before binding a count to the review",()=>{
+    const {id,claims}=turn();
+    const line="**AUM & custodians:** Ari Park's household holds $1,000 total AUM ["+id+"] across two custodians, "+
+      "Lake Trust and Bay Clearing ["+id+"], spanning three active accounts — RRSP [acct_a], TFSA [acct_b], "+
+      "and Taxable [acct_c] — all valued as of "+asOf+" ["+id+"].";
+    expect(claims(line).map(c=>[c.field,c.sourceIds])).toEqual([["total_aum",[id]],["custodians",[id]],["accounts",[id]]]);
+    for (const bad of [line.replace("Lake Trust","Bay Clearing"),line.replace("Lake Trust","Other Trust"),
+      line.replace("two custodians","three custodians"),line.replace("three active","two active"),line.replace("acct_a","acct_b"),
+      line.replace("RRSP","TFSA"),line.replace("TFSA [acct_b], ",""),line.replace("acct_c","acct_else"),
+      line.replace(asOf,"2026-10-31"),line.replace(id,"computed_review_else"),line.replace("Ari Park","Bea Lane")])
+      expect(claims(bad).at(-1)?.status,bad).not.toBe("verified");
+  });
+
+  it("matches open tasks on file against the complete set and the due dates attached to each ID",()=>{
+    const open_tasks=portfolio.open_tasks.map((row,i)=>({...row,due_date:i ? "2026-12-15":"2026-12-07"}));
+    const {claims}=turn({open_tasks});
+    const list="update the address, due 2026-12-07 [task_address], and prepare a review, due 2026-12-15 [task_review].";
+    for (const intro of ["**Open tasks:** Two open tasks are on file — ","She has two open tasks already on file: "]) {
+      const line=intro+list;
+      expect(claims(line)[0]).toMatchObject({status:"verified",sourceIds:["task_address","task_review"]});
+      for (const bad of [line.replace("12-07","12-15"),line.replace("task_address","task_review"),line.replace("task_review","prop_review"),
+        line.replace("task_review","task_other"),line.replace(/two/i,"three"),line.replace("open","closed")])
+        expect(claims(bad)[0]?.status,bad).not.toBe("verified");
+      expect(turn({open_tasks,open_tasks_truncated:true}).claims(line)[0]?.status).not.toBe("verified");
+    }
+  });
+
   it("includes signed cash flows separately from dividends and from the monthly activity", () => {
     const {id,directive,state,expand,claims} = turn();
     const activity = {household_id:"hh_park", totals:{contributions:800}};
