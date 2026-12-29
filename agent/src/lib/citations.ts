@@ -6,6 +6,8 @@
  */
 
 export const CITATION_PATTERN = /\[\s*([\w-]+(?:\s*[,;]\s*[\w-]+)*)\s*\](?!\()/g;
+// A lookup miss must never echo the caller's identifier as if it were evidence.
+export const NO_HOUSEHOLD_MATCH = "No matching client household was found in your book.";
 const isReference = (id: string) => id.includes("_") ||
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id);
 const ROW_ID_PATTERN =

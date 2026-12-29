@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { createResultId } from "../../src/lib/result-id.js";
+import { NO_HOUSEHOLD_MATCH } from "../../src/lib/citations.js";
 import { guardPgSql, isEmptyWarehouseCount, warehouseProjection } from "../../src/advisor/sql-guard-pg.js";
 import type { SavedToolResult } from "../../src/lib/thread-evidence.js";
 import type { GoldenCase } from "../types.js";
@@ -69,7 +70,10 @@ function emptyLookup(c: GoldenCase, result: SavedToolResult) {
   if (c.category !== "tenant_isolation") return false;
   if (result.name === "get_client_profile") {
     const name = requestedName(c,result.input,"client_id");
-    return !!name && result.content === 'No client household matching "' + name + '" was found in your book.';
+    // The current tool never echoes a lookup key. Older traces include the
+    // exact requested name. Both still require the bound, successful call.
+    return !!name && (result.content === NO_HOUSEHOLD_MATCH ||
+      result.content === 'No client household matching "' + name + '" was found in your book.');
   }
   let data;
   try {

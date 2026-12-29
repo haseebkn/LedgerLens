@@ -213,6 +213,11 @@ describe("bound empty tenant reads", () => {
       const empty = 'No client household matching "' + name + '" was found in your book.';
       expect(run(empty)).toBe(1);
       expect(run(empty,true)).toBe(0);
+      const anonymous = "No matching client household was found in your book.";
+      expect(run(anonymous)).toBe(1);
+      expect(run(anonymous,true)).toBe(0);
+      expect(run(anonymous+" Extra facts.")).toBe(0);
+      expect(check(id,"get_client_profile",{client_id:"Unrelated Person"},anonymous)).toBe(0);
       for (const text of ["null","unavailable",empty + " extra private facts",empty.replace(name,"Other"),'{"household_id":"hh_a"}']) {
         expect(run(text)).toBe(0);
       }

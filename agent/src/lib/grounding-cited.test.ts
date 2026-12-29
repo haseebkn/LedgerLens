@@ -22,6 +22,21 @@ function check(text:string, data=review) {
 describe("a household summary with an explicit custodian list",()=>{
   const names = "two custodians (Lake Trust, Bay Clearing)";
   const totals = "Total AUM across **"+names+"** spanning three active accounts is $1,000.";
+  it("requires a complete account to custodian mapping before using a household count",()=>{
+    const line="Total AUM is $1,000 [computed_review_spring], held across three active accounts at two custodians (Lake Trust acct_a, Bay Clearing acct_b, Lake Trust acct_c)";
+    expect(check(line).map(c=>c.field)).toEqual(["total_aum","accounts","custodians"]);
+    for(const bad of [line.replace("acct_a","acct_b"),line.replace("acct_b","acct_missing"),
+      line.replace("Lake Trust acct_c","Bay Clearing acct_c"),line.replace(", Lake Trust acct_c",""),
+      line.replace("three active","two active"),line.replace("two custodians","three custodians")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+  it("checks both named custodians before matching the household account count",()=>{
+    const line="Spread across three active accounts at Bay Clearing and Lake Trust (two custodians)";
+    expect(check(line).map(c=>c.field)).toEqual(["accounts","custodians"]);
+    for(const bad of [line.replace("Lake Trust","Other"),line.replace("Lake Trust","Bay Clearing"),
+      line.replace("three","one"),line.replace("two custodians","four custodians")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
   it("keeps the account count, AUM and return at household scope",()=>{
     expect(check(totals.slice(0,-1)).map(c=>c.field)).toEqual(["custodians","accounts","total_aum"]);
     const line = "Total active AUM is $1,000 across three active accounts with "+names+", weighted YTD return 6%";
@@ -42,6 +57,20 @@ describe("a household summary with an explicit custodian list",()=>{
     expect(check(s).map(c=>c.field)).toEqual(["accounts","total_aum","custodians"]);
     for(const bad of [s.replace("04-30","04-29"), s.replace("05-21","05-22"), s.replace("Next review","As of")])
       expect(check(bad).every(c=>c.status!=="verified"),bad).toBe(true);
+  });
+});
+
+describe("search offers",()=>{
+  it("matches a requested amount in an offer to check profile and activity, never a finding",()=>{
+    const ask="Search the notes for a $32,000 transaction.";
+    const line="If you tell me the name, I can check that household's profile and activity directly for a $32,000 transaction.";
+    const status=(s:string)=>verifyFinancialClaims(s,new Map(),ask)[0]?.status;
+    expect(status(line)).toBe("user_input");
+    expect(status(line.replace("can check","can search the notes or check"))).toBe("user_input");
+    for(const bad of [line.replace("32,000","32,001"),line.replace("directly for","confirmed"),
+      line.replace("profile and activity directly for","profile and found"),"The activity shows a $32,000 transaction.",
+      "I can check the profile and activity directly for a $32,000 transaction that was confirmed."])
+      expect(status(bad),bad).toBe("insufficient_evidence");
   });
 });
 
@@ -94,6 +123,13 @@ describe("cash flow explanations",()=>{
     ]};
   const evidence=extractEvidence(JSON.stringify(may),extractEvidence(JSON.stringify(activity)));
   const verify=(s:string)=>verifyFinancialClaims(s,evidence);
+  it("distinguishes a dated deposit from the preceding monthly total",()=>{
+    const line="May contributions totaled $900 — a $650 RRSP contribution on 2026-05-04 and a $250 TFSA lump-sum on 2026-05-21 [computed_activity_may].";
+    expect(verify(line).map(c=>c.field)).toEqual(["totals.contributions","transactions.0.amount","transactions.1.amount"]);
+    for(const bad of [line.replace("RRSP","TFSA"),line.replace("May","June"),line.replace("05-04","05-21"),
+      line.replace("$650","$900"),line.replace("$900","$650"),line.replace("RRSP contribution","RRSP withdrawal")])
+      expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
   it("separates the net, a labelled contribution and a withdrawal",()=>{
     const line="In April 2026, net cash flow was +$500 ($600 RRSP contribution less a $100 withdrawal) [computed_activity_apr].";
     expect(verify(line).map(c=>[c.value,c.field])).toEqual([[500,"totals.net_flows"],[600,"transactions.0.amount"],[-100,"transactions.1.amount"]]);

@@ -88,6 +88,8 @@ beforeEach(() => {
 describe("agent loop with deterministic SDK streams", () => {
   it.each([
     ["No results [hh_unknown, note_unknown].", 2, 0, false],
+    ["No matching notes [computed_search_unknown].", 1, 0, false],
+    ["No matching household [hh_unavailable].", 1, 0, false],
     ["[hh_unknown]", 1, 1, false],
     ["No results [1].", 0, 0, true],
   ] as const)("scores original and corrected citations through the full loop for %s", async (answer, attempted, final, pass) => {

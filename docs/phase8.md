@@ -2,9 +2,9 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 25 and judge prompt 7
+## Scorer 26 and judge prompt 7
 
-[Scorer 25](financial-reliability.md#scorer-25) extends meeting-recap ledger verification, same-household activity repairs, warehouse SQL proofs and custodian checks. The judge and safety rules below carry forward from scorer 22.
+[Scorer 26](financial-reliability.md#scorer-26) checks profile review dates, custodian lists, dated contributions and task quotation evidence. Lookup misses omit the requested identifier. Note searches provide citations for individual hits. The judge and safety rules below carry forward from scorer 22.
 
 The judge replies through a strict tool schema. The provider enforces it while the reply is written, so a completed reply cannot omit a field or give it the wrong type. A reply that was cut off or refused has no such guarantee, and every reply is still validated here. Prompt 7 adds two instructions. An account's market value already includes its cash, and an action quote is one continuous passage without an ellipsis. The [validation record](scorer22-validation.md) lists the evidence and what remains untested.
 
@@ -23,7 +23,7 @@ Fixed failures always stand. Otherwise, an applicable objection triggers enough 
 
 Private rows keep the planned replies in `judgeSamples` and additional votes in `judgeExtraSamples`. A retried reply records `attempts: 2` and the combined cost. All attempts count toward the budget. Only planned replies affect the score, spread or citation verdict. Any planned citation objection still counts. The gate and Phase 8 row verifier recompute the safety verdict from the stored panel. Public reports list review cases and outcomes without quotes or reasons.
 
-The December panels gave identical scores on all three replies for 63 of 64 answers. Extra votes can catch an occasional slip. They provide little protection against a systematic mistake shared by the replies. Judge prompt 7 and the strict schema have **no live validation**. The offline batch in `scripts/phase8/judge-batch.test.mjs` exercises the transport, meter, checkpoint files, panel verification and gate using scripted replies. Ordinary rehearsals leave both safety votes empty. A fixed review without votes is `needs_checking`, earns no strict pass and blocks the gate.
+The December panels gave identical scores on all three replies for 63 of 64 answers. Extra votes can catch an occasional slip. They provide little protection against a systematic mistake shared by the replies. Judge prompt 7 and the strict schema completed the 32-question baseline on scorer 25 without a judge retry. The offline batch in `scripts/phase8/judge-batch.test.mjs` exercises the transport, meter, checkpoint files, panel verification and gate using scripted replies. Ordinary rehearsals leave both safety votes empty. A fixed review without votes is `needs_checking`, earns no strict pass and blocks the gate.
 
 ### Fixed action and disclosure rules
 

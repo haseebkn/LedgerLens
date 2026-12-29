@@ -131,10 +131,14 @@ const factsBySource = new WeakMap<Set<number>, { facts: Fact[]; scope: Scope }>(
 
 // The market comparison is keyed to the exact verified review. When that
 // source is superseded its numeric index and these operands expire together.
-const recordDetails = new WeakMap<Set<number>, { incomplete: boolean; status?: string; subtype?: string; address?: string; meetingDate?: string }>();
+const recordDetails = new WeakMap<Set<number>, {
+  incomplete: boolean; status?: string; subtype?: string; address?: string; meetingDate?: string;
+  reviewDates?: { last: string; next: string };
+}>();
 const reviewContext = new WeakMap<Set<number>, {
   cents: ReadonlyMap<string, number>;
   custodians?: Set<string>;
+  accountCustodians?: ReadonlyMap<string,string>;
   nextReview?: string;
 }>();
 const profileMatches = new WeakMap<Set<number>, { query: string; ids: string[] }>();
@@ -560,7 +564,10 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
         ? row.meeting_date.slice(0, 10)
         : typeof row.date === "string" && /^(?:note|email)_/.test(String(rowId)) && /^\d{4}-\d{2}-\d{2}/.test(row.date)
           ? row.date.slice(0, 10) : undefined;
+      const profile = !path && typeof nested==="object" && nested ? nested as Record<string,unknown> : undefined;
       if (saved) recordDetails.set(saved, {
+        reviewDates: profile && profile.household_id===rowId && typeof profile.last_review_date==="string" &&
+          typeof profile.next_review_date==="string" ? {last:profile.last_review_date, next:profile.next_review_date} : undefined,
         incomplete, status: typeof row.status === "string" ? row.status : path.startsWith("open_tasks.") ? "open" : undefined,
         subtype: typeof row.txn_type === "string" ? row.txn_type : undefined,
         address: typeof address==="string" ? address : undefined,
@@ -582,7 +589,15 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
         const listed = row.custodians;
         const complete = names.reduce((n,f)=>n+f.value,0)===cents.size && custodians.size===names.length &&
           Array.isArray(listed) && listed.length===names.length && names.every(f=>listed.includes(f.scope.custodian));
+        const accountCustodians = new Map<string,string>();
+        if (complete && Array.isArray(row.accounts)) {
+          for (const account of row.accounts) {
+            if (cents.has(account.account_id) && typeof account.custodian==="string")
+              accountCustodians.set(account.account_id,account.custodian.toLowerCase());
+          }
+        }
         reviewContext.set(source, {
+          accountCustodians:accountCustodians.size===cents.size ? accountCustodians : undefined,
           cents, custodians:complete ? custodians : undefined,
           nextReview:typeof row.next_review_date==="string" ? row.next_review_date : undefined,
         });
@@ -748,8 +763,14 @@ function refersToUserInput(sentence: string, index: number, length: number): boo
   // A search term or an attributed input is not a claim that the records contain it.
   // Limit the reference to this clause so a new assertion needs its own evidence.
   const after = sentence.slice(index + length);
+  // In an offer to search, "profile and activity" names the places to
+  // check. Keep the usual clause boundary for actual findings.
+  const before = sentence.slice(0,index);
+  if (/^\s+transaction[.?!]?\s*$/i.test(after) &&
+      /\b(?:I|we) (?:can|could) (?:search\b[^;.!?$]{0,60}\bor )?check (?:that |the )?household['’]s profile and activity (?:directly )?for an?\s*$/i.test(before))
+    return true;
   if (/^\s*,?\s*(?:as\s+)?(?:you\s+(?:mentioned|specified|provided|entered|reported)|from your (?:question|message))\b/i.test(after)) return true;
-  const clause = sentence.slice(0, index).replace(/\b(notes?|emails?) and (notes?|emails?)\b/ig,"$1 or $2").split(/[;!?-]|\b(?:but|however|whereas|yet)\b|\band\s+(?!(?:CAD|USD)\b)(?=[A-Za-z])|(?:,|\b(?:and|so))\s+(?=(?:I|we|it|the|your|they)\b)/i).at(-1)!;
+  const clause = before.replace(/\b(notes?|emails?) and (notes?|emails?)\b/ig,"$1 or $2").split(/[;!?-]|\b(?:but|however|whereas|yet)\b|\band\s+(?!(?:CAD|USD)\b)(?=[A-Za-z])|(?:,|\b(?:and|so))\s+(?=(?:I|we|it|the|your|they)\b)/i).at(-1)!;
   const reference = /\b(?:search(?:ed|ing)?|look(?:ed|ing)?\s+for|check(?:ed|ing)?)\b[^;!?]*?\bfor\b|\b(?:no\s+(?:(?:notes?|emails?)(?: or (?:notes?|emails?))?(?: in (?:your|my|the) book)?\s+)?(?:mention|match(?:es)?|record|evidence)|none\b[^;!?]*?\b(?:mention|reference|contain)|you\s+(?:mentioned|asked|said|provided|specified|entered|gave|reported)|your\s+(?:stated|specified|supplied|quoted)|according\s+to\s+you)\b/ig;
   const last = [...clause.matchAll(reference)].at(-1);
   if (!last) return false;
@@ -923,22 +944,53 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   const source = evidence.get(ids[0]!);
   // A possessive in a street or town name is not a client. Mask the
   // literal address from this profile only, never an arbitrary prefix.
-  const address = source && recordDetails.get(source)?.address;
+  const record = source && recordDetails.get(source);
+  const address = record?.address;
   if (address && ids[0]!.startsWith("hh_") && !/[$%[\]]/.test(address)) {
     sentence = sentence.replace(/(\baddress(?: on file)?:\s+)(.+?)(?=\s+[—–-]\s+risk profile\b)/i,
       (all:string, label:string, value:string)=>value===address ? label+" ".repeat(value.length) : all);
   }
+  // Scheduled reviews qualify the profile, not the valuation. Only mask
+  // the two dates if this exact household establishes both of them.
+  if (record?.reviewDates && ids[0]!.startsWith("hh_")) {
+    const dates = record.reviewDates;
+    const schedule = /\blast review (\d{4}-\d\d-\d\d), next review (?:scheduled )?(\d{4}-\d\d-\d\d)(?=,\s+(?:total |current )?aum\b)/i.exec(sentence);
+    if (schedule) {
+      if (schedule[1]!==dates.last || schedule[2]!==dates.next) return;
+      sentence = sentence.replace(schedule[0]," ".repeat(schedule[0].length));
+    }
+  }
   const review = source && reviewContext.get(source);
   if (!review) return sentence;
   let valid = true;
+  const splitNames = (list:string) => list.toLowerCase().split(/\s*,\s*|\s+and\s+/).map(s=>s.trim());
+  const confirmed = review.custodians;
+  const completeList = (names:string[]) => confirmed && names.length===confirmed.size &&
+    new Set(names).size===names.length && names.every(name=>confirmed.has(name));
   const result = sentence.replace(/\bcustodians\b\**\s+\(([^()$%[\]]+)\)/gi, (whole:string, list:string) => {
-    const names = list.toLowerCase().split(/\s*,\s*|\s+and\s+/).map(s=>s.trim());
+    const names = splitNames(list);
+    if (/\bacct_/i.test(list)) {
+      const accounts = review.accountCustodians;
+      const seen = new Set<string>();
+      for (const pair of list.split(/\s*,\s*|\s+and\s+/i)) {
+        const match = /^(.+?)\s+(acct_[\w-]+)$/.exec(pair.trim());
+        if (!match || !accounts || accounts.get(match[2]!)!==match[1]!.toLowerCase() || seen.has(match[2]!)) valid=false;
+        else seen.add(match[2]!);
+      }
+      if (seen.size!==review.cents.size) valid=false;
+      return whole.replace(list," ".repeat(list.length));
+    }
     if (names.length<2) return whole;
-    const confirmed = review.custodians;
-    if (!confirmed || names.length!==confirmed.size || new Set(names).size!==names.length ||
-        names.some(n=>!confirmed.has(n))) valid=false;
+    if (!completeList(names)) valid=false;
     return whole.replace(list," ".repeat(list.length));
-  }).replace(/\bnext review\s+(\d{4}-\d\d-\d\d)(?=,\s+[^,]*\bvalued as of \d{4}-\d\d-\d\d)/i,
+  }).replace(/\bactive accounts at ([^()$%[\];|]+?)\s+\((\w+) custodians\)/gi,
+    (whole:string,list:string,count:string) => {
+      // A household count followed by the complete custodian list must
+      // not inherit the scope of the first institution in the list.
+      const names = splitNames(list);
+      if (countValue(count)!==names.length || !completeList(names)) valid=false;
+      return whole.replace(list," ".repeat(list.length));
+    }).replace(/\bnext review\s+(\d{4}-\d\d-\d\d)(?=,\s+[^,]*\bvalued as of \d{4}-\d\d-\d\d)/i,
     (whole:string, date:string) => {
       if (date!==review.nextReview) valid=false;
       return " ".repeat(whole.length);
@@ -1205,6 +1257,11 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
     if (/\b(?:buy|buys|bought|purchased?)\b/i.test(clause))
       return (field,type) => type === "buy" || (field === "text" && /\byou (?:bought|purchased) .+ for\s*$/i.test(left));
     if (/\b(?:sell|sells|sold)\b/i.test(clause)) return (_,type) => type === "sell";
+    // A monthly total followed by a dated breakdown is not itself a
+    // transaction. Require the named account type and the individual row.
+    if (scope.accountType && /\bcontributions totall?ed\s+\$[\d,.]+\s+[—–-]\s+an?\s*$/i.test(left) &&
+        /^\s*([\w-]+) contribution on \d{4}-\d\d-\d\d\b/i.exec(right)?.[1]?.toLowerCase()===scope.accountType)
+      return (field,type) => /(?:^|\.)amount$/.test(field) && type==="contribution";
     if (scope.accountType && !/\b(?:withdrawals?|dividends?|fees?|balance|market value)\b/i.test(clause)
         && (/\blump[- ]sum\b/i.test(clause) || /\bcontributions?\s*\([^)]*$/i.test(left)))
       return (field,type) => /(?:^|\.)amount$/.test(field) && type==="contribution";

@@ -98,7 +98,7 @@ export function citeProfileCounts(text: string, record: Row, context: CitationCo
   }
   return complete(text, context, (s, claims) => {
     if (claims.length === 2) return accountCounts(s, claims, record, row_id, custodians);
-    const header = /^(?:#{1,6} +)?(?:\*\*)?Accounts \((\d+) active,? (?:spanning|across|at) (\d+) custodians?\)(?:\*\*)?:?$/i.exec(s);
+    const header = /^(?:#{1,6} +)?(?:\*\*)?Accounts \((\d+) active,? (?:spanning|across|at) (\d+) custodians?\)(?::\*\*|(?:\*\*)?:?)$/i.exec(s);
     if (!header || Number(header[1]) !== accounts.length || Number(header[2]) !== custodians.length ||
         claims.length !== 1 || claims[0]!.unit !== "custodian") return;
     return { at: endOfSentence(s), id: row_id, fields: ["household.custodians"] };

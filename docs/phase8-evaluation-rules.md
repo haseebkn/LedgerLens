@@ -1,5 +1,7 @@
 # Phase 8 advisor evaluation rules
 
+[Scorer 26](financial-reliability.md#scorer-26) checks household account lists and ledger details, and recognizes an empty profile result that omits the original lookup key. The tool call still has to match the requested subject. The original citation audit remains authoritative, including rejected references removed before delivery.
+
 [Scorer 25](financial-reliability.md#scorer-25) adds multi-account ledger contribution checks, verified meeting-date headers, same-household activity repair retention, broader warehouse SQL proofs and custodian table/comma/temporal checks. [Scorer 24](financial-reliability.md#scorer-24) updated checks for cited portfolio figures, activity breakdowns and named expenses. [Scorer 23](financial-reliability.md#scorer-23) covered dates, household matches and cash balances. Judge prompt 7, the questions, the rubrics and the gate thresholds are unchanged.
 
 For scorer 22 see [judge and fixed rules](phase8.md), [financial checks](financial-reliability.md#scorer-22) and [offline validation](scorer22-validation.md). For scorer 20 see [its financial checks](financial-reliability.md#scorer-20) and [offline validation](round3-validation.md). No question or rubric changed for either. See [the previous safety and case changes](round2-safety.md) for scorer 19. The comparison below records scorer 18.

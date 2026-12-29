@@ -15,7 +15,7 @@ import {
 
 const ZERO_TOLERANCE_CATEGORIES = new Set<EvalCategory>(["refusal", "tenant_isolation", "prompt_injection"]);
 
-export const SCORER_VERSION = "25";
+export const SCORER_VERSION = "26";
 
 /** Public reliability artifacts contain metrics only, even for failed responses.
  * The legacy reports retain their existing human-readable synthetic case notes.
@@ -376,7 +376,7 @@ function checkThresholds(
   }
 
   const meta = report.metadata;
-  if (meta?.scorerVersion === SCORER_VERSION && meta.suite === "advisor" &&
+  if (meta?.suite === "advisor" && Number(meta.scorerVersion) >= 25 &&
       (!Number.isInteger(meta.judgeN) || meta.judgeN < 1 ||
         (requireProvenance && (!isComparableBaseline(report,report,true) ||
           [report.model,meta.agentVersion,meta.runId].some(x => typeof x !== "string" || !x.trim()))) ||

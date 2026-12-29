@@ -5,6 +5,7 @@ import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarket
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
+import { citeTaskHolding } from "./task-holding-citations.js";
 import { citeCustodianGap, citeExpectedProceeds, citeProfileCounts, citeReviewProse, citeVerifiedNoteActivity } from "./prose-citations.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
@@ -233,6 +234,8 @@ export class TurnReviewTables {
   private profileCalls=0;
   private currentCalls=0;
   private activityCalls=0;
+  private failedTasks=0;
+  private task?: {record:ToolRow; input:unknown};
   private initialProfile?: ToolRow;
   private lookup?: {query:string; record:ToolRow};
   private notes?: {client:string; rows:unknown[]};
@@ -249,6 +252,9 @@ export class TurnReviewTables {
 
   observe(name:string,content:string,input?:unknown) {
     this.observations++;
+    // Failed task attempts have no receipt. Only a successful, single task
+    // following a verified review can supply a title to corroborate.
+    if (name==="create_task" && this.current && !this.task && !content) this.failedTasks++;
     // A later tool call (even a failed refresh) invalidates the profile fallback,
     // except a valid single-household get_client_activity alongside the same profile.
     const previousProfile=this.profile;
@@ -291,6 +297,7 @@ export class TurnReviewTables {
       this.notes={client:input.client_id.trim(),rows:record};
     }
     if (!rowObject(record)) return;
+    if (name==="create_task" && this.current) this.task={record,input};
     if (name==="query_warehouse") this.warehouse=record;
     if (profile) {
       const id=[record.household_id,record.row_id,rowObject(record.household) && record.household.household_id].find(householdId);
@@ -336,6 +343,9 @@ export class TurnReviewTables {
     const context={evidence:this.evidence,question,asOf};
     if (this.observations===1 && this.lookup) return citeHouseholdMatches(text,this.lookup.record,this.lookup.query,context);
     if (this.ambiguous) return text;
+    if (this.task && this.current && this.households.size===1 && this.observations===2+this.failedTasks) {
+      return citeTaskHolding(text,this.current.record,this.task,context);
+    }
     const matchingPair = !!this.initialProfile && !!this.current && this.households.size===1 &&
       this.initialProfile.row_id===this.current.household && sameProfile(this.initialProfile,this.current.record);
     const sameProfileReview = !!this.profile && !!this.current && this.households.size===1 &&

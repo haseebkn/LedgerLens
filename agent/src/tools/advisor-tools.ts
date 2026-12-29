@@ -18,6 +18,7 @@ import {
 } from "../advisor/proposals.js";
 import { ALLOWED_ADVISOR_VIEWS } from "../advisor/sql-guard-pg.js";
 import { detailsMissingFromTitle } from "../advisor/task-details.js";
+import { NO_HOUSEHOLD_MATCH } from "../lib/citations.js";
 
 export interface AdvisorToolContext {
   pool: Pool;
@@ -87,7 +88,7 @@ const getClientProfileTool = advisorTool({
   async run(args) {
     try {
       const profile = await getClientProfile(this.pool, this.tenant, args.client_id);
-      if (!profile) return `No client household matching "${args.client_id}" was found in your book.`;
+      if (!profile) return NO_HOUSEHOLD_MATCH;
       return JSON.stringify(profile, null, 2);
     } catch (error) {
       if (!(error instanceof AmbiguousHousehold)) throw error;
@@ -117,7 +118,7 @@ const getClientActivityTool = advisorTool({
       start: args.start,
       end: args.end,
     });
-    if (!activity) return `No client household matching "${args.client_id}" was found in your book.`;
+    if (!activity) return NO_HOUSEHOLD_MATCH;
     return JSON.stringify(activity, null, 2);
   },
 });
@@ -126,7 +127,8 @@ const searchNotesTool = advisorTool({
   name: "search_notes",
   description:
     "Hybrid semantic (pgvector) + full-text search across meeting transcripts and client emails in the advisor's book. " +
-    "Use for questions like 'What did the Chens say about their daughter's tuition?'.",
+    "Use for questions like 'What did the Chens say about their daughter's tuition?'. " +
+    "Copy the citation field from each relevant hit. There is no search-wide result ID.",
   inputSchema: z
     .object({
       query: z.string().trim().min(1).max(400).describe("Natural-language search query."),
@@ -143,12 +145,13 @@ const searchNotesTool = advisorTool({
       limit: args.limit,
     });
     if (hits.length === 0) {
-      return `No meeting notes or emails matching "${args.query}" were found in your book.`;
+      return "This search returned no matching meeting notes or emails.";
     }
     return JSON.stringify(
       hits.map((h) => ({
         row_id: h.docId,
         doc_id: h.docId,
+        citation: /^(?:note|email)_[\w-]+$/.test(h.docId) ? `[${h.docId}]` : undefined,
         kind: h.kind,
         household_id: h.householdId,
         household_name: h.householdName,
@@ -177,7 +180,7 @@ const preparePortfolioReviewTool = advisorTool({
     .strict(),
   async run(args) {
     const review = await preparePortfolioReview(this.pool, this.tenant, args.client_id);
-    if (!review) return `No client household matching "${args.client_id}" was found in your book.`;
+    if (!review) return NO_HOUSEHOLD_MATCH;
     return JSON.stringify(review, null, 2);
   },
 });

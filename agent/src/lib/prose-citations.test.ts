@@ -108,6 +108,23 @@ describe("evidence for repeated figures", () => {
 describe("profile and meeting citations", () => {
   const profile = {row_id:"hh_park",household_name:owner,accounts,household:{household_id:"hh_park",custodians:["East","West"]}};
   const header = "**Accounts (2 active, spanning 2 custodians)**";
+  it("cites an account heading when the colon is inside the emphasis",()=>{
+    const {fix,verify}=observed("get_client_profile",profile);
+    const bold="**Accounts (2 active, spanning 2 custodians):**";
+    expect(fix(bold)).toBe(bold+" [hh_park]");
+    expect(verify(fix(bold))[0]).toMatchObject({field:"household.custodians",status:"verified"});
+    const wrong=bold.replace("2 active","3 active");
+    expect(fix(wrong)).toBe(wrong);
+  });
+  it("uses verified profile review dates only as schedule labels, never as valuation dates",()=>{
+    const {verify}=observed("get_client_profile",{...profile,household:{...profile.household,
+      last_review_date:"2026-04-02",next_review_date:"2026-12-22",total_aum:1000}});
+    const line="Last review 2026-04-02, next review scheduled 2026-12-22, total AUM $1,000 [hh_park].";
+    expect(verify(line)[0]).toMatchObject({field:"total_aum",status:"verified"});
+    for(const bad of [line.replace("04-02","04-03"),line.replace("12-22","12-23"),line.replace("Last review","As of"),
+      line.replace("$1,000","$650"),line.replace("total AUM","as of 2025-12-22 total AUM")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+  });
   it("recounts active accounts and distinct custodians before citing the household", () => {
     const {fix} = observed("get_client_profile",profile);
     expect(fix(header)).toBe(header + " [hh_park]");

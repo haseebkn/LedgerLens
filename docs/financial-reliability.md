@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The current baseline is **unmeasured**. Two attempts on scorer 21 stopped early on unusable judge replies, so neither produced a gate decision. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records. Use new runs to evaluate the revised agent.
+The 32-question baseline on scorer 25 completed but failed the citation and grounding checks. The revised agent and scorer 26 have only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,14 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 26
+
+The 28 December baseline on scorer 25 verified 199 financial claims, flagged ten and excluded two figures supplied by the user. The judge scored all 32 replies without a retry. Two tenant-isolation replies attempted invalid citations. Grounding averaged 85.42% across 16 eligible replies, below the 95% requirement.
+
+The new verifier separates confirmed review dates from valuation dates and checks individual dated deposits against the ledger. It checks account and custodian lists against the complete household review before applying household totals. A profile heading can cite the household only when both counts agree. A pending task receipt proves creation. Quoted holding figures still require a separate portfolio review for the same household, ticker, weight and market value.
+
+Replaying the saved tool calls and delivered text offline retained the evidence for all 199 previously verified claims. Nine more verified. One amount was the user's search term repeated in an offer to check the records. The replay checked 208 financial claims and excluded three user inputs. With the original citation audit, safety decisions and judge scores, 30 of 32 cases meet the strict per-question checks. Both invalid attempts still receive zero grounding credit, leaving the diagnostic mean at 87.50%. This replay cannot measure how the revised prompt and tool responses affect new answers.
 
 ## Scorer 25
 
