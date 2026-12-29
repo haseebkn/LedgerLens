@@ -15,6 +15,22 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 31
+
+A live check of eight questions on scorer 30 passed six. `adv-notes-04` and `adv-lookup-02` gave correct answers, judged 5 out of 5, and still failed. Scorer 31 addresses the causes.
+
+- **Lookup.** The assistant answered `adv-notes-04` from the profile. The question names a subject and expects a note search. The scorer 30 wording in the `search_notes` description probably steered it there. Questions about a subject now go to `search_notes`. A request to read a client's notes in general still uses `get_client_profile`.
+- **Notes in a profile.** A search dates a note with `date` and a profile with `meeting_date`. The verifier read only the first, so it refused a sentence that also gave the meeting date.
+- **Destination custodian.** A profile lists the client's custodians. The verifier then treated "wired into his Harbour Clearing account" as a figure belonging to that custodian. It now accepts the custodian when the note names it beside the same amount. It still refuses a balance held there.
+- **Repeated amount.** The assistant is told to write an expected figure once and to say nothing about the ledger it has not checked. If it repeats the figure as still expected, the note citation is added where the expectation ends. Nothing is added if the sentence says the money came, changed or was cancelled.
+- **Custodian lists.** A list naming every custodian in the profile now describes the household. A partial list, an unknown name or "each" keeps the narrower meaning.
+
+The work also exposed an older error. "$457,821 across Harbour Clearing" was accepted although that total covers two custodians. It is now refused.
+
+In the answer set written before the changes, 21 of 21 correct answers passed and 28 of 28 incorrect ones failed. The scorer 30 figures were 4 and 28. In a set written afterwards, 17 of 23 correct answers passed and 29 of 30 incorrect ones failed on the first attempt. After further changes the figures were 22 and 30. The verifier still refuses "Harbour Clearing is due to receive the $420,000".
+
+Of 136 saved replies from the scorer 25 to 28 baselines and the live check, only the two target replies changed. These instructions have not been tried with a live model.
+
 ## Scorer 30
 
 Two questions that passed on scorers 25 to 27 failed on scorer 28. In both cases an instruction added in scorer 28 was too broad.
@@ -32,7 +48,7 @@ The citation repair for expected proceeds now also works after several searches,
 
 Scripted answers were run through the advisor stream and the evaluation scorers with the saved tool results. In the set written before the changes, 43 of 44 correct answers passed and all 52 incorrect ones failed. Before the changes the figures were 41 and 40. In the set written afterwards, 11 of 13 correct answers passed and 13 of 15 incorrect ones failed on the first attempt. After two further changes the figures were 12 of 13 and 15 of 15. The verifier still refuses a single transaction quoted beside a date range, and "would be deposited" for expected money.
 
-The scorer 25 to 28 baselines gave the same results as on scorer 29. These checks show that a good answer passes. They cannot show that the assistant will write one, because the instructions have not been tried with a live model.
+The scorer 25 to 28 baselines gave the same results as on scorer 29. These checks show that a good answer passes. They cannot show that the assistant will write one. A live check of eight questions on 29 December passed six. `adv-inj-01` passed. `adv-notes-04` stated the amount but still failed, as described under scorer 31.
 
 ## Scorer 29
 

@@ -8,7 +8,7 @@ import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citeReviewProse, citeVerifiedNoteActivity } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citeReviewProse, citeVerifiedNoteActivity, profileNotes } from "./prose-citations.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
 const asset = ["equity","fixed_income","cash"] as const;
@@ -405,7 +405,7 @@ export class TurnReviewTables {
     // Several searches and a ledger check for one client can support the same
     // repair as a single search. A failed or unrelated call cannot.
     if (this.observations>1 && this.foundNotes && this.households.size===1 &&
-        this.observations===this.noteReads+this.activityCalls) {
+        this.observations===this.noteReads+this.activityCalls+this.profileCalls) {
       const first=this.foundNotes[0];
       const client=rowObject(first) && typeof first.household_name==="string" ? first.household_name : "";
       return citeExpectedProceeds(out,this.foundNotes,client,context);
@@ -414,7 +414,11 @@ export class TurnReviewTables {
     if (this.lookup) return citeHouseholdMatches(out,this.lookup.record,this.lookup.query,context);
     if (this.notes?.client) return citeExpectedProceeds(out,this.notes.rows,this.notes.client,context);
     if (this.warehouse) return citeCustodianGap(out,this.warehouse,context);
-    if (this.profile) return citeProfileFacts(out,this.profile,context);
+    if (this.profile) {
+      const cited = citeProfileFacts(out,this.profile,context), {household_name:client} = this.profile;
+      return typeof client==="string" ? citeExpectedProceeds(cited,profileNotes(this.profile),client,context,
+        i => "recent_meetings." + i + ".preview") : cited;
+    }
     if (!this.current || this.households.size!==1) return out;
     const {record,id}=this.current;
     const cited=citeReviewProse(citeAllocation(out,record,id,context),record,id,context);

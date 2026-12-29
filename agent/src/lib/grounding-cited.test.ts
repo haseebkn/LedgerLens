@@ -607,3 +607,56 @@ describe("scorer 30: money a client expects", () => {
       "The $35,000 is expected on 2026-12-04 [note_s]."]) expect(ok(s), s).toBe(false);
   });
 });
+
+describe("scorer 31: notes and custodians in a profile", () => {
+  const account = (id: string, custodian: string, account_type: string, market_value: number) => ({
+    row_id: id, account_id: id, custodian, account_type, status: "active", cash_balance: 10, market_value, as_of_date: "2026-11-30" });
+  const profile = (custodians = ["West Clearing", "East Custody"]) => extractEvidence(JSON.stringify({
+    row_id: "hh_park", household_name: "Ari Park",
+    household: { household_id: "hh_park", name: "Ari Park", custodians, total_aum: 700 },
+    accounts: [account("acct_a", "West Clearing", "RRSP", 400), account("acct_b", "East Custody", "TFSA", 300)],
+    recent_meetings: [{ row_id: "note_s", note_id: "note_s", meeting_date: "2026-11-15", title: "Sale",
+      preview: "Ari Park: Expecting $35,000 net proceeds wired into West Clearing next month." }],
+  }));
+  const ev = profile();
+  const ok = (s: string, evidence = ev) => {
+    const claims = verifyFinancialClaims(s, evidence);
+    return claims.length > 0 && claims.every(c => c.status === "verified");
+  };
+
+  it("reads the meeting date of a note returned with a profile", () => {
+    for (const s of ["In the 2026-11-15 meeting, Ari said he expects $35,000 in net proceeds [note_s].",
+      "Based on the November 2026-11-15 meeting note, Ari expects $35,000 net [note_s]."]) expect(ok(s), s).toBe(true);
+    for (const s of ["In the 2026-10-15 meeting, Ari said he expects $35,000 in net proceeds [note_s].",
+      "In the 2026-11-15 meeting, Ari confirmed he received $35,000 [note_s].",
+      "As of 2026-11-15 Ari's portfolio was worth $35,000 [note_s]."]) expect(ok(s), s).toBe(false);
+  });
+
+  it("accepts the custodian a note names as the destination, never as a balance", () => {
+    for (const s of ["Ari expects $35,000 in net proceeds to be wired into his West Clearing account next month [note_s].",
+      "Ari expects $35,000 to land at West Clearing [note_s]."]) expect(ok(s), s).toBe(true);
+    for (const s of ["Ari expects $35,000 to be wired into East Custody [note_s].", "West Clearing holds $35,000 for Ari [note_s].",
+      "Ari has $35,000 sitting at West Clearing [note_s].", "Ari's balance at West Clearing is $35,000 [note_s].",
+      "Ari wired $35,000 into West Clearing [note_s]."]) expect(ok(s), s).toBe(false);
+  });
+
+  it("reads a complete custodian list as the household", () => {
+    for (const s of ["Ari Park is a dual-custodian household (West Clearing & East Custody) with combined total AUM of $700 [hh_park].",
+      "Ari Park's total AUM across East Custody and West Clearing is $700 [hh_park].", "Total AUM is $700 (West Clearing, East Custody) [hh_park].",
+      "Multi-custodian household, total AUM $700 [hh_park].", "Ari Park has $700 in total AUM across two custodians [hh_park]."]) expect(ok(s), s).toBe(true);
+    for (const s of ["Ari Park is a household (West Clearing) with total AUM of $700 [hh_park].",
+      "Ari Park is a household (West Clearing & North Trust) with total AUM of $700 [hh_park].",
+      "Ari Park is a household (West Clearing & West Clearing) with total AUM of $700 [hh_park].",
+      "Ari Park's custodians (West Clearing & East Custody) each hold $700 [hh_park].",
+      "Ari Park is a household (West Clearing & East Custody) with a cash balance of $700 [hh_park].",
+      "Ari Park is a household (West Clearing & East Custody) with $700 at East Custody [hh_park].",
+      "Ari Park's TFSA (West Clearing & East Custody) has total AUM of $700 [hh_park]."]) expect(ok(s), s).toBe(false);
+    // The profile's own list must agree with its accounts.
+    expect(ok("Ari Park is a household (West Clearing & East Custody) with total AUM of $700 [hh_park].", profile(["West Clearing"]))).toBe(false);
+  });
+
+  it("does not give one custodian the household total", () => {
+    for (const s of ["Ari Park has $700 across West Clearing [hh_park].", "Ari Park has total AUM of $700 across East Custody [hh_park]."])
+      expect(ok(s), s).toBe(false);
+  });
+});

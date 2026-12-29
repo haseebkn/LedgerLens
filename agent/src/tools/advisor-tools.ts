@@ -129,7 +129,8 @@ const searchNotesTool = advisorTool({
     "Hybrid semantic (pgvector) + full-text search across meeting transcripts and client emails in the advisor's book. " +
     "Use for questions like 'What did the Chens say about their daughter's tuition?'. " +
     "Copy the citation field from each relevant hit. There is no search-wide result ID. " +
-    "To read a household's recent meeting notes without a topic, use get_client_profile instead.",
+    "Use this for anything a client said about a subject or event, with client_id when the client is named. " +
+    "Only a request to read a household's notes in general, with no subject, needs get_client_profile instead.",
   inputSchema: z
     .object({
       query: z.string().trim().min(1).max(400).describe("Natural-language search query."),

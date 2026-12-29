@@ -421,13 +421,16 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
               /^(?:snippet|preview|body|body_text|excerpt|note_text|email_body|description|title|subject|transcript)$/.test(key)) {
             const before = cell.slice(0,token.index).split(/[$%]/).at(-1)!.slice(-320);
             const after = cell.slice(token.index + token.figure.length).split(/[$%\n]/)[0]!.slice(0,100);
+            // Search results date a note with "date", profiles and reviews with "meeting_date".
+            const written = typeof row.date === "string" ? row.date
+              : typeof row.meeting_date === "string" ? row.meeting_date : undefined;
             documentContext.set(fact,{
               snippet:(before + " " + after).toLowerCase(),
               period:amountPeriod(cell,token),
               received:statesReceipt(cell,token),
-              dates:typeof row.date === "string" ? statedDates(cell,token,row.date) : [],
+              dates:written ? statedDates(cell,token,written) : [],
             });
-            if (typeof row.date === "string") fact.asOf = row.date.slice(0,10);
+            if (written) fact.asOf = written.slice(0,10);
           }
           facts.push(fact);
         }
@@ -1011,6 +1014,18 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
           !names.every(name=>record.profileCustodians!.has(name))) return;
       sentence = sentence.replace(pair[0]," ".repeat(pair[0].length));
     }
+    // Naming every custodian in the profile describes the whole household. A
+    // partial list, or a figure given for each custodian, keeps its own scope.
+    const held = record?.profileCustodians;
+    if (held && held.size > 1 && !/\b(?:each|apiece|respectively|every|either|per)\b/i.test(sentence)) {
+      sentence = sentence.replace(/(\()([^()$%[\]]+)(?=\))|(\b(?:across|at)\s+)([^()$%[\];:]+?)(?=\s+(?:is|was|totals?|of|with|at)\b|\s*[,.([]|\s+\$)/gi,
+        (whole:string, open?:string, listed?:string, across?:string, spread?:string) => {
+          const list = (listed ?? spread)!;
+          const names = list.toLowerCase().trim().split(/\s*,\s*(?:(?:and|&)\s+)?|\s+(?:&|and)\s+/);
+          return names.length===held.size && new Set(names).size===names.length && names.every(name=>held.has(name))
+            ? (open ?? across) + " ".repeat(list.length) : whole;
+        });
+    }
   }
   const review = source && reviewContext.get(source);
   if (!review) return sentence;
@@ -1527,7 +1542,7 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
     "across custodians custodian by breakdown total active current actual policy target equity fixed income cash market value cost basis balance household family " +
     "portfolio account accounts client clients net gross external movement flows flow contributions withdrawals dividend dividends " +
     "contribution withdrawal deposit deposits invested fees return returns share weight allocation date asset class difference gap taxable joint trust " +
-    "unrealized gain loss amount assets overall combined estimate estimates about approximately last year month end open tasks").split(" "));
+    "unrealized gain loss amount assets overall combined estimate estimates about approximately last year month end open tasks multi-custodian dual-custodian").split(" "));
   const normalize = (s: string) => s.toLowerCase().replace(/[’']/g,"'").replace(/\s+(?:&|and)\s+/g," ").trim();
   const subjects = text.matchAll(/\b(?:[A-Z][\p{L}'’-]*[a-z][\p{L}'’-]*?(?=['’]s\b|\b))(?:\s+(?:(?:&|and)\s+)?[A-Z][\p{L}'’-]*[a-z][\p{L}'’-]*?(?=['’]s\b|\b))*/gu);
   for (const m of subjects) {
@@ -1599,13 +1614,18 @@ function namedScope(sentence: string, token: Token, scopes: Scope[], multiAccoun
     word.length>=3 && tokens.some(t=>t===word || t===word+"s")));
   if (shortNames.length===1) selected.client=shortNames[0];
   const distances = new Map<string, number>();
+  // "$9 across two custodians" is a household total. "$9 across Harbour
+  // Clearing" names one institution, so the figure has to be that one's.
+  const spread = /\bacross\s+(?:the\s+)?([^;|]*)/i.exec(sentence.slice(index + figure.length).split(/[;|]/)[0]!.replace(/[*_]/g,""))?.[1]?.toLowerCase();
+  const spreadOver = new Set(spread ? scopes.flatMap(s => s.custodian && sentence.toLowerCase().includes(s.custodian.toLowerCase()) ? [s.custodian.toLowerCase()] : []) : []);
+  const oneCustodian = !!spread && spreadOver.size === 1 && spread.startsWith([...spreadOver][0]!);
   for (const scope of scopes) {
     for (const key of Object.keys(scope) as (keyof Scope)[]) {
       if (key === "household" && householdId) continue;
       if (key === "account" && explicitAccount) continue;
       if (key === "accountType") continue; // parsed above without following breakdowns
       if (key === "custodian" && (token.unit === "custodian" ||
-          /\bacross\b/i.test(sentence.slice(index + figure.length).split(/[;|]/)[0]!) &&
+          !oneCustodian && /\bacross\b/i.test(sentence.slice(index + figure.length).split(/[;|]/)[0]!) &&
           !/\bacross\s+\d+\s+(?:active\s+)?accounts?\b/i.test(sentence.slice(index + figure.length)))) continue;
       if (key === "symbol" && token.kind === "count" && token.unit !== "share") continue;
       const name = scope[key]?.toLowerCase();
@@ -2060,6 +2080,18 @@ function documentSupports(fact:Fact, context:string, sentence:string, token:Toke
   return true;
 }
 
+// "Expecting $9 wired into Harbour Clearing" names where the money will go. The
+// note belongs to the client, so accept that custodian only if the text around
+// the same amount names it. It never supports a balance held there.
+function paidInto(fact:Fact, scope:Scope, right:string) {
+  const custodian = scope.custodian?.toLowerCase();
+  if (!custodian || fact.scope.custodian || fact.kind !== "amount" || !documentContext.get(fact)?.snippet.includes(custodian)) return false;
+  const text = right.toLowerCase().replace(/[*_]/g,"");
+  const before = text.split(custodian)[0]!;
+  return before.length < text.length && /\b(?:into|to|at)\s+(?:(?:his|her|their|the|its)\s+)?$/.test(before) &&
+    !/\b(?:hold(?:s|ing)?|held|balance|worth|valued|sits|sitting)\b/.test(before);
+}
+
 const BOOK_SCOPE = /\b(?:book(?!\s+(?:a|an|the|your|my|our|their)\b)(?:[- ]wide)?|all (?:of )?(?:(?:my|your|our|the) )?(?:clients|households|accounts)|(?:firm|practice)[- ]wide|(?:whole|entire|full) (?:firm|practice|client base)|across (?:my|your|our) (?:clients|households)|(?:do i|do we|you|i|we) manage in total)\b/i;
 const ALL_ACCOUNTS = /\ball accounts(?=\s*(?:$|[:.,;(\u2013\u2014-]|(?:is|are|was|were|totals?|comes? to|stands? at)\b))/gi;
 function needsBook(sentence:string, question:string, scope:Scope, token:Token, ids:string[]) {
@@ -2317,7 +2349,8 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         || (!!scope.client && /\b(?:cash balance|has|assets|worth|total|aum)\b/i.test(left)))
         && !/\bshares?\s+worth\b/i.test(left)
         && !scope.symbol && !scope.account && !scope.accountType && !scope.custodian;
-      const local = eligible.filter(({ fact, id }) => inScope(fact.scope) &&
+      const local = eligible.filter(({ fact, id }) =>
+        (inScope(fact.scope) || paidInto(fact,scope,right) && inScope({...fact.scope,custodian:scope.custodian})) &&
         !(useAllocation && fact.field==="total_cash_balance") &&
         !(kind==="percentage" && /\b(?:ytd|return)\b/i.test(left+" "+right) && !scope.account && !scope.accountType && !scope.symbol &&
           (fact.scope.account || fact.scope.symbol) && candidates.some(c=>c.fact.field.includes("weighted_ytd"))) &&

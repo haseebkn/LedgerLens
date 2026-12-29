@@ -349,14 +349,31 @@ const notes = z.array(z.object({
   date: z.iso.date().optional(), title: z.string().optional(),
 })).min(1);
 
-export function citeExpectedProceeds(text: string, rows: unknown[], client: string, context: CitationContext) {
-  if (!client || !/\b(?:proceeds|expectation from the meeting note)\b/i.test(text) || !subjectPattern(client).test(context.question)) return text;
+// A profile returns the same notes as a search under different names.
+export function profileNotes(record: Row) {
+  return Array.isArray(record.recent_meetings) ? record.recent_meetings.map((m: Row) => ({
+    row_id: m.row_id, doc_id: m.note_id, kind: "meeting_note", household_name: record.household_name,
+    household_id: record.row_id, snippet: m.preview, date: m.meeting_date, title: m.title,
+  })) : [];
+}
+
+// "The $9 is still expected", "the anticipated $9 in net proceeds" and similar.
+// Ends where the expectation ends, so the citation covers nothing after it.
+const HELD_BACK = "(?:expected|anticipated|pending)";
+const MONEY_NOUN = "(?:(?:in |of )?(?:net |sale |incoming )*(?:proceeds|funds|wire|amount|payment|inflow|sum))";
+const STILL_EXPECTED = new RegExp("(\\*{0,2}\\$[\\d,]+(?:\\.\\d\\d)?\\*{0,2})(?: " + MONEY_NOUN + ")? (?:is|are|remains?) (?:still |only )?(?:an? )?" +
+  HELD_BACK + "\\b(?: " + MONEY_NOUN + ")?|\\b" + HELD_BACK + " (\\*{0,2}\\$[\\d,]+(?:\\.\\d\\d)?\\*{0,2})(?: " + MONEY_NOUN + "\\b)?","i");
+const NOT_RECEIVED = /\b(?:has|have|had|is|was|does|do|did)(?:n['\u2019]t| not)(?: yet)?(?: been)?(?: confirmed as)? (?:received|posted|arrived|landed|cleared|credited|deposited|appear|show)\b/gi;
+
+export function citeExpectedProceeds(text: string, rows: unknown[], client: string, context: CitationContext,
+  fieldOf = (i: number) => "." + i + ".snippet") {
+  if (!client || !/\b(?:proceeds|expectation from the meeting note|expect(?:s|ed|ing)?|anticipat(?:es?|ed|ing))\b/i.test(text) || !subjectPattern(client).test(context.question)) return text;
   const parsed = notes.safeParse(rows);
   if (!parsed.success || parsed.data.some(r => r.household_name !== client || r.doc_id !== r.row_id) ||
       new Set(parsed.data.map(r => r.household_id)).size !== 1 ||
       new Set(parsed.data.map(r => r.row_id)).size !== rows.length) return text;
   const mentions = parsed.data.flatMap((row, i) => row.kind === "email" ? [] : [...row.snippet.matchAll(/\bexpecting \$([\d,]+(?:\.\d\d)?) (?:in )?net proceeds\b/gi)]
-    .map(m => ({ row, field: "." + i + ".snippet", amount: scalarNumber(m[1]) })));
+    .map(m => ({ row, field: fieldOf(i), amount: scalarNumber(m[1]) })));
   if (mentions.length !== 1) return text;
   const { row, field, amount } = mentions[0]!;
   const conflict = /\b(?:not|never|no longer|cancelled|canceled|revised|disputed|received|already paid)\b/i;
@@ -385,7 +402,7 @@ export function citeExpectedProceeds(text: string, rows: unknown[], client: stri
   });
   return complete(firstPass, context, (s, claims, earlier) => {
     const hasVerifiedEarlier = earlier.some(c => exact(c, row.row_id, field, amount) && !conflict.test(c.sentence) &&
-      /\bexpecting\s+\*{0,2}\$[\d,.]+ (?:in )?net proceeds\b/i.test(c.sentence));
+      /\b(?:expect(?:s|ed|ing)?|anticipat(?:es?|ed|ing))\b/i.test(c.sentence));
     if (!hasVerifiedEarlier || claims.length !== 1 || claims[0]!.kind !== "amount" || claims[0]!.value !== amount) return;
     // An offer to follow up on expected proceeds cannot confirm receipt.
     const offer = /^(?:Let me know if you'd like me to|Would you like me to) (?:set a task to )?follow up (?:once|when) the (\$[\d,]+(?:\.\d\d)?) (?:net )?proceeds are expected to (?:land|arrive)(?=[,?.]|$)/i.exec(s);
@@ -397,6 +414,14 @@ export function citeExpectedProceeds(text: string, rows: unknown[], client: stri
     if (caveat && claims[0]!.figure === caveat[1] && !/[\[\]]/.test(s) &&
         clientParts.includes(caveat[2]!.toLowerCase())) {
       return { at: caveat[0].length, id: row.row_id, fields: [field] };
+    }
+    // Any other sentence that only calls the amount expected. The rest of it
+    // must not say the money came, changed or was called off.
+    const still = STILL_EXPECTED.exec(s);
+    if (still && (still[1] ?? still[2])!.replaceAll("*", "") === claims[0]!.figure && !/[\[\]]/.test(s) &&
+        !/\b(?:received|already|arrived|landed|cleared|credited|deposited|no longer|never|cancell?ed|revised|disputed)\b/i.test(s.replace(NOT_RECEIVED, " ")) &&
+        !/\bposted\b/i.test(s.replace(NOT_RECEIVED, " ").replace(/\b(?:rather than|not)(?: an?)? posted\b/gi, " "))) {
+      return { at: still.index + still[0].length, id: row.row_id, fields: [field] };
     }
   });
 }

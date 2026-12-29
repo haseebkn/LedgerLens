@@ -539,3 +539,37 @@ describe("scorer 30: expected proceeds after several lookups", () => {
     for (const c of calls) expect(fix(c), JSON.stringify(c)).toBe(text);
   });
 });
+
+describe("scorer 31: repeating an amount that is still expected", () => {
+  const owner = "Ari Park", household = { household_id: "hh_park", name: owner };
+  const search = [{ household_id: "hh_park", household_name: owner, kind: "meeting_note", row_id: "note_p", doc_id: "note_p",
+    date: "2026-11-15", title: "Sale", snippet: "Ari Park: Expecting $35,000 net proceeds wired next month." }];
+  const profile = { row_id: "hh_park", household_name: owner, household, accounts: [], recent_meetings: [{ row_id: "note_p", note_id: "note_p",
+    meeting_date: "2026-11-15", title: "Sale", preview: "Ari Park: Expecting $35,000 net proceeds wired next month." }] };
+  const lead = "Ari expects $35,000 in net proceeds [note_p].\n\n";
+  const fix = (name: string, result: unknown, text: string) => {
+    const evidence: Evidence = new Map(), state = new TurnReviewTables(evidence), input = { client_id: owner };
+    extractEvidence(JSON.stringify(result), evidence, { name, input });
+    state.observe(name, JSON.stringify(result), input);
+    return state.repairMissingCitations(text, "What did Ari Park say about the sale?");
+  };
+  const both = (text: string, expected: string) => {
+    expect(fix("search_notes", search, lead + text), text).toBe(lead + expected);
+    expect(fix("get_client_profile", profile, lead + text), text).toBe(lead + expected);
+  };
+
+  it("cites the note where the expectation ends, after a search or a profile", () => {
+    both("Note: since this $35,000 is anticipated proceeds rather than a posted transaction, it is not in his AUM.",
+      "Note: since this $35,000 is anticipated proceeds [note_p] rather than a posted transaction, it is not in his AUM.");
+    both("The $35,000 remains pending.", "The $35,000 remains pending [note_p].");
+    both("The expected $35,000 has not been confirmed as received.", "The expected $35,000 [note_p] has not been confirmed as received.");
+  });
+
+  it("adds nothing when the money came, changed or was never cited", () => {
+    for (const text of ["The expected $35,000 was received last week.", "The $35,000 is anticipated proceeds, and it has already posted.",
+      "The $35,000 is no longer expected.", "The expected $36,000 has not been confirmed as received.", "The $35,000 is in his account.",
+      "The expected $35,000 landed today."]) both(text, text);
+    const alone = "The $35,000 is still expected.";
+    expect(fix("search_notes", search, alone)).toBe(alone);
+  });
+});
