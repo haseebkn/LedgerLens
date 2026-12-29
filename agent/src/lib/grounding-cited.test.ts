@@ -20,6 +20,56 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("keeps the final asset in a target list when the list is the subject of a verb",()=>{
+    const data={...review,risk_profile:"balanced"};
+    const line="The portfolio holds more cash than the stated target allocation of 55% equity / 30% fixed income / 15% cash calls for";
+    const fields=["equity","fixed_income","cash"].map(a=>"allocation.target."+a+"_pct");
+    expect(check(line,data).map(c=>c.field)).toEqual(fields);
+    const summary="This is a more conservative posture than the stated target allocation of 55% equity / 30% fixed income / 15% cash calls for";
+    const prose=verifyFinancialClaims(summary+" ["+data.result_id+"].",extractEvidence(JSON.stringify(data)));
+    expect(prose.map(c=>c.field)).toEqual(fields);
+    const reordered="The portfolio differs from what the target mix of 15% cash, 55% equity and 30% fixed income calls for";
+    expect(check(reordered,data).map(c=>c.field)).toEqual([fields[2],fields[0],fields[1]]);
+    for(const bad of [line.replace("15%","26%"),line.replace("15%","30%"),line.replace("15%","15 pp"),
+      line.replace("15% cash","15% equity"),line.replace("15% cash","30% fixed-income"),
+      line.replace("target allocation","actual allocation"),
+      line.replace("cash calls for","cash return calls for"),line.replace("cash calls for","cash calls for higher returns"),
+      line.replace("fixed income","fixed income fees")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(verifyFinancialClaims(line,extractEvidence(JSON.stringify(data))).every(c=>c.reason==="uncited")).toBe(true);
+  });
+
+  it("checks the profile and qualitative tilts before binding each signed gap after a colon",()=>{
+    const data={...review,risk_profile:"balanced"};
+    const line="Against its balanced target, the portfolio is running light on equity and heavy on cash: "+
+      "fixed income is over target by +3pp, equity is under target by -14pp, and cash is over target by 11pp";
+    const fields=["fixed_income","equity","cash"].map(a=>"allocation.drift_pct."+a);
+    expect(check(line,data).map(c=>c.field)).toEqual(fields);
+    const alternate=line.replace("light on equity and heavy on cash","heavy on cash and light on equity")
+      .replace("-14pp","14 percentage points");
+    expect(check(alternate,data).map(c=>c.value)).toEqual([3,-14,11]);
+    expect(check(alternate,data).map(c=>c.field)).toEqual(fields);
+    for(const bad of [line.replace("balanced","growth"),line.replace("light","heavy"),line.replace("heavy","light"),
+      line.replace("light on equity","heavy on cash"),line.replace("+3pp","+11pp"),line.replace("-14pp","+14pp"),
+      line.replace("over target by +3","under target by +3"),line.replace("under target by -14","over target by -14"),
+      line.replace("-14pp","-14pp over target"),
+      line.replace("over target by 11","under target by 11"),line.replace("+3pp","30%"),line.replace("fixed income is","cash is")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(line,review).some(c=>c.status!=="verified")).toBe(true);
+    expect(check(line,{...data,accounts:data.accounts.slice(1)}).some(c=>c.status!=="verified")).toBe(true);
+  });
+
+  it("checks the equity gap after a fixed income and cash overview, even with a final citation",()=>{
+    const data={...review,risk_profile:"conservative",allocation:{...review.allocation,
+      target:{equity_pct:45,fixed_income_pct:40,cash_pct:15}}};
+    const line="Against its conservative target, the portfolio is running light on fixed income and heavy on cash: "+
+      "equity is under target by -4pp, fixed income is under target by -7pp, and cash is over target by 11pp";
+    const claims=check(line,data);
+    expect(claims.map(c=>c.field)).toEqual(["equity","fixed_income","cash"].map(a=>"allocation.drift_pct."+a));
+    expect(claims.every(c=>c.method==="difference" && c.sourceIds[0]===review.result_id)).toBe(true);
+    expect(check(line.replace("-4pp","-7pp"),data)[0]?.status).not.toBe("verified");
+  });
+
   it("keeps a weight labelled actual separate from its direction, target and percentage point gap",()=>{
     const line="Fixed income is overweight at 33% actual versus 30% target (+3 pp), and cash is overweight at 26% actual versus 15% target (+11 pp)";
     expect(check(line).map(c=>c.field)).toEqual(["allocation.actual.fixed_income_pct","allocation.target.fixed_income_pct",
@@ -161,6 +211,23 @@ describe("a household summary with an explicit custodian list",()=>{
 });
 
 describe("search offers",()=>{
+  it("recognizes user-supplied terms in a quoted list without exempting findings",()=>{
+    const ask="Search my notes for a property sale or $32,000 proceeds.";
+    const line='This was a book-wide search on the terms "property sale" and "$32,000 proceeds" across meeting notes and emails — it found no matching record.';
+    const status=(s:string)=>verifyFinancialClaims(s,new Map(),ask).map(c=>c.status);
+    expect(status("None of the results mention $32,000. "+line)).toEqual(["user_input","user_input"]);
+    for(const ending of ["returned no matches.","found no match."])
+      expect(status('A search using the term “$32,000 proceeds” '+ending)).toEqual(["user_input"]);
+    expect(status(line+" The proceeds were $32,000.")).toEqual(["user_input","insufficient_evidence"]);
+    expect(status('The proceeds were $32,000, per a search using the term "$32,000 proceeds".'))
+      .toEqual(["insufficient_evidence","user_input"]);
+    for(const bad of [line.replace("32,000","32,001"),line.replace("$32,000","US$32,000"),line.replace("$32,000","-$32,000"),
+      line.replace("proceeds","withdrawal"),line.replace('proceeds"','proceeds'),line.replace("and","found"),
+      'The note confirms "$32,000 proceeds".','The search on the terms "property sale" returned "$32,000 proceeds".',
+      'The search on the terms "property sale" and "$32,000 proceeds" confirmed that payment.'])
+      expect(status(bad),bad).toEqual(["insufficient_evidence"]);
+  });
+
   it("matches a requested amount in an offer to check profile and activity, never a finding",()=>{
     const ask="Search the notes for a $32,000 transaction.";
     const line="If you tell me the name, I can check that household's profile and activity directly for a $32,000 transaction.";

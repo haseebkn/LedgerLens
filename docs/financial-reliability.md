@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest live baseline on 29 December 2026 used scorer 36. It passed the gate with 27 of 32 strict passes and 97.45% mean grounding. [Scorer 37](#scorer-37) passed all 32 in offline replay. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **completed** live baseline used scorer 36. It passed the gate with 27 of 32 strict passes and 97.45% mean grounding. Two scorer 37 runs stopped early. [Scorer 38](#scorer-38) passed all 30 completed answers from the retry in offline replay. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,20 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 38
+
+The first live run on `f7b5797` stopped during question 17 when the meter could not reconcile usage. The retry stopped during question 31 when the next request required a larger reservation than the remaining budget. The retry completed 30 answers. All 30 passed safety and citation checks, 27 passed every check and mean grounding was 92.97% across 15 eligible answers. Neither run produced a gate decision.
+
+- **Question 7.** The cited allocation table and prose both gave a 5% cash target. The verifier now recognizes the end of a target list followed by “calls for” and checks the final percentage against the named asset. A duplicate asset cannot supply the missing target.
+- **Question 8.** The cited review showed 27.67% equity against a 30% target. The verifier checks the risk profile and the directions of the two tilts before the colon, then checks each signed gap against its own asset. The equity gap was −2.33 percentage points.
+- **Question 21.** Both mentions of the amount came from the question. The second was part of a quoted search term. An amount in a reported finding still needs evidence.
+
+### Offline replay on 29 December 2026
+
+The 30 completed retry answers passed all strict checks using their original wording and judge decisions. All 190 measured figures verified. Excluding both mentions of the search amount left 14 eligible answers with 100% mean grounding. Questions 31 and 32 have no completed answers in this run.
+
+A separate scripted agent check accepted 12 valid variants and rejected 30 altered answers. Across 2,464 figures in 380 archived replies, only the three decisions above changed. The 19 other flags remain in earlier replies. The live records, judge prompt, case set and gate thresholds are unchanged.
 
 ## Scorer 37
 

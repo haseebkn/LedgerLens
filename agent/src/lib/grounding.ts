@@ -871,6 +871,31 @@ function* recordCounts(text: string) {
   }
 }
 
+// A quoted list describes the query, even when "and" separates its terms.
+// Only exempt the term containing this token, never a result after the list.
+function quotedSearchInput(sentence:string, token:Token, question:string):boolean {
+  if (token.kind!=="amount" || token.conflict) return false;
+  const start = /\bsearch (?:on|using|with) (?:the )?(?:search )?(?:terms?|phrases?|keywords?):?\s+/i.exec(sentence);
+  if (!start) return false;
+  const item = /"[^"“”\n]+"|“[^"“”\n]+”/y;
+  const separator = /\s*(?:,\s*(?:and |or )?|(?:and|or)\s+)/iy;
+  let pos = start.index + start[0].length;
+  let matched = false;
+  while (true) {
+    item.lastIndex = pos;
+    const term = item.exec(sentence);
+    if (!term) return false;
+    if (pos < token.index && token.index + token.figure.length < item.lastIndex)
+      matched = question.toLowerCase().includes(term[0].slice(1,-1).toLowerCase());
+    pos = item.lastIndex;
+    separator.lastIndex = pos;
+    if (!separator.test(sentence)) break;
+    pos = separator.lastIndex;
+  }
+  const tail = sentence.slice(pos).replace(/^ across (?:meeting )?(?:notes|emails)(?: and (?:notes|emails))?/i,"");
+  return matched && /^(?:\s+(?:[—–-]\s*it\s+)?(?:found|returned) no (?:matching )?(?:records?|results?|match(?:es)?))?[.!]?$/i.test(tail);
+}
+
 function refersToUserInput(sentence: string, index: number, length: number): boolean {
   // A search term or an attributed input is not a claim that the records contain it.
   // Limit the reference to this clause so a new assertion needs its own evidence.
@@ -988,6 +1013,7 @@ function qualifiedPrefix(before: string, last: string) {
 // label names the figure it touches. Reading the neighbour's label instead both
 // rejects a correct cash balance and accepts a market value stated as cash.
 const ASSET_LABEL = "equity|equities|fixed[ -]income|cash";
+const assetKey = (label:string) => label.toLowerCase().replace(/^equities$/, "equity").replace(/[ -]/,"_");
 const AMOUNT_LABEL = "cost basis|(?:market|holding|account|portfolio) value|aum|assets under management|worth|cash balances?|" + ASSET_LABEL +
   "|gains?|loss(?:es)?|dividends?|fees?|contributions?|withdrawals?|(?:cash )?(?:in|out)?flows?";
 const ROUGHLY = "\\s*(?:about|approximately|around|nearly|roughly|~)?\\s*";
@@ -1054,15 +1080,26 @@ const CURRENT_BALANCE = /\b(?:though|whereas)\s+(?:the\s+)?current cash balance\
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  const supportsTilt = (asset:string, direction:string) => {
+    const sign = /^(below|under|light)$/i.test(direction) ? -1 : 1;
+    return facts.some(f=>f.field==="allocation.drift_pct."+assetKey(asset) &&
+      f.method==="difference" && !f.incomplete && Math.sign(f.value)===sign);
+  };
+  // A pair of qualitative tilts before a colon can name a different asset
+  // than the first numeric gap. Preserve offsets and bind each gap locally.
+  const tilts = /^Against (?:its|their|the) ([\w-]+) target, the portfolio is (?:running )?(light|heavy) on (equity|fixed[ -]income|cash) and (light|heavy) on (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is (?:under|over) target by )/i.exec(sentence);
+  if (tilts) {
+    if (tilts[1]!.toLowerCase()!==profile || assetKey(tilts[3]!)===assetKey(tilts[5]!) ||
+        !supportsTilt(tilts[3]!,tilts[2]!) || !supportsTilt(tilts[5]!,tilts[4]!)) return;
+    return " ".repeat(tilts[0].length)+sentence.slice(tilts[0].length);
+  }
   // A qualitative summary may end with the *opposite* direction for
   // the other two assets. Check all three before isolating the signed gaps.
   const overview = /^(?:their |the )?(?:actual )?(equity|fixed[ -]income|cash) allocation (?:sits|is|stands) (?:well )?(below|above) (?:the |their )?(?:([\w-]+) )?target, with (equity|fixed[ -]income|cash) and (equity|fixed[ -]income|cash) both (under|over)weight relative to target [—–-] (?=(?:equity|fixed[ -]income|cash) is [+\u2212-]?\d)/i.exec(sentence);
   if (overview) {
-    const assets = [overview[1]!,overview[4]!,overview[5]!].map(a=>a.toLowerCase().replace(/[ -]/,"_"));
+    const assets = [overview[1]!,overview[4]!,overview[5]!].map(assetKey);
     if (new Set(assets).size!==3 || (overview[3] && overview[3].toLowerCase()!==profile) ||
-        !assets.every((asset,i)=>facts.some(f=>f.field==="allocation.drift_pct."+asset &&
-          f.method==="difference" && !f.incomplete && Math.sign(f.value)===
-            (/^(below|under)$/i.test(i===0 ? overview[2]! : overview[6]!) ? -1 : 1)))) return;
+        !assets.every((asset,i)=>supportsTilt(asset,i===0 ? overview[2]! : overview[6]!))) return;
     return " ".repeat(overview[0].length)+sentence.slice(overview[0].length);
   }
   const stated = /\btarget:\s+(equity|fixed[ -]income|cash) (?:sits|stands|is) at\s+(?=\d)/i.exec(sentence);
@@ -1597,12 +1634,13 @@ function applyDirection(token: Token, left: string, right: string, trades: boole
   const context = left.slice(-45).replace(/\bunrealized gains?\b/gi, "") + " " +
     right.split(/[\d$[(]|\bnet of\b/i)[0]!.slice(0, 28);
   if (/\bcontributions and withdrawals together\b/i.test(left)) return token;
+  const prefix = token.kind==="percentage_point" && /\b(under|over) (?:the )?target by\s*$/i.exec(left)?.[1]?.toLowerCase();
   const direction = token.kind==="percentage_point" && (
     /^\s*(above|below)\s+(?:the\s+)?\d+(?:\.\d+)?%\s+target\b/i.exec(right)?.[1] ??
     /^\s*(under|over)(?=\s*(?:(?:the )?target\b|[.,\[]|$))/i.exec(right)?.[1]
   )?.toLowerCase();
-  const neg = negative.test(context) || direction==="below" || direction==="under" || (trades && /\b(?:buys?|bought|purchased?)\b/i.test(context));
-  const pos = positive.test(context) || direction==="above" || direction==="over" || (token.kind === "amount" && /\bcontribut(?:ed|ing)\b/i.test(context));
+  const neg = negative.test(context) || prefix==="under" || direction==="below" || direction==="under" || (trades && /\b(?:buys?|bought|purchased?)\b/i.test(context));
+  const pos = positive.test(context) || prefix==="over" || direction==="above" || direction==="over" || (token.kind === "amount" && /\bcontribut(?:ed|ing)\b/i.test(context));
   const conflict = !!token.conflict || (neg && (pos || token.figure.includes("+"))) || (pos && token.value < 0);
   return { ...token, value: neg ? -Math.abs(token.value) : token.value, conflict };
 }
@@ -1628,6 +1666,8 @@ function tableMeasure(headers: string[], sentence: string, column: string, token
   return undefined;
 }
 
+const TARGET_LIST_END = new RegExp("^("+ASSET_LABEL+")\\s+calls for\\s*[.!]?$","i");
+
 // Follow a series only through complete asset/value pairs. Headings can
 // precede either order. A new measure or a broken item ends inheritance.
 function allocationList(sentence:string, token:Token) {
@@ -1635,7 +1675,7 @@ function allocationList(sentence:string, token:Token) {
   const clean = (s:string) => s.replace(CITATION_PATTERN,"").replace(/[*_]/g,"").trim();
   const before = clean(sentence.slice(0,token.index)).split(/[;|)]/).at(-1)!;
   const parts = before.split(/\s*(?:\/|,|\band\b)\s*/i).filter(Boolean);
-  const after = clean(sentence.slice(token.index+token.figure.length)).split(/[,;/|).]|\band\b/i)[0]!.trim();
+  const rest = clean(sentence.slice(token.index+token.figure.length));
   const asset = /^(?:fixed[ -]income|equity|equities|cash)$/i;
   const prefix = parts.at(-1) ?? "";
   const head = /\b(policy|targets?|targeting|actual|current|conservative|balanced|growth)\b(?:\s+(?:weights?|allocations?|mix|is|are|of))*\s*:?\s*/gi;
@@ -1644,6 +1684,15 @@ function allocationList(sentence:string, token:Token) {
   const items = before.slice(role.index + role[0].length).split(/\s*(?:\/|,|\band\b)\s*/i);
   const tail = items.pop()!.trim();
   if (items.some(item => item && (!/[\d.]+%/.test(item) || !asset.test(item.replace(/[\d.]+%/,"").trim())))) return;
+  // In "the target mix of ... / 5% cash calls for", the closing verb
+  // belongs to the list, not to a new measure of cash.
+  const closing = !tail && items.length && /^target/i.test(role[1]!) && TARGET_LIST_END.exec(rest);
+  const after = closing ? closing[1]! : rest.split(/[,;/|).]|\band\b/i)[0]!.trim();
+  if (closing) {
+    const labels = items.filter(Boolean).map(item=>item.replace(/[\d.]+%/,"").trim());
+    labels.push(after);
+    if (new Set(labels.map(assetKey)).size!==labels.length) return "invalid";
+  }
   if (!asset.test(tail || after)) return items.length && (!tail || asset.test(prefix)) ? "invalid" : undefined;
   if (tail && after && /\b(?:policy|targets?|drift|actual)\b/i.test(after)) return "invalid";
   return /actual|current/i.test(role[1]!) ? "actual" : "target";
@@ -1671,7 +1720,7 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
   if (token.kind === "percentage_point" || token.kind === "percentage") {
     const respective = token.kind === "percentage" && !scope.symbol ? respectiveTarget(sentence, token) : undefined;
     if (respective !== undefined) return field => field === respective;
-    if (token.kind === "percentage" && /\b(?:drift|overweight|underweight|(?:above|below) (?:the )?target)\b/i.test(clause)) {
+    if (token.kind === "percentage" && /\b(?:drift|overweight|underweight|(?:above|below) (?:the )?target|(?:under|over) (?:the )?target by)\b/i.test(clause)) {
       return () => false;
     }
     if (/\b(?:inflation|interest|tax|expense ratio|yield|growth rate|volatility|discount|commission)\b/i.test(clause)) {
@@ -1694,8 +1743,9 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
     }
     const assetLabel = /\b(equit(?:y|ies)|fixed[ -]income|cash)\b/i;
     const precedingAsset = [...sentence.slice(0, token.index).matchAll(/\b(equit(?:y|ies)|fixed[ -]income|cash)\b/gi)].at(-1)?.[1];
-    const asset = (clause.match(assetLabel)?.[1] ?? precedingAsset ?? sentence.match(assetLabel)?.[1] ?? "")
-      .toLowerCase().replace(/equities/, "equity").replace(/[ -]/, "_");
+    // "More cash than the target mix of 60% equity ..." starts a new list.
+    const label = /\bthan (?:the )?(?:stated )?target (?:allocation|mix) of\s*$/i.test(left) ? right : clause;
+    const asset = assetKey(label.match(assetLabel)?.[1] ?? precedingAsset ?? sentence.match(assetLabel)?.[1] ?? "");
     if (!asset && /\b[a-z]+\s*(?:is|was|were|are|of|:|=)\s*$/i.test(left) &&
         !/\b(?:allocation|weight|target|actual|drift|exposure)\b/i.test(clause)) {
       return field => !/(?:^|\.)(?:accounts|holdings|allocation)\.|(?:^|\.)(?:weighted_ytd_return_pct|ytd_return_pct|weight_pct)$/.test(field);
@@ -2592,7 +2642,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       claims.push(claim);
       positions.set(claim,token);
       if (inputs.some(t => t.kind === kind && t.value === value && t.unit === unit) &&
-        refersToUserInput(sentence, token.index, figure.length)) {
+          (refersToUserInput(sentence, token.index, figure.length) || quotedSearchInput(sentence,token,userMessage))) {
         Object.assign(claim, { status: "user_input", reason: "attributed_input", method: "user_input" });
         continue;
       }
