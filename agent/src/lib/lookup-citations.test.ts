@@ -13,6 +13,45 @@ function lookup(name:string, record:object) {
   return {check,fix};
 }
 
+describe("counts in prose",()=>{
+  it("keeps adjacent counts and parses complete written numerals without borrowing a suffix",()=>{
+    const values=(s:string)=>verifyFinancialClaims(s,new Map()).map(c=>[c.kind,c.value]);
+    expect(values("Two clients and six accounts")).toEqual([["count",2],["count",6]]);
+    for (const space of ["-","‐","‑"," ","  ","\u00a0"])
+      expect(values("thirty"+space+"six active accounts")).toEqual([["count",36]]);
+    expect(values("Thirteen accounts, twenty shares, thirty‑six tasks and forty two positions"))
+      .toEqual([["count",13],["count",20],["count",36],["count",42]]);
+    expect(values("one hundred and fifteen accounts and ninety-nine households"))
+      .toEqual([["count",115],["count",99]]);
+    expect(values("Eighty-six dollars across twenty-one accounts")).toEqual([["amount",86],["count",21]]);
+    expect(values("One million three hundred and twenty-two thousand shares")).toEqual([["count",1322000]]);
+    for (const s of ["thirty days before the review","thirty percent of accounts",
+      "one thirty-six accounts","thirty nineteen accounts","twenty zero accounts"])
+      expect(values(s),s).toEqual([]);
+  });
+
+  it("checks every household before accepting a shared active account count",()=>{
+    const clients=["hh_a","hh_b","hh_c"].map(row_id=>({row_id,household_id:row_id,
+      account_count:2,custodians:["Lake Trust","Bay Clearing"]}));
+    const search={result_id:"computed_clients_list",clients,client_count:3,truncated:false};
+    const intro="Three households [computed_clients_list]. ";
+    const summary="All three hold two active accounts each across Lake Trust and Bay Clearing [computed_clients_list].";
+    const {check}=lookup("find_clients",search);
+    expect(check(intro+summary).map(c=>c.status)).toEqual(["verified","verified"]);
+    const mixed=lookup("find_clients",{...search,clients:[clients[0],{...clients[1],account_count:3},clients[2]]});
+    expect(mixed.check(intro+summary).at(-1)).toMatchObject({status:"unsupported",reason:"inconsistent_client_accounts"});
+    expect(check(intro+"All 3 have 2 active accounts each [computed_clients_list].").at(-1)?.field).toBe("clients.account_count");
+    for(const bad of [summary,intro+summary.replace("three","four"),intro+summary.replace("two","three"),
+      intro+summary.replace("Lake Trust","Bay Clearing"),intro+summary.replace("Bay Clearing","Other Firm"),
+      intro+summary.replace("active","closed"),intro+summary.replace("computed_clients_list","hh_a")])
+      expect(check(bad).at(-1)?.status,bad).not.toBe("verified");
+    for(const change of [{truncated:true},{client_count:4},{clients:[clients[0],clients[0],clients[2]]},
+      ...[{custodians:["Lake Trust"]},{account_count:null}].map(fields=>
+        ({clients:[clients[0],{...clients[1],...fields},clients[2]]}))])
+      expect(lookup("find_clients",{...search,...change}).check(intro+summary).at(-1)?.status).not.toBe("verified");
+  });
+});
+
 describe("review counts",()=>{
   it("distinguishes an offer to prepare a draft from an assertion about records",()=>{
     const check=(s:string)=>verifyFinancialClaims(s,new Map());

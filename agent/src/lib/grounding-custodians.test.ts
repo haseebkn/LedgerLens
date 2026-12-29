@@ -84,6 +84,48 @@ describe("custodian totals", () => {
   });
 });
 
+describe("AUM comparisons with a count at each custodian", () => {
+  const comparison = `Cedar Clearing holds more total AUM across your book, with ${C} across fourteen active accounts ${cite}, ` +
+    `compared to Birch Custody's ${B} across seventeen active accounts ${cite}.`;
+  it("binds each figure to the exact row even when the source uses aliases and reverse order", () => {
+    const result = claims(comparison + ` The difference is ${GAP} in Cedar Clearing's favor ${cite}.`,
+      { ...totals, rows: [...totals.rows].reverse() });
+    expect(result.map(c => c.field)).toEqual(["rows.1.total_aum", "rows.1.account_count", "rows.0.total_aum",
+      "rows.0.account_count", "custodians.aum_difference"]);
+    expect(result.every(c => c.status === "verified" && c.sourceIds.join() === totals.result_id)).toBe(true);
+  });
+  it("also checks the reverse comparison with a mixed count format", () => {
+    const answer = `Birch Custody holds less total AUM across your book, with ${B} across 17 active accounts ${cite}, ` +
+      `compared with Cedar Clearing's ${C} across fourteen active accounts ${cite}.`;
+    expect(verified(answer)).toEqual([B, "17 active accounts", C, "fourteen active accounts"]);
+    expect(verified(answer.replace("less", "more"))).toEqual([]);
+  });
+  it("does not borrow the other custodian's values", () => {
+    const swapped = comparison.replace(C, B).replace(`'s ${B}`, `'s ${C}`);
+    expect(verified(swapped)).toEqual(["fourteen active accounts", "seventeen active accounts"]);
+    expect(verified(comparison.replace("fourteen", "17").replace("seventeen", "fourteen"))).toEqual([C, B]);
+  });
+  it.each([
+    ["more", "less"], ["your book", "your household"], ["active", "closed"], ["active", "RRSP"],
+    ["seventeen active accounts", "seventeen active accounts in an RRSP"],
+    ["Birch Custody", "Birch Bank"], ["Cedar Clearing", "Pine Clearing"], [cite, "[computed_pgquery_other]"],
+  ])("rejects comparisons with a changed qualifier or source: %s to %s", (from, to) => {
+    const answer = comparison.replace(from, to);
+    expect(verified(answer)).toEqual([]);
+    expect(verified(answer.replace("fourteen", "14").replace("seventeen", "17"))).toEqual([]);
+  });
+  it("needs a complete, certified, active custodian grouping", () => {
+    expect(verified(comparison.replaceAll(cite, ""))).toEqual([]);
+    expect(verified(comparison.replaceAll(cite, "[computed_pgquery_other]"))).toEqual([]);
+    for (const change of [{ grouped_by: "household" }, { account_scope: "all" }, { truncated: true },
+      { combined_aum: false }, { verified_columns: { custodian: "custodian", account_count: "n" } },
+      { population_household_id: "hh_1" }, { verified_columns: {custodian: "custodian", total_aum: "total_aum"} },
+      { rows: [...totals.rows, totals.rows[0]] }]) {
+      expect(verified(comparison, { ...totals, ...change })).toEqual([]);
+    }
+  });
+});
+
 describe("the gap between two custodians", () => {
   it.each([
     [`That's a difference of roughly ${GAP} in favor of Cedar Clearing ${cite}.`, `That's a difference of roughly ${GAP} in favor of Birch Custody ${cite}.`],
@@ -165,6 +207,13 @@ describe("the gap between two custodians", () => {
 describe("recorded custodian answers", () => {
   const real = { ...totals, rows: [{ custodian: "Harbour Clearing", total_aum: "7385505.89", n: "36" }, { custodian: "Northstar Custody", total_aum: "6570634.40", n: "37" }] };
   const asked = "Which custodian holds more total AUM across my book \u2014 Harbour Clearing or Northstar Custody?";
+  it("verifies the cited balances, written counts and signed difference", () => {
+    const answer = `Harbour Clearing holds more total AUM across your book, with $7,385,505.89 across thirty-six active accounts ${cite}, ` +
+      `compared to Northstar Custody's $6,570,634.40 across thirty-seven active accounts ${cite}. ` +
+      `The difference is $814,871.49 in Harbour Clearing's favor ${cite}.`;
+    expect(verified(answer, real, asked)).toEqual(["$7,385,505.89", "thirty-six active accounts", "$6,570,634.40",
+      "thirty-seven active accounts", "$814,871.49"]);
+  });
   it("verifies the first attempt's bullets and difference", () => {
     const answer = `Harbour Clearing holds more total AUM across your book than Northstar Custody.\n\n- **Harbour Clearing**: $7,385,505.89 across 36 active accounts ${cite}\n- **Northstar Custody**: $6,570,634.40 across 37 active accounts ${cite}\n\n` +
       `That's a difference of roughly $814,871.49 in favor of Harbour Clearing, despite Northstar having one more active account ${cite}.`;

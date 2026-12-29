@@ -16,6 +16,7 @@ const ledger = {
 const header = "- 2026-06-10 Check-In: Ari confirmed a change of address [note_meeting]. ";
 const recap = "She also mentioned contributing $900 across her RRSP and TFSA in May — confirmed in the ledger as $650 RRSP [txn_a] and $250 TFSA [txn_b], totaling $900 for May [computed_activity_may].";
 const line = header + recap;
+const split = header + "She also mentioned contributing to her RRSP and TFSA in May — the ledger confirms $900 in contributions that month, split as a $650 RRSP contribution and a $250 TFSA contribution [computed_activity_may].";
 const verify = (answer = line, activity: object = ledger, meeting: object = review, replace?: object) => {
   const evidence = extractEvidence(JSON.stringify(activity), extractEvidence(JSON.stringify(meeting)));
   if (replace) extractEvidence(JSON.stringify(replace), evidence);
@@ -23,6 +24,38 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
 };
 
 describe("reported contributions reconciled with itemized ledger activity", () => {
+  it("binds a single activity citation to the total and both typed legs even when net flows differ", () => {
+    const withdrawal = { ...first, row_id: "txn_out", txn_type: "withdrawal", amount: -150 };
+    const activity = { ...ledger, transactions: [...ledger.transactions, withdrawal],
+      totals: { ...ledger.totals, transaction_count: 4, withdrawals: -150, net_flows: 750 } };
+    expect(verify(split, activity).map(c => [c.status, c.field, c.sourceIds])).toEqual([
+      ["verified", "totals.contributions", [ledger.result_id]],
+      ["verified", "transactions.2.amount", [ledger.result_id]],
+      ["verified", "transactions.0.amount", [ledger.result_id]],
+    ]);
+    expect(verify(split.replace("$900", "$750"), activity).every(c => c.status !== "verified")).toBe(true);
+    const reversed = split.replace("May", "May 2026").replace("$650 RRSP contribution and a $250 TFSA", "$250 TFSA contribution and a $650 RRSP");
+    expect(verify(reversed).map(c => c.field)).toEqual(["totals.contributions", "transactions.0.amount", "transactions.2.amount"]);
+  });
+  it("rejects a split when the speaker, date, ledger, accounts, signs or amounts conflict", () => {
+    for (const bad of [
+      split.replace("Ari", "Jo"), split.replace("06-10", "06-09"), split.replace("note_meeting", "note_missing"),
+      split.replace(header, ""), split.replace("May", "May 2025"), split.replace("May", "April"),
+      split.replace("RRSP and", "Taxable and"), split.replace("$650 RRSP", "$650 TFSA"),
+      split.replace("$250", "$251"), split.replace("$900", "$901"), split.replace("$650", "-$650"),
+      split.replace("$250", "USD $250"), split.replace("_may", "_other"),
+    ]) expect(verify(bad).every(c => c.status !== "verified"), bad).toBe(true);
+    for (const record of [
+      { ...ledger, transactions_truncated: true }, { ...ledger, partial_result: true },
+      { ...ledger, household_id: "hh_another" }, { ...ledger, totals: { ...ledger.totals, transaction_count: 4 } },
+      { ...ledger, transactions: ledger.transactions.map(t => ({ ...t, account_id: "acct_same" })) },
+      { ...ledger, transactions: ledger.transactions.map(t => ({ ...t, txn_date: "2026-04-03" })) },
+      { ...ledger, transactions: [first, { ...second, txn_type: "buy" }] },
+    ]) expect(verify(split, record).every(c => c.status !== "verified")).toBe(true);
+    expect(verify(split, ledger, { ...review, recent_meetings: [{ ...note, excerpt: excerpt.replace("I put", "I plan to put") }] })
+      .every(c => c.status !== "verified")).toBe(true);
+  });
+
   it("binds both totals to the cited month and each detail to its own transaction", () => {
     for (const answer of [line, line.replaceAll("May", "May 2026").replace("Ari", "Ari Park")]) {
       expect(verify(answer).map(c => [c.status, c.field, c.sourceIds])).toEqual([

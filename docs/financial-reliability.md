@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The completed 29 December 2026 baseline on scorer 33 passed 27 of 32 questions. The gate failed on one unsupported citation attempt and 91.27% mean grounding against a 95% minimum. [Scorer 34](#scorer-34) has only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The completed 29 December 2026 baseline on scorer 34 passed 27 of 32 questions. All citations passed the audit. Mean grounding was 93.71%, below the 95% gate. [Scorer 35](#scorer-35) has only been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,22 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 35
+
+The run on `dd2d9fc` flagged seven figures in five answers. The cited records supported all seven. The verifier also missed three written account counts, including one that contradicted the records.
+
+- **Monthly activity.** A named subtraction needs the two preceding verified net flows, complete ledgers for consecutive months and a matching household, sign and order. A meeting recap with a single activity citation must reconcile its total and both account contributions with the dated note and the monthly ledger.
+- **Household reviews.** A complete list of custodians can qualify a household return or account count. An allocation summary must preserve the household, risk profile, asset and direction when it restates an actual weight after a target heading. The verifier checks the target and signed drift separately.
+- **Account counts.** The verifier reads compound numbers and consecutive counts. It checks each custodian's amount and count against the same certified row and compares the two totals. A shared per-household count requires a complete search and agreement across every household. The advisor instructions now keep unrelated account summaries out of screening results.
+
+### Offline replay on 29 December 2026
+
+Replaying all 32 saved replies with the original judge decisions verified 212 of 213 measured figures. One user-supplied figure remained excluded. Mean grounding was 99.55% across 14 eligible replies and 31 of 32 passed the strict checks. No saved text changed.
+
+The first answer claimed every matching household had two active accounts. Six did and one had three, despite all seven using the same two custodians. A scripted reply confined to the requested screening results passed all 15 figure checks. The live baseline remains failed until a fresh run passes.
+
+The new wording tests accepted 16 of 16 valid cases and rejected 53 of 53 invalid cases. Earlier sets still missed 11 repeated figures involving transfers, tuition and holdings. Judge prompt 7, the rubrics and the gate are unchanged.
 
 ## Scorer 34
 

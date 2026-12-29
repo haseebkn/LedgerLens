@@ -50,6 +50,52 @@ describe("monthly cash flow statements", () => {
 
 describe("month-over-month changes", () => {
   const change = "That's a $400 increase in net inflows month-over-month, comparing [computed_activity_may] to [computed_activity_apr].";
+  const amounts = "- May 2026 net flow: $900 [computed_activity_may]\n- April 2026 net flow: $500 [computed_activity_apr]\n\n";
+  const difference = "The difference is an increase of $400 (May minus April), comparing [computed_activity_may] and [computed_activity_apr].";
+  it("resolves a named subtraction of the preceding net flows with the correct sign", () => {
+    for (const line of [difference, difference.replace("May minus April", "May 2026 minus April 2026")]) {
+      expect(verify(amounts + line).at(-1)).toMatchObject({ status: "verified", method: "difference",
+        field: "totals.net_flows", sourceIds: [may.result_id, april.result_id], value: 400 });
+    }
+    const loss = { ...may, totals: { contributions: 900, withdrawals: -1100 },
+      transactions: [...may.transactions, { ...april.transactions[1], row_id: "txn_c", txn_date: "2026-05-14", amount: -1100 }] };
+    const falling = amounts.replace("$900", "-$200") + difference.replace("an increase of $400", "a decrease of $700");
+    expect(verify(falling, ledger(loss)).at(-1)).toMatchObject({ status: "verified", value: 700, method: "difference" });
+    const empty = { ...april, totals: { contributions: 0, withdrawals: 0 }, transactions: [] };
+    expect(verify(amounts.replace("$500", "$0") + difference.replace("$400", "$900"), ledger(may, empty)).at(-1))
+      .toMatchObject({ status: "verified", value: 900, method: "difference" });
+    const december = { ...april, period: { start: "2025-12-01", end: "2026-01-01" },
+      transactions: april.transactions.map(t => ({ ...t, txn_date: "2025-12-20" })) };
+    const january = { ...may, period: { start: "2026-01-01", end: "2026-02-01" },
+      transactions: may.transactions.map(t => ({ ...t, txn_date: "2026-01-05" })) };
+    const acrossYears = amounts.replace("May", "January").replace("April 2026", "December 2025") +
+      difference.replace("May minus April", "January minus December");
+    expect(verify(acrossYears, ledger(january, december)).at(-1)?.status).toBe("verified");
+    expect(verify(acrossYears.replace("December 2025", "December 2026"), ledger(january, december)).at(-1)?.status)
+      .not.toBe("verified");
+  });
+  it("requires both cited periods, an unambiguous measure and two complete reconciled ledgers", () => {
+    for (const bad of [
+      difference, amounts.replace("$500", "$600") + difference, amounts.replace("net flow", "contributions") + difference,
+      amounts + "Now compare their fees.\n" + difference,
+      ...[
+        difference.replace("May minus April", "April minus May"), difference.replace("May minus", "May 2025 minus"),
+        difference.replace("April", "June"), difference.replace("May", "Unknown"),
+        difference.replace("increase", "decrease"), difference.replace("$400", "-$400"),
+        difference.replace("$400", "$900"), difference.replace("$400", "USD $400"),
+        difference.replace("_apr", "_may"), difference.replace("_apr", "_other"),
+        difference.replace("_may", "_tmp").replace("_apr", "_may").replace("_tmp", "_apr"),
+        difference.replace(" and [computed_activity_apr]", "").replace("$400", "$900"),
+      ].map(line => amounts + line),
+    ]) expect(verify(bad).at(-1)?.status, bad).not.toBe("verified");
+    for (const record of [
+      { ...may, transactions_truncated: true }, { ...may, household_id: "hh_other" },
+      { ...may, transactions: [may.transactions[0]] }, { ...may, transactions: [] },
+      { ...may, totals: { ...may.totals, transaction_count: 3 } },
+      { ...may, transactions: may.transactions.map(t => ({ ...t, txn_date: "2026-04-10" })) },
+      { ...may, transactions: may.transactions.map(t => ({ ...t, txn_date: undefined })) },
+    ]) expect(verify(amounts + difference, ledger(record)).at(-1)?.status).not.toBe("verified");
+  });
   it("subtracts the two recomputed totals in citation order, including across a year boundary", () => {
     expect(verify(change)).toMatchObject([{ status: "verified", method: "difference", value: 400,
       sourceIds: [may.result_id, april.result_id], field: "totals.net_flows" }]);

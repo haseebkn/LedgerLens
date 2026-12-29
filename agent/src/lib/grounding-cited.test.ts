@@ -20,6 +20,25 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("treats the weight after a profile target heading as the actual for the repeated asset",()=>{
+    const data={...review,household_name:"Ari & Bo Park",risk_profile:"balanced"};
+    const line="The Parks' actual allocation is significantly underweight equity versus their balanced target: equity sits at 41% against a 55% target, a drift of -14pp";
+    const claims=check(line,data);
+    expect(claims.map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity"]);
+    expect(claims.every(c=>c.status==="verified" && c.sourceIds[0]===review.result_id)).toBe(true);
+    const cash="Ari & Bo Park’s allocation is overweight cash vs. the balanced target: cash stands at 26% versus a 15% target, a drift of +11pp";
+    expect(check(cash,data).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    for(const bad of [
+      line.replace("41%","55%"),line.replace("55%","41%"),line.replace("-14pp","+14pp"),
+      line.replace("equity sits","cash sits"),line.replace("underweight","overweight"),
+      line.replace("balanced","growth"),line.replace("Parks","Lees"),line.replace("actual","RRSP"),
+      line.replace("actual","Lake Trust"),line.replace("actual","2025-01-01"),
+      line.replace("41%","41% of invested assets"),cash.replace("overweight","underweight"),
+    ]) expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(line,{...data,accounts:data.accounts.slice(1)})[0]?.status).not.toBe("verified");
+    expect(check(line,review)[0]?.status).not.toBe("verified");
+  });
+
   it("applies a shared direction to both point differences, never to the adjacent policy target",()=>{
     const line="Equity is underweight by -14pp against the 55% target, while fixed income (+3pp vs. 30% target) and cash (+11pp vs. 15% target) are both substantially overweight";
     expect(check(line).map(c=>c.field)).toEqual(["equity","fixed_income","cash"].flatMap(a=>

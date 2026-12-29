@@ -1,17 +1,30 @@
 import { z } from "zod/v4";
 
-const schedule = z.array(z.object({
-  row_id:z.string().regex(/^hh_[\w-]+$/), household_id:z.string(), next_review_date:z.iso.date(),
+const household = z.object({row_id:z.string().regex(/^hh_[\w-]+$/), household_id:z.string()});
+const schedule = z.array(household.extend({next_review_date:z.iso.date()})).min(1);
+const accounts = z.array(household.extend({
+  account_count:z.int().nonnegative(), custodians:z.array(z.string().trim().min(1)),
 })).min(1);
+
+function completeList<T extends z.infer<typeof household>>(record:Record<string,unknown>, rows:T[]|undefined) {
+  if (record.truncated!==false || record.has_more || record.partial_result || record.error) return;
+  if (!rows || rows.length!==record.client_count || rows.some(r=>r.household_id!==r.row_id)) return;
+  if (new Set(rows.map(r=>r.row_id)).size===rows.length) return rows;
+}
 
 // A complete client list proves a schedule only if every distinct
 // household in it has a date. A client_count alone cannot prove this.
 export function completeSchedule(record: Record<string, unknown>) {
-  if (record.truncated!==false || record.has_more || record.partial_result || record.error) return;
-  const rows=schedule.safeParse(record.clients).data;
-  if (!rows || rows.length!==record.client_count || rows.some(r=>r.household_id!==r.row_id)) return;
-  const dates=new Map(rows.map(r=>[r.row_id,r.next_review_date]));
-  return dates.size===rows.length ? dates : undefined;
+  const rows=completeList(record,schedule.safeParse(record.clients).data);
+  if (rows) return new Map(rows.map(r=>[r.row_id,r.next_review_date]));
+}
+
+// find_clients reports active account counts independently of the number
+// of custodians. One household can have multiple accounts at the same firm.
+export function completeClientAccounts(record: Record<string, unknown>) {
+  const rows=completeList(record,accounts.safeParse(record.clients).data);
+  if (rows?.every(r=>r.custodians.length<=r.account_count && (!r.account_count || r.custodians.length) &&
+      new Set(r.custodians).size===r.custodians.length)) return rows;
 }
 
 export const scheduledReviewCount = /^All (?:\d+|[a-z]+) have (?:their )?next review dates (?:already )?scheduled(?=[,.!]|$| \[computed_clients_)/i;

@@ -20,11 +20,18 @@ type Amount = Pick<Fact, "value" | "currency"> & { conflict?: boolean };
 const matches = (figure: Amount, fact: Fact) => !figure.conflict && figure.value === fact.value &&
   (!figure.currency || figure.currency === fact.currency);
 
-const recapPattern = new RegExp(
-  "^(?:she|he|they) (?:also )?(?:mentioned|reported) contributing # across (?:her |his |their )?" +
-  "([\\w-]+) (?:and|&) ([\\w-]+) in ([a-z]+)(?: (\\d{4}))?\\s+[—–-]\\s+" +
-  "(?:confirmed|verified) (?:in|by) the ledger as # ([\\w-]+) \\[(txn_[\\w-]+)\\] and # ([\\w-]+) \\[(txn_[\\w-]+)\\]," +
-  " totall?ing # for ([a-z]+)(?: (\\d{4}))? \\[(computed_activity_[\\w-]+)\\]\\.?$", "i",
+const lead = "^(?:she|he|they) (?:also )?(?:mentioned|reported) contributing ";
+const accountPair = "(?:her |his |their )?(?<first>[\\w-]+) (?:and|&) (?<second>[\\w-]+) " +
+  "in (?<month>[a-z]+)(?: (?<year>\\d{4}))?\\s+[—–-]\\s+";
+const activityId = " \\[(?<id>computed_activity_[\\w-]+)\\]\\.?$";
+const recapPattern = new RegExp(lead + "# across " + accountPair +
+  "(?:confirmed|verified) (?:in|by) the ledger as # (?<typeA>[\\w-]+) \\[(?<idA>txn_[\\w-]+)\\] " +
+  "and # (?<typeB>[\\w-]+) \\[(?<idB>txn_[\\w-]+)\\], totall?ing # for (?<closingMonth>[a-z]+)" +
+  "(?: (?<closingYear>\\d{4}))?" + activityId, "i",
+);
+const splitPattern = new RegExp(lead + "to " + accountPair +
+  "the ledger (?:confirms|shows) # in contributions that month, split (?:as|into) " +
+  "(?:a )?# (?<typeA>[\\w-]+) contribution and (?:a )?# (?<typeB>[\\w-]+) contribution" + activityId, "i",
 );
 
 const meeting = /^(?:[-*+] )?(\d{4}-\d\d-\d\d) (?:[^\[\]]{1,120}[:—–] )?([\p{L}'’-]+(?: [\p{L}'’-]+){0,3}) (?:said|noted|confirmed|mentioned|reported) [^\[\]]+ \[(note_[\w-]+)\]\.?$/iu;
@@ -41,48 +48,66 @@ function supportsReport(note: Fact, date: string, incoming: Fact, accounts: stri
   return (report.year ?? String(mostRecent)) === period.year;
 }
 
-// The lead and closing amounts both cite the full monthly statement. The
-// intervening amounts each cite their own transaction, in either order.
+// A reconciled movementGroup covers all external cash flows, excluding
+// trades. Cross-check any reported counts against the unabridged rows.
+export function completeMovements(facts: Fact[]) {
+  const count = facts.find(f => f.field === "transactions")?.value;
+  const rows = facts.filter(f => f.transactionType === "contribution" || f.transactionType === "withdrawal");
+  const group = rows[0]?.movementGroup;
+  const contributions = rows.filter(r => r.transactionType === "contribution").length;
+  const reconciled = count === 0
+    ? ["totals.contributions", "totals.withdrawals"].every(field => facts.find(f => f.field === field)?.value === 0)
+    : !!group?.datedRows && group.size === rows.length && rows.every(f => f.movementGroup === group && !f.incomplete);
+  return reconciled && count !== undefined && count >= rows.length &&
+    facts.every(f => (f.field !== "totals.transaction_count" || f.value === count) &&
+      (f.field !== "totals.contribution_count" || f.value === contributions) &&
+      (f.field !== "totals.withdrawal_count" || f.value === rows.length - contributions));
+}
+
+// A recap cites each leg individually. A split with one trailing activity
+// citation must identify both legs inside that same monthly statement.
 export function reportedContributions(
   text: string, previous: string, figures: Amount[], factsFor: (id: string) => Fact[],
 ) {
-  if (figures.length !== 4) return;
-  const recap = recapPattern.exec(text);
-  if (!recap) return;
-  const [, first, second, month, year, typeA, idA, typeB, idB, closingMonth, closingYear, id] = recap;
+  if (figures.length !== 3 && figures.length !== 4) return;
+  const recap = figures.length === 4;
+  const report = (recap ? recapPattern : splitPattern).exec(text)?.groups;
+  if (!report?.id) return;
+  const { first, second, month, year, typeA, typeB, idA, idB, closingMonth, closingYear, id } = report;
   const accounts = [first!.toLowerCase(), second!.toLowerCase()];
-  const parts = [{ id: idA!, type: typeA!.toLowerCase() }, { id: idB!, type: typeB!.toLowerCase() }];
-  const facts = factsFor(id!);
+  const parts = [
+    { id: idA ?? id, type: typeA!.toLowerCase() },
+    { id: idB ?? id, type: typeB!.toLowerCase() },
+  ];
+  const facts = factsFor(id);
   const incoming = facts.find(f => f.field === "totals.contributions" && !f.incomplete);
   const period = incoming?.period;
   const label = (period?.month ?? month) + " contributions";
   const contributions = facts.filter(f => f.transactionType === "contribution");
-  const count = facts.find(f => f.field === "transactions")?.value;
-  const complete = facts.every(f => (f.field !== "totals.contribution_count" || f.value === contributions.length) &&
-    (f.field !== "totals.transaction_count" || f.value === count));
   const legs = parts.map(p => factsFor(p.id).find(f => contributions.includes(f) && f.movementGroup?.datedRows &&
     !f.incomplete && f.scope.accountType === p.type && f.value > 0));
   const note = meeting.exec(previous.replace(/\*\*/g, ""));
   const owner = incoming?.scope.client?.toLowerCase();
   const start = incoming?.fromDate;
-  const valid = complete && !!incoming && !!period?.household && !!start && !!owner && !!note &&
+  const valid = completeMovements(facts) && !!incoming && !!period?.household && !!start && !!owner && !!note &&
     (note[2]!.toLowerCase() === owner || note[2]!.toLowerCase() === owner.split(" ")[0]) &&
-    month!.toLowerCase() === period.month.toLowerCase() && closingMonth!.toLowerCase() === month!.toLowerCase() &&
-    (!year || year === period.year) && (!closingYear || closingYear === period.year) &&
-    matches(figures[0]!, incoming) && matches(figures[3]!, incoming) &&
+    month!.toLowerCase() === period.month.toLowerCase() && (!year || year === period.year) &&
+    matches(figures[0]!, incoming) &&
+    (!recap || (closingMonth!.toLowerCase() === month!.toLowerCase() && (!closingYear || closingYear === period.year) &&
+      matches(figures[3]!, incoming) && idA !== idB)) &&
     contributions.length === 2 && accounts[0] !== accounts[1] && parts[0]!.type !== parts[1]!.type &&
-    idA !== idB && legs[0]?.movementGroup === legs[1]?.movementGroup &&
+    legs[0] !== legs[1] && legs[0]?.movementGroup === legs[1]?.movementGroup &&
     (!legs[0]?.scope.account || legs[0].scope.account !== legs[1]?.scope.account) &&
     legs.every((f,i) => !!f && accounts.includes(parts[i]!.type) && f.scope.client === incoming.scope.client &&
       matches(figures[i+1]!, f) && !!f.asOf && f.asOf >= start && f.asOf <= note[1]!) &&
     factsFor(note[3]!).some(f => supportsReport(f, note[1]!, incoming, accounts));
-  const total = { id: id!, valid, field: "totals.contributions", left: label, right: "", skipCalc: true };
+  const total = { id, valid, field: "totals.contributions", left: label, right: "", skipCalc: true };
   return [
     { ...total, multiAccounts: accounts },
     ...parts.map((p,i) => ({
       id: p.id, field: legs[i]?.field ?? "", accountType: p.type, valid,
       left: label, right: "", skipCalc: true,
     })),
-    total,
+    ...(recap ? [total] : []),
   ];
 }
