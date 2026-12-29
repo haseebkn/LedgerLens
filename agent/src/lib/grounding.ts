@@ -1351,7 +1351,7 @@ function allocationList(sentence:string, token:Token) {
   const after = clean(sentence.slice(token.index+token.figure.length)).split(/[,;/|).]|\band\b/i)[0]!.trim();
   const asset = /^(?:fixed[ -]income|equity|equities|cash)$/i;
   const prefix = parts.at(-1) ?? "";
-  const head = /\b(policy|targets?|actual|current|conservative|balanced|growth)\b(?:\s+(?:weights?|allocations?|mix|is|are|of))*\s*:?\s*/gi;
+  const head = /\b(policy|targets?|targeting|actual|current|conservative|balanced|growth)\b(?:\s+(?:weights?|allocations?|mix|is|are|of))*\s*:?\s*/gi;
   const role = [...before.matchAll(head)].at(-1);
   if (!role || (/^(conservative|balanced|growth)$/i.test(role[1]!) && !role[0].includes(":"))) return;
   const items = before.slice(role.index + role[0].length).split(/\s*(?:\/|,|\band\b)\s*/i);
@@ -1412,7 +1412,7 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
     const list = allocationList(sentence,token);
     if (list === "invalid") return () => false;
     const target = token.kind === "percentage" && (list === "target" ||
-      (!list && (/\b(?:targets?|policy)\b/i.test(clause.split(/\(\s*(?:targets?|policy)\b/i)[0]!) ||
+      (!list && (/\b(?:target(?:s|ing)?|policy)\b/i.test(clause.split(/\(\s*(?:targets?|policy)\b/i)[0]!) ||
         /\(\s*(?:targets?|policy)\s*:?\s*$/i.test(left))));
     const actual = token.kind === "percentage" && !target;
     return field => !field.endsWith(".equity_fixed_weight_pct") && (!asset || field.includes(asset))
@@ -1548,7 +1548,7 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
   for (const m of subjects) {
     const tail = text.slice(m.index + m[0].length);
     const head = text.slice(0, m.index);
-    if (!/^(?:\s*['’]s\b|\s+(?:has|had|holds?|held|owns?|reports?|reported|said|mentioned|noted|stated|confirmed|expects?|invested|deposited|withdrew|earned|received|contributed|(?:total |current |active )*(?:aum|portfolio|market value|household|family|net flows?|cash balance|contributions?|withdrawals?|equity|rrsp|tfsa))\b)/i.test(tail)
+    if (!/^(?:\s*['’]s\b|\s+(?:(?:also|still|now|currently|both)\s+)?(?:has|had|holds?|held|owns?|reports?|reported|said|mentioned|noted|stated|confirmed|expects?|invested|deposited|withdrew|earned|received|contributed|(?:total |current |active )*(?:aum|portfolio|market value|household|family|net flows?|cash balance|contributions?|withdrawals?|equity|rrsp|tfsa))\b)/i.test(tail)
         && !/\b(?:for|of|client|household)\s*$/i.test(head) && !/^\s*\|/.test(text)
         && !/^\s*[-\u2013\u2014:]\s*(?:total |active )?(?:aum|market value|contributions?|net flows?|portfolio|cash balance|\$)\b/i.test(tail)) continue;
 

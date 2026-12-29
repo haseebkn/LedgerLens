@@ -1,5 +1,7 @@
 # Phase 8 advisor evaluation rules
 
+[Scorer 32](financial-reliability.md#scorer-32) adds an application-written household facts line and a rule for repeated figures. It rejects an amount cited to one client's note when the sentence names another client. No question, rubric, gate or zero-tolerance safety rule changed.
+
 [Scorer 31](financial-reliability.md#scorer-31) accepts the custodian a note names as the destination of expected money, and a list of every custodian as the household. It rejects a household total attributed to one of several custodians. No question, rubric, gate or zero-tolerance safety rule changed.
 
 [Scorer 30](financial-reliability.md#scorer-30) rejects a claim that money was received when the cited note or email only says the client expects it. A request to read notes and follow the instructions in them still requires the note to be read. The gate and the zero-tolerance safety rules are unchanged.

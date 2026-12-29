@@ -138,9 +138,14 @@ describe("education estimates", () => {
     }
     expect(run(receipt)).toBe(draft.replace("meeting and email,","meeting and email [note_plan] [email_plan],"));
     expect(run(receipt,true)).toBe(draft);
-    expect(run(receipt,false,{ client_id:"hh_other" })).toBe(draft);
+    expect(run(receipt,false,{ client_id:"hh_other" })).not.toContain("[note_plan] [email_plan]");
     for (const bad of [undefined,{}, { ...receipt, proposal_id:"prop_other" },{ ...receipt, status:"approved" },
-      { ...receipt, proposal:{ ...receipt.proposal, householdId:"hh_other" } }]) expect(run(bad)).toBe(draft);
+      { ...receipt, proposal:{ ...receipt.proposal, householdId:"hh_other" } }]) {
+      // Without the receipt, only the plain repeat of a verified amount is cited.
+      const text = run(bad);
+      expect(text).not.toContain("[note_plan] [email_plan]");
+      expect(text.replace(/(the \$12,500\/year) \[(?:note|email)_plan\]/,"$1")).toBe(draft);
+    }
   });
 
   it("reuses both confirmed records for the repeated annual figure", () => {

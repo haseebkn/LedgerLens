@@ -540,7 +540,7 @@ describe("scorer 30: expected proceeds after several lookups", () => {
   });
 });
 
-describe("scorer 31: repeating an amount that is still expected", () => {
+describe("repeating an amount that is still expected", () => {
   const owner = "Ari Park", household = { household_id: "hh_park", name: owner };
   const search = [{ household_id: "hh_park", household_name: owner, kind: "meeting_note", row_id: "note_p", doc_id: "note_p",
     date: "2026-11-15", title: "Sale", snippet: "Ari Park: Expecting $35,000 net proceeds wired next month." }];
@@ -558,10 +558,10 @@ describe("scorer 31: repeating an amount that is still expected", () => {
     expect(fix("get_client_profile", profile, lead + text), text).toBe(lead + expected);
   };
 
-  it("cites the note where the expectation ends, after a search or a profile", () => {
+  it("cites the note beside the repeated amount, after a search or a profile", () => {
     both("Note: since this $35,000 is anticipated proceeds rather than a posted transaction, it is not in his AUM.",
-      "Note: since this $35,000 is anticipated proceeds [note_p] rather than a posted transaction, it is not in his AUM.");
-    both("The $35,000 remains pending.", "The $35,000 remains pending [note_p].");
+      "Note: since this $35,000 [note_p] is anticipated proceeds rather than a posted transaction, it is not in his AUM.");
+    both("The $35,000 remains pending.", "The $35,000 [note_p] remains pending.");
     both("The expected $35,000 has not been confirmed as received.", "The expected $35,000 [note_p] has not been confirmed as received.");
   });
 

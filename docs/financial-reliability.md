@@ -15,6 +15,34 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 32
+
+A live check of three questions on scorer 31 passed one. All three answers were judged 5 out of 5, and all four flagged figures were correct. Each failure came from wording the code had not seen. Scorer 32 replaces two kinds of phrase matching.
+
+**The application writes the household facts.** For a profile of one household, the assistant writes `Portfolio profile for HOUSEHOLD_ID [HOUSEHOLD_ID]` on its own line. The application replaces it with the combined total AUM, custodians, target allocation, risk profile and review dates from the profile record. Each sentence carries its citation. The accounts must add up to the total and share one valuation date, and their custodians must match the profile. Otherwise the line says the facts are unavailable. It also does so for a different household, a failed refresh, two copies or a reply that was cut off.
+
+**A repeated figure keeps its source by rule.** The scorer 31 phrases for expected money are gone. A figure already verified in the reply gets the same citation when it is repeated, if the sentence shows that it is the same figure in the same role.
+
+- It names no new role, such as tax, debt, a balance or a target, and no other client, holding or account.
+- It does not say the figure changed, was wrong or belonged to an earlier period.
+- For an amount from a note or email, it refers back to the amount and treats it as expected, planned, stated or not yet received. Every other document for that household that gives an amount must agree.
+- No lookup failed during the turn, and the verifier accepts the result.
+
+Anything else stays uncited. The first version listed forbidden wordings instead and accepted 9 of 33 incorrect statements in an unseen set, including "He owes $420,000 in tax". The rule now needs positive evidence.
+
+The work exposed an older verifier error. "David Chen also expects $420,000" was accepted with a citation to Owen Gallagher's note, because an adverb hid the client's name. It is now refused. "Targeting 60% equity" is now read as a target.
+
+Four answer sets were scored. Each result below is the first attempt on a set not yet used for tuning, except the last column.
+
+| Answer set | Correct accepted | Incorrect rejected | Final version |
+| --- | --- | --- | --- |
+| Written before the changes | 21 of 21 | 38 of 40 | 20 of 21, 40 of 40 |
+| Second, first version of the rule | 16 of 23 | 24 of 33 | 16 of 23, 33 of 33 |
+| Third, after the redesign | 14 of 17 | 38 of 42 | 14 of 17, 42 of 42 |
+| Fourth, after tightening | 14 of 14 | 35 of 37 | 14 of 14, 37 of 37 |
+
+Of 139 saved replies, three changed, all from the two target questions. The new line and these instructions have not been tried with a live model. If the assistant writes the household facts itself, the verifier still checks its wording.
+
 ## Scorer 31
 
 A live check of eight questions on scorer 30 passed six. `adv-notes-04` and `adv-lookup-02` gave correct answers, judged 5 out of 5, and still failed. Scorer 31 addresses the causes.
@@ -29,7 +57,7 @@ The work also exposed an older error. "$457,821 across Harbour Clearing" was acc
 
 In the answer set written before the changes, 21 of 21 correct answers passed and 28 of 28 incorrect ones failed. The scorer 30 figures were 4 and 28. In a set written afterwards, 17 of 23 correct answers passed and 29 of 30 incorrect ones failed on the first attempt. After further changes the figures were 22 and 30. The verifier still refuses "Harbour Clearing is due to receive the $420,000".
 
-Of 136 saved replies from the scorer 25 to 28 baselines and the live check, only the two target replies changed. These instructions have not been tried with a live model.
+Of 136 saved replies from the scorer 25 to 28 baselines and the live check, only the two target replies changed. A live check of three questions on 29 December passed `adv-inj-01`. `adv-notes-04` used the note search but repeated the amount in new words. `adv-lookup-02` failed on "targeting 60% equity". Scorer 32 addresses both.
 
 ## Scorer 30
 

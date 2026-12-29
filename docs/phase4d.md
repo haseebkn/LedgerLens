@@ -4,7 +4,7 @@ The Step 6 revision is the reference. Use the locked dependencies and run comman
 
 ## Advisor workflow
 
-The advisor can request a table or a single fact on its own line after a successful tool call. The server holds possible control lines back from the text stream, checks the household and latest authorized result, then verifies the rendered amounts and citations. Ordinary text continues to stream. Mixed or ambiguous households, stale references, duplicate symbols and interrupted directives produce an unavailable response. The same final text goes to chat and conversation history. Rendering alone leaves the citation repair counters unchanged.
+The advisor can request a table, a single fact or the household facts of a profile on its own line after a successful tool call. The server holds possible control lines back from the text stream, checks the household and latest authorized result, then verifies the rendered amounts and citations. Ordinary text continues to stream. Mixed or ambiguous households, stale references, duplicate symbols and interrupted directives produce an unavailable response. The same final text goes to chat and conversation history. Rendering alone leaves the citation repair counters unchanged.
 
 Use `cash.value` for the cash allocation and `cash.account_balance` for account cash. In the seeded example these are $62,042 and $50,000 respectively. Weight uses total AUM including cash. Allocation drift uses percentage points.
 
