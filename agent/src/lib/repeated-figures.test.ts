@@ -96,6 +96,33 @@ describe("holding weights repeated in a reply", () => {
   });
 });
 
+describe("annual estimates attributed to a family",()=>{
+  const name="Kai & Sam Park";
+  const call={...note,household_name:name,snippet:"Jordan starts university in September 2028. Tuition and residence are estimated at $15,000 per year."};
+  const lead="Recaps the education call where they estimated Jordan's tuition plus residence at $15,000/year [note_p].";
+  const repeat="The $15,000/year figure is the Parks' own estimate from the call, not a confirmed ledger transaction.";
+  const {fix,evidence}=turn(["search_notes",[call]]);
+  const question="Summarize Kai & Sam Park's education call about Jordan.";
+  it("binds the beneficiary's expense and the plural surname to the cited family",()=>{
+    const text=fix(lead+"\n"+repeat,question);
+    expect(text).toContain("$15,000/year [note_p] figure");
+    expect(verifyFinancialClaims(text,evidence,question).map(c=>c.status)).toEqual(["verified","verified"]);
+    expect(fix(text,question)).toBe(text);
+  });
+  it("rejects a different person, expense, rate or debt and never uses an unverified lead",()=>{
+    for(const bad of [lead.replace("Jordan","Lee"),lead.replace("tuition plus residence","rent"),
+      lead.replace("/year","/month"),lead.replace("15,000","51,000"),
+      lead.replace("estimated","paid"),lead.replace("estimated Jordan's","paid Jordan’s")]) {
+      expect(verifyFinancialClaims(bad,evidence,question)[0]?.status,bad).not.toBe("verified");
+      expect(fix(bad+"\n"+repeat,question)).toBe(bad+"\n"+repeat);
+    }
+    for(const bad of [repeat.replace("Parks","Joneses"),repeat.replace("own estimate","tax bill"),
+      repeat.replace("from the call","for a second child"),repeat.replace("from the call","per student"),
+      repeat.replace("/year","/month"),repeat.replace("not a confirmed ledger transaction","already received")])
+      expect(fix(lead+"\n"+bad,question),bad).toBe(lead+"\n"+bad);
+  });
+});
+
 describe("a client named before an adverb", () => {
   it("does not lend one client's amount to another", () => {
     const { evidence } = turn(["search_notes", [note]]);
@@ -107,9 +134,13 @@ describe("a client named before an adverb", () => {
 
 describe("household facts written by the application", () => {
   const line = "Portfolio profile for hh_park [hh_park]";
+  const table = "\n\n| Account | Custodian | Market value | Cash balance | YTD return | As of | Source |\n" +
+    "|---|---|---|---|---|---|---|\n" +
+    "| RRSP | West Clearing | $4,000.00 | $20.00 | 4.50% | 2026-11-30 | [acct_a] |\n" +
+    "| TFSA | East Custody | $3,000.00 | $20.00 | 4.50% | 2026-11-30 | [acct_b] |";
   const facts = "**Household facts:** Combined total AUM is $7,000.00 across West Clearing and East Custody [hh_park]. " +
     "Target allocation is 60% equity / 30% fixed income / 10% cash [hh_park]. " +
-    "Risk profile is balanced, last review was 2026-04-15, next review is scheduled for 2026-12-14 [hh_park].";
+    "Risk profile is balanced, last review was 2026-04-15, next review is scheduled for 2026-12-14 [hh_park]." + table;
   const absent = "Household facts unavailable. Request a fresh profile for a single household.";
 
   it("renders every fact from the record with its source", () => {
@@ -117,7 +148,9 @@ describe("household facts written by the application", () => {
     const { state, evidence } = turn(["get_client_profile", profile]);
     const text = state.expand("## Ari Park\n\n" + line + "\n\nTasks follow.");
     expect(text).toBe("## Ari Park\n\n" + facts + "\n\nTasks follow.");
-    expect(verifyFinancialClaims(text, evidence).map(c => c.status)).toEqual(Array(4).fill("verified"));
+    const claims = verifyFinancialClaims(text, evidence);
+    expect(claims.map(c => c.status)).toEqual(Array(10).fill("verified"));
+    expect(claims.slice(4).map(c=>c.sourceIds)).toEqual([["acct_a"],["acct_a"],["acct_a"],["acct_b"],["acct_b"],["acct_b"]]);
     for (const variant of ["- " + line, line + ".", line + "  "]) expect(state.expand(variant)).toBe(facts);
   });
 
@@ -127,9 +160,26 @@ describe("household facts written by the application", () => {
 
   it("leaves out a target or date the record does not have", () => {
     const bare = { ...profile, household: { ...profile.household, target_cash_pct: null, last_review_date: null, next_review_date: null, risk_profile: null } };
-    expect(renderProfileSummary(bare, "hh_park")).toBe("**Household facts:** Combined total AUM is $7,000.00 across West Clearing and East Custody [hh_park].");
+    expect(renderProfileSummary(bare, "hh_park")).toBe("**Household facts:** Combined total AUM is $7,000.00 across West Clearing and East Custody [hh_park]."+table);
     const partial = { ...profile, household: { ...profile.household, target_cash_pct: 5 } };
     expect(renderProfileSummary(partial, "hh_park")).not.toContain("Target allocation");
+  });
+
+  it("keeps identically typed accounts separate, including zero cash and a negative return", () => {
+    const third=account("acct_c","East Custody","TFSA",1000,{cash_balance:0,ytd_return_pct:-2.15});
+    const more={...profile,household:{...profile.household,total_aum:8000},accounts:[...profile.accounts,third]};
+    const {state,evidence}=turn(["get_client_profile",more]);
+    const answer=state.expand(line);
+    expect(answer).toContain("| TFSA | East Custody | $1,000.00 | $0.00 | -2.15% | 2026-11-30 | [acct_c] |");
+    expect(verifyFinancialClaims(answer,evidence).filter(c=>c.status==="verified")).toHaveLength(13);
+  });
+
+  it("withholds a profile with a missing, unsafe or foreign account field", () => {
+    for(const bad of [{row_id:"acct_b"},{account_id:"acct_b"},{household_id:"hh_other"},{row_id:"acct_a] [hh_x",account_id:"acct_a] [hh_x"},
+      {account_type:"TFSA | [acct_b]"},{ytd_return_pct:null},{cash_balance:undefined},{market_value:4000.001}]) {
+      const record={...profile,accounts:[{...profile.accounts[0],...bad},profile.accounts[1]]};
+      expect(turn(["get_client_profile",record]).state.expand(line)).toBe(absent);
+    }
   });
 
   it("refuses records whose totals, custodians or dates disagree", () => {
@@ -148,7 +198,10 @@ describe("household facts written by the application", () => {
       expect(state.expand(wrong), wrong).toBe(absent);
     expect(state.expand(line, false)).toBe(absent);
     expect(state.expand(line + "\n" + line)).toBe(absent + "\n" + absent);
-    expect(turn(["get_client_profile", profile], ["get_client_profile", ""]).state.expand(line)).toBe(absent);
+    for (const refresh of ["get_client_profile","prepare_portfolio_review","find_clients"])
+      expect(turn(["get_client_profile", profile], [refresh, ""]).state.expand(line)).toBe(absent);
+    for (const incomplete of [{has_more:true},{truncated:true},{partial_result:true},{error:"failed"}])
+      expect(turn(["get_client_profile", {...profile,...incomplete}]).state.expand(line)).toBe(absent);
     const second = { ...profile, row_id: "hh_two", household: { ...profile.household, household_id: "hh_two" } };
     expect(turn(["get_client_profile", profile], ["get_client_profile", second]).state.expand(line)).toBe(absent);
     expect(turn(["search_notes", [note]]).state.expand(line)).toBe(absent);

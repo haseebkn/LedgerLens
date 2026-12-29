@@ -19,6 +19,30 @@ function check(text:string, data=review) {
   return verifyFinancialClaims(text+" ["+data.result_id+"]",extractEvidence(JSON.stringify(data)));
 }
 
+describe("allocation comparisons in prose",()=>{
+  it("binds each parenthesized pair to the asset and its signed drift",()=>{
+    const line="Equity is under-weighted by 14 pp (41% actual vs. 55% target), while fixed income is over-weighted by 3 pp (33% vs. 30% target) and cash is overweight by 11 pp (26% vs. 15% target)";
+    const claims=check(line);
+    expect(claims.map(c=>c.value)).toEqual([-14,41,55,3,33,30,11,26,15]);
+    expect(claims.map(c=>c.field)).toEqual(["equity","fixed_income","cash"].flatMap(a=>
+      ["allocation.drift_pct."+a,"allocation.actual."+a+"_pct","allocation.target."+a+"_pct"]));
+    for (const bad of ["over-weighted by 14 pp","under-weighted by +14 pp","under-weighted by 14%","under-weighted by 13 pp"])
+      expect(check(line.replace("under-weighted by 14 pp",bad)).some(c=>c.status!=="verified"),bad).toBe(true);
+    for (const bad of ["30% vs. 33%","26% vs. 30%","33% vs. 15%"])
+      expect(check(line.replace("33% vs. 30%",bad)).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check("Cash return (26% vs. 15% target)")[0]?.status).not.toBe("verified");
+  });
+
+  it("applies above and below to the point difference without negating the target",()=>{
+    const below="Equity is significantly underweight, drifting -14 pp below the 55% target";
+    const above="Cash is substantially overweight, drifting +11 pp above the 15% target";
+    for (const good of [below,above]) expect(check(good).map(c=>c.status)).toEqual(["verified","verified"]);
+    for (const bad of [below.replace("below","above"),above.replace("above","below"),
+      below.replace("-14","+14"),above.replace("15%","26%"),above.replace("Cash","Equity")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+});
+
 describe("a household summary with an explicit custodian list",()=>{
   const names = "two custodians (Lake Trust, Bay Clearing)";
   const totals = "Total AUM across **"+names+"** spanning three active accounts is $1,000.";

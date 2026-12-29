@@ -1,12 +1,54 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
 import { assetKey, checkedInsertion, currentRequest, targetFields, type CitationContext } from "./answer-citations.js";
-import { subjectPattern } from "./lookup-evidence.js";
+import { scheduledReviewCount, subjectPattern } from "./lookup-evidence.js";
 import { financialFigures, verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
 import { activityMonth, currencyOf, recalculatePortfolio, reviewMarketValues, scalarNumber } from "./portfolio-arithmetic.js";
 import { canonicalWarehouseRows } from "./warehouse-evidence.js";
 
 type Row = Record<string, unknown>;
+
+export function citeReviewSchedule(text:string, id:string, context:CitationContext) {
+  if (!/^computed_clients_\w+$/.test(id) || !context.evidence.has(id) || !text.includes("["+id+"]") ||
+      /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text)) return text;
+  const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+  const before=check(text);
+  const i=before.findIndex(c=>c.unit==="review" && (c.reason==="incomplete_schedule" || c.reason==="uncited") &&
+    scheduledReviewCount.test(c.sentence));
+  if (i<0) return text;
+  const prior=before[i]!, start=text.indexOf(prior.sentence);
+  if (start<0 || start!==text.lastIndexOf(prior.sentence) || prior.sentence.includes("[computed_")) return text;
+  const at=start+scheduledReviewCount.exec(prior.sentence)![0].length;
+  const candidate=text.slice(0,at)+" ["+id+"]"+text.slice(at);
+  const after=check(candidate);
+  return before.length===after.length && after.every((c,j)=>i===j ?
+    c.figure===prior.figure && c.status==="verified" && c.field==="clients.next_review_date" && c.sourceIds[0]===id :
+    isDeepStrictEqual(c,before[j])) ? candidate : text;
+}
+
+// Preserve the explicit transaction ID, changing only parentheses to
+// citation brackets. A purchase price is positive in prose and negative
+// on the ledger. Check the row and the resulting signed claim independently.
+export function citePurchase(text:string, trades:Row[], context:CitationContext) {
+  if (!text.includes("(txn_") || /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text)) return text;
+  const pattern=/\b([A-Z][A-Z0-9.-]{0,11}) purchase \((txn_[\w-]+)\) in the ([\w-]+)\b/g;
+  const matches=[...text.matchAll(pattern)];
+  if (matches.length!==1) return text;
+  const [phrase,ticker,id,type]=matches[0]!;
+  const rows=trades.filter(t=>t.row_id===id);
+  const trade=rows[0];
+  if (!id || rows.length!==1 || !trade || trade.transaction_id!==id || trade.txn_type!=="buy" ||
+      trade.symbol!==ticker || trade.account_type!==type || typeof trade.amount!=="number" || trade.amount>=0) return text;
+  const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+  const candidate=text.replace(phrase,phrase.replace("("+id+")","["+id+"]"));
+  const before=check(text), after=check(candidate);
+  const i=before.findIndex(c=>c.reason==="uncited" && c.sentence.includes(phrase) && c.kind==="amount");
+  if (i<0 || before.length!==after.length) return text;
+  return after.every((c,j)=>i===j ?
+    c.figure===before[i]!.figure && before[i]!.value===-Number(trade.amount) && c.value===trade.amount &&
+    c.status==="verified" && c.sourceIds.length===1 && c.sourceIds[0]===id && c.field?.endsWith(".amount") :
+    isDeepStrictEqual(c,before[j])) ? candidate : text;
+}
 type Insertion = { at: number; id: string; fields: string[] };
 type Rule = (sentence: string, claims: FinancialClaim[], earlier: FinancialClaim[]) => Insertion | undefined;
 

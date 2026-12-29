@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityMonth, recalculatePortfolio } from "../lib/portfolio-arithmetic.js";
 import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
+import { renderProfileSummary } from "../lib/review-tables.js";
 import { canonicalWarehouseRows } from "../lib/warehouse-evidence.js";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
@@ -76,6 +77,24 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   afterAll(async () => {
     if (pool) await closePool(pool);
   });
+
+  it("renders all active account figures from the owning advisor's profile for every seeded household", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    for (const h of book.households) {
+      const id = h.household_id;
+      const ctx = { firmId: h.firm_id, advisorId: h.advisor_id };
+      const profile = await getClientProfile(pool, ctx, id);
+      const text = renderProfileSummary(profile, id);
+      const claims = verifyFinancialClaims(text, extractEvidence(JSON.stringify(profile)));
+      const accounts = book.accounts.filter(a => a.household_id === id && a.status === "active");
+      expect(claims.filter(c => c.sourceIds[0]?.startsWith("acct_")), id).toHaveLength(3 * accounts.length);
+      for (const a of accounts) {
+        const row = claims.filter(c => c.sourceIds[0] === a.account_id);
+        expect(row.map(c => c.value), a.account_id).toEqual([a.market_value, a.cash_balance, a.ytd_return_pct]);
+        expect(row.every(c => c.status === "verified")).toBe(true);
+      }
+    }
+  }, 30_000);
 
   it("keeps Cognito subjects separate from local aliases and rejects ambiguous local mappings", async () => {
     const id = "collision_" + randomUUID();

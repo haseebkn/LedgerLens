@@ -260,7 +260,7 @@ const createTaskTool = advisorTool({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
       summary: z.string().trim().min(1).max(300).describe("Why the task is proposed, shown only on the approval card."),
       title: z.string().trim().min(1).max(300).describe(
-        "The complete task as it will read in the task list, including every address, amount, ticker, custodian and person involved."),
+        "The complete task, including each address, amount, ticker, custodian and person requested by the advisor. Omit portfolio figures unless the advisor requested them in the task."),
       priority: z.enum(["low", "medium", "high"]).default("medium"),
       due_date: z.string().regex(DATE_RE, "must be YYYY-MM-DD").optional().describe("Optional due date (YYYY-MM-DD)."),
       sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),

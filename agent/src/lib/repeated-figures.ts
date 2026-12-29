@@ -22,11 +22,15 @@ const CAME = /\b(?:received|already|arrived|landed|cleared|credited|deposited|se
 
 // A name that the reply has not used before may be a different client.
 const STARTERS = /^(?:The|This|That|These|Those|It|He|She|They|We|You|His|Her|Their|Its|Our|Your|My|Note|Please|Until|Once|When|If|As|For|With|While|Because|Since|Although|However|So|But|And|Also|Only|Keep|Given|Next|Status|Would|Could|Should|Want|Let|In|On|At|After|Before|Of|Any|Both|No|Not|Nothing)$/;
-function introducesName(sentence: string, known: string) {
+function introducesName(sentence: string, known: string, owner?: string) {
   const plain = sentence.replace(/[*_\x60]/g, "");
   const words = new Set(known.match(/[\p{L}\d]+/gu) ?? []);
   return [...plain.matchAll(/\p{Lu}\p{Ll}[\p{L}]*/gu)].some(m => {
     if (words.has(m[0])) return false;
+    // "the Parks' estimate" can refer to a joint household. Only the
+    // original document's family name can authorize this plural.
+    if (owner?.includes("&") && m[0]===owner.trim().split(/\s+/).at(-1)+"s" &&
+        /\bthe\s+$/i.test(plain.slice(0,m.index)) && /^['’]\s/.test(plain.slice(m.index+m[0].length))) return false;
     const opens = /(?:^|[.!?:]\s+|^\s*[-+]\s+)$/.test(plain.slice(0, m.index));
     if (!opens) return true;
     // An opening word is capitalized anyway. Treat it as a name if it acts like one.
@@ -114,8 +118,8 @@ export function citeRepeatedFigures(text: string, documents: ReturnType<typeof d
     const { sentence } = claims[at]!;
     skipped.add(sentence);
     const start = text.indexOf(sentence);
-    if (start < 0 || start !== text.lastIndexOf(sentence) || /^\s*[|#]/.test(sentence) || CHANGED.test(sentence) || NOT_EXPECTED.test(sentence) ||
-        introducesName(sentence, [context.question, text.slice(0, start), ...documents.map(d => d.text)].join(" "))) continue;
+    if (start < 0 || start !== text.lastIndexOf(sentence) || /^\s*[|#]/.test(sentence) || CHANGED.test(sentence) || NOT_EXPECTED.test(sentence)) continue;
+    const known = [context.question, text.slice(0, start), ...documents.map(d => d.text)].join(" ");
     // Mixed sources mean the sentence joins two subjects.
     const cited = new Set([...sentence.matchAll(/\[([a-z]+_[\w-]+)\]/gi)].map(m => m[1]!));
     const uncited = claims.filter(c => c.sentence === sentence && c.reason === "uncited");
@@ -127,6 +131,7 @@ export function citeRepeatedFigures(text: string, documents: ReturnType<typeof d
       const index = sentence.indexOf(claim.figure);
       if (!prior || claim.kind === "count" || prior.sourceIds.length !== 1 || index < offset || index !== sentence.lastIndexOf(claim.figure)) break;
       const id = prior.sourceIds[0]!, document = DOCUMENT.test(id);
+      if (introducesName(sentence,known,document ? documents.find(d=>d.id===id)?.owner : undefined)) break;
       // Two records can hold the same number. Two documents can report the same event.
       if (earlier.some(c => c.sourceIds.join() !== id && !(document && c.sourceIds.every(s => DOCUMENT.test(s))) || c.sourceIds.join() === id && c.field !== prior.field)) break;
       const left = sentence.slice(0, index), right = sentence.slice(index + claim.figure.length);

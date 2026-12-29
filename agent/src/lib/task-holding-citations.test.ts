@@ -14,6 +14,7 @@ function setup(opts:{
   id?:string; question?:string; pending?:boolean; retries?:boolean; inputTitle?:string;
   partial?:boolean; inconsistent?:boolean; shares?:number;
   sourced?:boolean; inputNote?:string; proposalNote?:string; reviewNote?:string; currency?:string;
+  scheduled?:boolean;
 }={}) {
   const evidence:Evidence=new Map(), turn=new TurnReviewTables(evidence);
   function observe(name:string,record:unknown,input:Record<string,unknown>) {
@@ -24,6 +25,7 @@ function setup(opts:{
   const position=opts.shares===undefined ? holding : {...holding,shares:opts.shares};
   const portfolio={
     household_id:client, household_name:owner, total_aum:opts.inconsistent?5000:10000, holdings_truncated:!!opts.partial,
+    ...(opts.scheduled && {next_review_date:terms.due_date}),
     weight_basis:"total_aum", drift_unit:"percentage_points",
     accounts:[{account_id:"acct_park",row_id:"acct_park",account_type:"RRSP",
       custodian:"West",as_of_date:"2026-10-01",market_value:10000,cash_balance:0}],
@@ -39,12 +41,13 @@ function setup(opts:{
   if (opts.retries) turn.observe("create_task","");
   if (opts.extra) observe("prepare_portfolio_review",{result_id:reviewId,...portfolio},{client_id:owner});
   const task=opts.draft??title, status=opts.pending===false?"approved":"pending";
+  const scheduled=opts.scheduled ? {...terms,sources:[client]} : {};
   observe("create_task",{
     proposal_id:proposalId,status,
     proposal:{kind:"create_task",proposalId,status,householdId:opts.other?"hh_unrelated":client,
-      householdName:owner,after:{title:task,...(opts.sourced && terms)},
+      householdName:owner,...scheduled,after:{title:task,...((opts.scheduled || opts.sourced) && terms)},
       ...(opts.sourced && {sources:[opts.proposalNote??note]})},
-  },{title:opts.inputTitle??task,client_id:owner,...(opts.sourced && {...terms,sources:[opts.inputNote??note]})});
+  },{title:opts.inputTitle??task,client_id:owner,...scheduled,...(opts.sourced && {...terms,sources:[opts.inputNote??note]})});
   const answer=opts.sourced
     ? 'Task proposal created (pending your approval): **'+(opts.id??proposalId)+'** — "'+task+'," medium priority, '+
       'due 2026-10-10, sourced from the 2026-09-30 pre-review check-in where Ari asked to check CPX weight ['+note+']. '+
@@ -59,12 +62,28 @@ function setup(opts:{
 }
 
 describe("independent review evidence for a proposed task",()=>{
+  it("separates the holding from a verified pending task without changing its saved terms",()=>{
+    const draft=title+" ("+terms.due_date+")";
+    const {reviewId,repair,claims}=setup({scheduled:true,draft});
+    const text='I\'ve created a task proposal titled "'+draft+'" ['+reviewId+'], due 2026-10-10 at medium priority.\n\nProposal '+proposalId+' is pending your approval.';
+    const fixed=repair(text);
+    expect(fixed).toBe("CPX concentration (24.5% of total AUM, $2,450 market value) ["+reviewId+"].\n\n"+
+      "Pending task proposal ["+proposalId+"]: Discuss CPX concentration with Ari Park at next review meeting (2026-10-10), due 2026-10-10 at medium priority.\n\n"+
+      "It is pending your approval.");
+    expect(claims(fixed).map(c=>c.sourceIds)).toEqual([[reviewId],[reviewId]]);
+    expect(repair(fixed)).toBe(fixed);
+    for(const bad of [text+" See [prop_other].",text.replace("CPX","XYZ"),text.replace("medium","high"),text.replace("10-10","10-11"),
+      text.replace(proposalId,"prop_other"),text.replace("pending your approval","approved"),text.replace(reviewId,"computed_review_other")])
+      expect(repair(bad)).toBe(bad);
+    for(const options of [{pending:false},{other:true},{inputTitle:"Edited"},{question:request+" Quote the title verbatim."}])
+      expect(setup({scheduled:true,draft,...options}).repair(text)).toBe(text);
+  });
   it("keeps the source note and task terms separate from the two independently verified holding figures",()=>{
     const {answer,repair,reviewId,claims}=setup({sourced:true,retries:true,currency:"CAD",draft:title.replace("review meeting","meeting")});
     const before=claims();
     expect(before.map(c=>c.status)).toEqual(["insufficient_evidence","insufficient_evidence","verified","insufficient_evidence"]);
     const fixed=repair();
-    expect(fixed).toBe(answer.replace(proposalId,"["+proposalId+"]").replace(',"','," ['+reviewId+']')
+    expect(fixed).toBe(answer.replace(proposalId,"["+proposalId+"]").replace(',"','," (holding figures from ['+reviewId+'])')
       .replace("market value come","market value for CPX come"));
     expect(repair(fixed)).toBe(fixed);
     const after=claims(fixed);
@@ -79,7 +98,7 @@ describe("independent review evidence for a proposed task",()=>{
       .replace("sourced from","based on").replace("come from the current","are from the");
     for (const variant of [pending,pending.slice(0,pending.indexOf(" The "))]) {
       const fixed=repair(variant);
-      expect(fixed).toContain('," ['+reviewId+']');
+      expect(fixed).toContain('," (holding figures from ['+reviewId+'])');
       expect(claims(fixed).every(c=>c.status==="verified" && c.sourceIds[0]===reviewId)).toBe(true);
     }
   });
@@ -107,7 +126,7 @@ describe("independent review evidence for a proposed task",()=>{
     const {answer,repair,reviewId,claims}=setup({retries});
     expect(claims().every(c=>c.status!=="verified")).toBe(true);
     const fixed=repair();
-    expect(fixed).toBe(answer.replace(',"','," ['+reviewId+']'));
+    expect(fixed).toBe(answer.replace(',"','," (holding figures from ['+reviewId+'])'));
     expect(repair(fixed)).toBe(fixed);
     expect(claims(fixed).map(c=>[c.status,c.field,c.sourceIds])).toEqual([
       ["verified","holdings.0.weight_pct",[reviewId]],["verified","holdings.0.market_value",[reviewId]],
@@ -135,7 +154,7 @@ describe("independent review evidence for a proposed task",()=>{
     const {repair,reviewId,claims} = setup({draft:compact,retries:true});
     const draft = 'A task proposal has been created, pending your approval: [' + proposalId + '] — "' + compact + '," medium priority, due 2026-10-10.';
     const fixed = repair(draft);
-    expect(fixed).toBe(draft.replace(',"', '," [' + reviewId + ']'));
+    expect(fixed).toBe(draft.replace(',"', '," (holding figures from [' + reviewId + '])'));
     expect(repair(fixed)).toBe(fixed);
     expect(claims(fixed).map(c => [c.status, c.field, c.sourceIds])).toEqual([
       ["verified", "holdings.0.weight_pct", [reviewId]],
@@ -157,7 +176,7 @@ describe("independent review evidence for a proposed task",()=>{
       'A pending task proposal has been created ['+proposalId+']: "'+withShares+'."',
     ]) {
       const fixed=repair(draft);
-      expect(fixed,draft).toContain('" ['+reviewId+']');
+      expect(fixed,draft).toContain('" (holding figures from ['+reviewId+'])');
       expect(repair(fixed)).toBe(fixed);
       expect(claims(fixed).map(c=>[c.status,c.field,c.sourceIds])).toEqual(
         ["shares","weight_pct","market_value"].map(f=>["verified","holdings.0."+f,[reviewId]]));

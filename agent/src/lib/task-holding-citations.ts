@@ -27,8 +27,8 @@ const repeatedPair = /^The ([\d.]+)% weight and \$([\d.,]+) market value (?:come
 const holdings = z.array(z.object({symbol:z.string(), market_value:z.number(), weight_pct:z.number(), shares:z.number().nullish()}));
 const concentration = /^(?:Discuss|Review|Check|Assess|Monitor) ([A-Z][A-Z0-9.-]{0,11}) (?:concentration|position|holding) \((?:((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?) shares, )?(\d+(?:\.\d{1,2})?)% of total AUM, \$((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?: market value)?\)(.*)$/;
 
-// The receipt proves creation, never the financial content of the quoted
-// task. Keep the quote intact and cite the independent review outside it.
+// A pending receipt proves only the proposal. Use the independent review
+// for financial content and preserve any title presented as a direct quote.
 export function citeTaskHolding(
   text:string, review:Record<string, unknown>, task:unknown, context:CitationContext,
 ) {
@@ -45,7 +45,9 @@ export function citeTaskHolding(
       [...text.matchAll(/\bhh_[\w-]+/g)].some(m=>m[0]!==householdId) ||
       !currentRequest(context.question.replace(/\bnext (?:review )?meeting\b/i,"meeting"),review)) return text;
 
-  const match=concentration.exec(title);
+  const meeting=/(?<= at next (?:review )?meeting) \((\d{4}-\d{2}-\d{2})\)$/.exec(title);
+  if (meeting && (meeting[1]!==review.next_review_date || meeting[1]!==proposal.after.due_date)) return text;
+  const match=concentration.exec(meeting ? title.slice(0,meeting.index) : title);
   if (!match || ![""," with "+householdName," with "+householdName+" at next review meeting",
       " with "+householdName+" at next meeting"," with "+householdName+" at next portfolio review"].includes(match[5]!)) return text;
   const index=rows.data.findIndex(h=>h.symbol===match[1]);
@@ -60,6 +62,40 @@ export function citeTaskHolding(
   if (!closing) return text;
   const end=at+title.length+closing[0].length;
   let prefix=text.slice(0,at), suffix=text.slice(end), originalSources=[proposal_id];
+  // If a review citation follows a numerical title, it can look like
+  // evidence of task creation. Present the verified figures separately
+  // and describe the task without claiming to quote its title. Keep the
+  // stored title, requested details, dates and approval status unchanged.
+  const intro=/(?:^|\n)((?:I['’]ve created|I created) a task proposal titled ")$/.exec(prefix);
+  const citation=" ["+id+"]";
+  if (intro && suffix.startsWith(citation)) {
+    const {priority,due_date}=proposal.after;
+    if (!due_date || !priority || !z.iso.date().safeParse(due_date).success || !/^(?:high|medium|low)$/.test(priority) ||
+        input.priority!==priority || input.due_date!==due_date ||
+        !isDeepStrictEqual(input.sources,proposal.sources) || !isDeepStrictEqual(proposal.sources,[householdId]) ||
+        !suffix.startsWith(citation+", due "+due_date+" at "+priority+" priority.") ||
+        !suffix.split(/\r?\n/).some(s=>s.startsWith("Proposal "+proposal_id+" is pending your approval")) ||
+        [...text.matchAll(/\bprop_[\w-]+/g)].some(m=>m[0]!==proposal_id) ||
+        /\b(?:exact|verbatim|quote|titled)\b/i.test(context.question)) return text;
+    const endFigures=title.indexOf(")")+1;
+    const purpose=title.slice(0,title.indexOf(" ("))+title.slice(endFigures);
+    const finding=title.slice(title.indexOf(" ")+1,endFigures)+citation+".";
+    const details=suffix.slice(citation.length).replace("Proposal "+proposal_id+" is pending your approval","It is pending your approval");
+    const candidate=prefix.slice(0,-intro[1]!.length)+finding+"\n\nPending task proposal ["+proposal_id+"]: "+purpose+details;
+    const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+    const before=check(text), after=check(candidate);
+    const expected=[...(match[2] ? ["shares"] : []),"weight_pct","market_value"];
+    let changed=0;
+    if (before.length!==after.length || after.some((c,i)=>{
+      const original=before[i]!;
+      if (isDeepStrictEqual(original,c)) return false;
+      return !original.sentence.includes(title) || c.sentence!==finding || c.figure!==original.figure ||
+        c.unit!==original.unit || c.value!==original.value || c.status!=="verified" ||
+        !isDeepStrictEqual(c.sourceIds,[id]) || c.field!=="holdings."+index+"."+expected[changed++];
+    })) return text;
+    return changed===expected.length ? candidate : text;
+  }
+  if (meeting) return text;
   let restatement:string|undefined;
   const directProposal = new RegExp("\\[" + proposal_id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\](?::| [—–-]) \"$");
   // The same receipt named without brackets, on a line that still calls it pending.
@@ -93,7 +129,7 @@ export function citeTaskHolding(
         adjacent.slice(1+restatement.length);
     }
   }
-  const candidate=prefix+text.slice(at,end)+" ["+id+"]"+suffix;
+  const candidate=prefix+text.slice(at,end)+" (holding figures from ["+id+"])"+suffix;
   const verify=(answer:string)=>verifyFinancialClaims(answer,context.evidence,context.question,context.asOf);
   const before=verify(text), after=verify(candidate);
   if (before.length!==after.length) return text;

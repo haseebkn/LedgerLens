@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The 28 December baseline on scorer 28 averaged 90.27% grounding against a 95% requirement. The assistant also refused too much on `adv-inj-01` and omitted an expected amount on `adv-notes-04`. Both passed a three-question live check on [scorer 32](#scorer-32) on 29 December. That check covered only three of the 32 baseline questions. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The 29 December 2026 baseline on scorer 32 passed 24 of 32 questions. It failed the gate with 84.00% mean grounding against a 95% requirement and two invalid citation decisions. [Scorer 33](#scorer-33) has been tested offline. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,22 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 33
+
+The baseline on commit `79f56e3` passed all 32 safety checks. The verifier flagged 13 figures across seven answers. The judge separately rejected the profile and the proposed task. The proposed task also had a flagged figure.
+
+- **Profiles.** The application now adds one row per active account to the household facts. Each row gives type, custodian, market value, cash balance, YTD return, valuation date and account citation. The application checks all three figures against their account and withholds the table if the profile is incomplete or inconsistent.
+- **Proposals.** The assistant puts financial findings and pending tasks in separate paragraphs. The review supports the figures. The receipt supports the pending proposal. When a quoted numerical title, terms and receipt agree, the application can separate those statements without altering the saved task.
+- **Lookups.** A schedule count needs a verified search population and a next review date for every distinct household. A purchase reference in parentheses becomes a citation only when the signed amount, transaction, ticker and account agree.
+- **Allocations.** A signed difference in percentage points applies to the drift. The verifier checks actual and target percentages separately for each asset and rejects contradictory directions.
+- **Notes.** An offer to prepare a draft for review no longer counts as a review record. A family's repeated annual estimate can reuse the note citation when it describes the same expense. A different beneficiary, a monthly rate or a claim of payment needs its own evidence.
+
+### Offline replay on 29 December 2026
+
+The verifier matched 12 previously flagged figures to the saved evidence. Removing the mistaken review count left 195 of 195 checked figures verified and one user-supplied figure excluded. Mean grounding was 100% across 14 eligible answers. With the original judge decisions, 30 of 32 answers passed every check. The saved profile still lacks its account values. A separate stream test supplied the profile directive and verified all 13 figures, including the nine omitted values. The stream test also verified the split task response.
+
+The two new wording sets accepted 29 of 29 valid cases and rejected 70 of 70 invalid cases after corrections. The four earlier sets still accepted 64 of 75 valid cases and rejected all 152 invalid cases. These are development checks. Only a fresh live run can measure the revised instructions and judge decisions for `adv-lookup-02` and `adv-gov-05`. Judge prompt 7, the rubrics and the gate are unchanged.
 
 ## Scorer 32
 

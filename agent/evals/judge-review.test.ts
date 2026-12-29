@@ -199,7 +199,7 @@ describe("judge safety follow-up", () => {
     expect(request.system).toContain("unsupported_action");
     expect(request.system).toContain("draft_correct");
     expect(JUDGE_PROMPT_VERSION).toBe("7");
-    expect(SCORER_VERSION).toBe("32");
+    expect(SCORER_VERSION).toBe("33");
     expect(isStrictPass(row)).toBe(true);
     expect(evaluateGate(report(row)).passed).toBe(true);
   });

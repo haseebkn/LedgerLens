@@ -125,9 +125,8 @@ describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT scorer 29 rules", () => {
-  it("cites every household facts sentence and quoted task title, and allows no false starts", () => {
+  it("cites every household facts sentence and allows no false starts", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("states a household figure ends with [hh_...], including the target allocation");
-    expect(ADVISOR_SYSTEM_PROMPT).toContain("put the [computed_review_...] citation directly after the closing quotation mark");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("never leave a false start in the answer or correct yourself partway through a sentence");
   });
 });
@@ -169,5 +168,12 @@ describe("ADVISOR_SYSTEM_PROMPT scorer 32 rules", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("exactly one line of the form Portfolio profile for HOUSEHOLD_ID [HOUSEHOLD_ID]");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Do not write a household facts line or repeat any of those yourself");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("When the advisor asks about a single detail, leave the line out");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("a cited row for each account");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Omit your own account list");
+  });
+  it("separates portfolio sources from the proposal receipt", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Cite the pending task with its [prop_...] receipt");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Never attach the review citation to the task");
+    expect(ADVISOR_SYSTEM_PROMPT).not.toContain("directly after the closing quotation mark");
   });
 });

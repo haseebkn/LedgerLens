@@ -2,7 +2,9 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 32 and judge prompt 7
+## Scorer 33 and judge prompt 7
+
+[Scorer 33](financial-reliability.md#scorer-33) renders the account rows in a household profile and separates portfolio findings from pending proposals. It also checks review schedules, transaction references, allocation comparisons and family estimates. The latest live baseline used scorer 32. Scorer 33 has only offline results.
 
 [Scorer 32](financial-reliability.md#scorer-32) has the application write a profile's household facts and cites a repeated figure by rule. A repeat stays uncited unless the sentence shows the same figure in the same role.
 

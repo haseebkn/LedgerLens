@@ -1,5 +1,21 @@
 import { z } from "zod/v4";
 
+const schedule = z.array(z.object({
+  row_id:z.string().regex(/^hh_[\w-]+$/), household_id:z.string(), next_review_date:z.iso.date(),
+})).min(1);
+
+// A complete client list proves a schedule only if every distinct
+// household in it has a date. A client_count alone cannot prove this.
+export function completeSchedule(record: Record<string, unknown>) {
+  if (record.truncated!==false || record.has_more || record.partial_result || record.error) return;
+  const rows=schedule.safeParse(record.clients).data;
+  if (!rows || rows.length!==record.client_count || rows.some(r=>r.household_id!==r.row_id)) return;
+  const dates=new Map(rows.map(r=>[r.row_id,r.next_review_date]));
+  return dates.size===rows.length ? dates : undefined;
+}
+
+export const scheduledReviewCount = /^All (?:\d+|[a-z]+) have (?:their )?next review dates (?:already )?scheduled(?=[,.!]|$| \[computed_clients_)/i;
+
 // Match a full name or ID without admitting a substring of another one.
 export function subjectPattern(subject: string) {
   const escaped = subject.replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");

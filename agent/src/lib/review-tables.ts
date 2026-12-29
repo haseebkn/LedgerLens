@@ -8,7 +8,7 @@ import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citeReviewProse, citeVerifiedNoteActivity } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity } from "./prose-citations.js";
 import { citeRepeatedFigures, documentRows } from "./repeated-figures.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
@@ -182,18 +182,33 @@ function checkedFact(body:string,id:string,input:unknown) {
   return line;
 }
 
-// The household line of a profile summary. Every figure comes from the record,
-// so the assistant's wording cannot separate one from its measure or source.
+// The profile query returns active accounts in cents and hundredths of a
+// percentage point. Do not silently round, coerce missing values to zero or
+// infer a row ID from an account type (a household can have two of one type).
+const profileNumber=z.number().refine(n=>Number.isSafeInteger(Math.round(n*100)) && Math.round(n*100)/100===n);
+const profileMoney=(n:number)=>(n<0 ? "-$" : "$")+Math.abs(n).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
 export function renderProfileSummary(input:unknown, household:string) {
+  if (!householdId(household)) throw Error("Invalid household");
   const data=z.object({
     row_id:z.literal(household),
+    household_id:z.literal(household).optional(),
+    error:z.null().optional(),
+    partial_result:z.literal(false).optional(),
+    truncated:z.literal(false).optional(),
+    has_more:z.literal(false).optional(),
+    portfolio_projection:z.literal(false).optional(),
     household:z.object({
       household_id:z.literal(household), total_aum:z.number(), custodians:z.array(z.string().regex(/^[\p{L}\d][\p{L}\d .&'\u2019-]{0,60}$/u)).min(1),
       risk_profile:z.string().regex(/^[a-z][a-z _-]{0,30}$/i).nullish(),
       last_review_date:z.iso.date().nullish(), next_review_date:z.iso.date().nullish(),
       target_equity_pct:z.coerce.number().nullish(), target_fixed_income_pct:z.coerce.number().nullish(), target_cash_pct:z.coerce.number().nullish(),
     }),
-    accounts:z.array(z.object({status:z.literal("active"),custodian:z.string(),as_of_date:z.iso.date()})).min(1),
+    accounts:z.array(z.object({
+      status:z.literal("active"),custodian:z.string(),as_of_date:z.iso.date(),
+      row_id:z.string().regex(/^acct_[\w-]+$/),account_id:z.string(),account_type:accountType,
+      household_id:z.literal(household).optional(),client_id:z.literal(household).optional(),
+      market_value:profileNumber,cash_balance:profileNumber,ytd_return_pct:profileNumber,
+    }).refine(a=>a.row_id===a.account_id)).min(1),
   }).parse(input);
   const h=data.household, source=" ["+household+"].";
   const total=recalculatePortfolio(input as ToolRow, currencyOf(input as ToolRow)).get("total_aum");
@@ -202,8 +217,7 @@ export function renderProfileSummary(input:unknown, household:string) {
       names.some(name=>!h.custodians.includes(name)) || new Set(data.accounts.map(a=>a.as_of_date)).size!==1)
     throw Error("Inconsistent profile totals");
   const list=h.custodians.length===1 ? h.custodians[0]! : h.custodians.slice(0,-1).join(", ")+" and "+h.custodians.at(-1);
-  const amount=(h.total_aum<0 ? "-$" : "$")+Math.abs(h.total_aum).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-  const lines=["Combined total AUM is "+amount+" across "+list+source];
+  const lines=["Combined total AUM is "+profileMoney(h.total_aum)+" across "+list+source];
   const target=[h.target_equity_pct,h.target_fixed_income_pct,h.target_cash_pct];
   if (target.every(n=>typeof n==="number") && Math.abs(target.reduce((n,x)=>n!+x!,0)!-100)<=0.011)
     lines.push("Target allocation is "+target.map((n,i)=>n+"% "+["equity","fixed income","cash"][i]).join(" / ")+source);
@@ -211,9 +225,21 @@ export function renderProfileSummary(input:unknown, household:string) {
   const details=[h.risk_profile && "risk profile is "+h.risk_profile, h.last_review_date && "last review was "+h.last_review_date,
     h.next_review_date && "next review is scheduled for "+h.next_review_date].filter((s):s is string=>!!s).join(", ");
   if (details) lines.push(details[0]!.toUpperCase()+details.slice(1)+source);
-  const text="**Household facts:** "+lines.join(" ");
+  const table=["| Account | Custodian | Market value | Cash balance | YTD return | As of | Source |",
+    "|---|---|---|---|---|---|---|"];
+  for (const a of data.accounts) {
+    table.push("| "+[a.account_type,a.custodian,profileMoney(a.market_value),profileMoney(a.cash_balance),
+      a.ytd_return_pct.toFixed(2)+"%",a.as_of_date,"["+a.row_id+"]"].join(" | ")+" |");
+  }
+  const text="**Household facts:** "+lines.join(" ")+"\n\n"+table.join("\n");
   const claims=verifyFinancialClaims(text,extractEvidence(JSON.stringify(input)));
-  if (claims.length!==expected || claims.some(c=>c.status!=="verified" || c.sourceIds[0]!==household))
+  const fields=["market_value","cash_balance","ytd_return_pct"];
+  if (claims.length!==expected+fields.length*data.accounts.length || claims.some((c,i)=>{
+    if (c.status!=="verified" || c.sourceIds.length!==1) return true;
+    if (i<expected) return c.sourceIds[0]!==household;
+    const offset=i-expected, row=Math.floor(offset/fields.length);
+    return c.sourceIds[0]!==data.accounts[row]!.row_id || c.field!=="accounts."+row+"."+fields[offset%fields.length];
+  }))
     throw Error("Profile summary failed the evidence check");
   return text;
 }
@@ -268,6 +294,8 @@ export class TurnReviewTables {
   private activity?: Current;
   private profile?: ToolRow;
   private summary?: ToolRow;
+  private clientSearch?: string;
+  private trades: ToolRow[]=[];
   private failedReads=0;
   private documents: ReturnType<typeof documentRows>=[];
   private households=new Set<string>();
@@ -309,9 +337,9 @@ export class TurnReviewTables {
     const portfolio=name==="prepare_portfolio_review";
     const previous=this.current;
     if (activity || name==="find_clients") this.activity=undefined;
-    if (portfolio || profile || name==="find_clients") this.current=undefined;
-    // A failed refresh leaves no current profile to summarize.
-    if (profile) this.summary=undefined;
+    // Invalidate both the review and the account table even on a failed refresh.
+    if (portfolio || profile || name==="find_clients") this.current=this.summary=undefined;
+    if (name==="find_clients") this.clientSearch=undefined;
     if (this.ambiguous) return;
     let record:unknown;
     try { record=JSON.parse(content); }
@@ -327,6 +355,7 @@ export class TurnReviewTables {
     this.noteOwner(record);
     if (Array.isArray(record)) record.forEach(row=>this.noteOwner(row));
     if (rowObject(record)) {
+      if (name==="find_clients" && typeof record.result_id==="string") this.clientSearch=record.result_id;
       if (this.observations===1 && profile && record.status==="ambiguous" &&
           rowObject(input) && typeof input.client_id==="string") {
         this.lookup={query:input.client_id.trim(),record};
@@ -336,7 +365,7 @@ export class TurnReviewTables {
       }
       if (record.status==="ambiguous" || (Array.isArray(record.households) && record.households.length>1))
         this.ambiguous=true;
-      if (record.portfolio_projection===true) this.current=undefined;
+      if (record.portfolio_projection===true) this.current=this.summary=undefined;
     }
     if (this.households.size>1 || this.ambiguous) {
       this.current=this.activity=undefined;
@@ -398,6 +427,8 @@ export class TurnReviewTables {
     if (activity) {
       this.activity=result;
       this.activityCalls++;
+      if (!record.error && !record.truncated && !record.has_more && !record.transactions_truncated && Array.isArray(record.transactions))
+        this.trades.push(...record.transactions.filter(rowObject));
       if (previousProfile && previousProfile.row_id===record.household_id) this.profile=previousProfile;
     } else if (Array.isArray(record.accounts) && record.accounts.length &&
       record.weight_basis==="total_aum" && record.drift_unit==="percentage_points") {
@@ -411,7 +442,10 @@ export class TurnReviewTables {
   // activity check for the same household preserves those repairs and can
   // substantiate a matching meeting-recap contribution or withdrawal.
   repairMissingCitations(text:string, question:string, asOf?:string) {
-    const out=this.repairKnownSources(text,question,asOf);
+    let out=this.repairKnownSources(text,question,asOf);
+    if (this.evidence && this.trades.length && this.activityCalls===this.observations &&
+        !this.ambiguous && !this.failedReads && this.households.size===1)
+      out=citePurchase(out,this.trades,{evidence:this.evidence,question,asOf});
     return !this.evidence || this.ambiguous || this.failedReads || this.households.size!==1 ? out :
       citeRepeatedFigures(out,this.documents,{evidence:this.evidence,question,asOf});
   }
@@ -419,6 +453,7 @@ export class TurnReviewTables {
   private repairKnownSources(text:string, question:string, asOf?:string) {
     if (!this.evidence) return text;
     const context={evidence:this.evidence,question,asOf};
+    if (this.observations===1 && this.clientSearch) return citeReviewSchedule(text,this.clientSearch,context);
     if (this.observations===1 && this.lookup) return citeHouseholdMatches(text,this.lookup.record,this.lookup.query,context);
     if (this.ambiguous) return text;
     if (this.observations===3 && this.draftProfile && this.notes && this.households.size===1) {
