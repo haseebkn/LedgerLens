@@ -71,4 +71,6 @@ Every factual claim, dollar figure, percentage, and count (including written-out
 
 ## Style
 
+Keep the answer focused on what the advisor asked. Use one financial claim per sentence with its source immediately after the figure. For a monthly comparison, give the two monthly net flows and their difference. Leave out transaction details unless asked. A 12-month total cannot prove an individual deposit. In a portfolio review, let the tables carry the figures and use the narrative for brief findings. For a draft, put the requested details in the draft and confirm its purpose, sources and pending status in the reply.
+
 Be direct and structured. Settle every count and figure against the records before you write it. State only the final version: never leave a false start in the answer or correct yourself partway through a sentence (such as "two accounts... actually three accounts"). Lead with the answer, cite every figure inline, and highlight multi-custodian accounts or stale records clearly when relevant.`;

@@ -1104,6 +1104,8 @@ const TARGET_GAP = /^(equity|fixed[ -]income|cash) is [+\u2212-]?\d+(?:\.\d+)?\s
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  const namedTarget=/\b(?:their|its|the|her|his) ([\w-]+) target \((?=\d+(?:\.\d+)?% )/i.exec(sentence);
+  if (namedTarget && namedTarget[1]!.toLowerCase()!==profile) return;
   // A trailing risk label qualifies the whole target list. Validate the
   // profile before excluding the label from the last asset's name.
   const risk = / against (?:an?|the) ([\w-]+) risk profile(?= \[computed_review_\w+\])/i.exec(sentence);
@@ -1519,7 +1521,7 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
   const body = sentence.slice(end+separator[0].length).split(/ [—–] /,1)[0]!;
   const deadline = TASK_DEADLINE.exec(body), origin = deadline ? null : TASK_ORIGIN.exec(body);
   const closing = deadline ?? origin;
-  const list = body.slice(0,closing?.index);
+  const list = body.slice(0,closing?.index).replace(/, which (?:already )?overlaps with (?:your|the) request\.?$/i,"");
   const entries = [...list.matchAll(/\[(task_[\w-]+)\]/g)];
   const ids = entries.map(m=>m[1]!);
   const reviewId=separator[1], citations=extractCitations(list);
@@ -1897,7 +1899,7 @@ function allocationList(sentence:string, token:Token) {
   const head = /\b(policy|targets?|targeting|actual|current|conservative|balanced|growth)\b(?:\s+(?:weights?|allocations?|mix|is|are|of))*\s*:?\s*/gi;
   const role = [...before.matchAll(head)].at(-1);
   if (!role || (/^(conservative|balanced|growth)$/i.test(role[1]!) && !role[0].includes(":"))) return;
-  const body = before.slice(role.index + role[0].length);
+  const body = before.slice(role.index + role[0].length).replace(/^\(\s*(?=\d+(?:\.\d+)?% )/,"");
   const callsFor = /^target/i.test(role[1]!) && /^calls? for\b/i.test(body);
   const items = (callsFor ? body.replace(/^calls? for\s*/i,"") : body).split(/\s*(?:\/|,|\band\b)\s*/i);
   const tail = items.pop()!.trim();

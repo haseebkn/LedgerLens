@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 43. It recorded 29 strict passes and 86.22% mean grounding. All citations and safety decisions passed. [Scorer 44](#scorer-44) addresses the remaining grounding issues. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 44. It recorded 28 strict passes and 91.15% mean grounding. All judge citation and safety decisions passed. [Scorer 45](#scorer-45) improves the handling of these answers. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,12 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 45
+
+The scorer 44 baseline failed on grounding. Six figures across four answers were flagged. A profile lookup by shared surname can now corroborate a draft when the search, profile and receipt identify the same household. If the draft recap gives a duration, the meeting and draft must support it. The financial checker also reads parenthesized target lists and task counts followed by an overlap remark. The prompt asks for concise monthly comparisons and cautions against treating a yearly aggregate as proof of an individual deposit.
+
+Three of 688 archived replies changed in offline replay. Four flags resolved. The contribution total beside the trade in question 4 and the implied link between a contribution and trailing flows in question 19 remained unverified.
 
 ## Scorer 44
 

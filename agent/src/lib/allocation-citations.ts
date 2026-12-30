@@ -147,23 +147,29 @@ export function citeEducationEstimate(text: string, profile: Row, hits: unknown[
   // The profile at the end of a draft recap can cite the next review
   // date, but it cannot substantiate the cost quoted in the draft.
   const term=claims.length===1 ? claims[0] : undefined;
-  if (term?.kind==="amount" && term.status!=="verified" && term.citedIds.length===1 && term.citedIds[0]===profile.row_id &&
+  if (term?.kind==="amount" && term.status!=="verified" &&
       receipt && receipt.householdId===profile.row_id && receipt.kind==="draft_follow_up" && receipt.status==="pending" &&
       Array.isArray(receipt.sources) && receipt.sources.includes(note.doc_id) && receipt.sources.includes(email.doc_id)) {
     const body=z.object({body:z.string()}).safeParse(receipt.after).data?.body;
     const date=z.object({next_review_date:z.iso.date()}).safeParse(profile.household).data?.next_review_date;
     const sentence=term.sentence, start=text.indexOf(sentence), prefix=text.slice(0,start);
     const prior=prefix.trimEnd().split(/(?:[.!?]\s+|\n)/).at(-1) ?? "";
-    const rate=term.figure+"/year";
-    const mention=/^(?:The|This) draft (?:recaps|summarizes|mentions|includes) the /i.exec(sentence);
-    const tail=sentence.slice((mention?.[0].length ?? 0)+rate.length);
-    if (mention && sentence.startsWith(mention[0]+rate+" estimate") && start===text.lastIndexOf(sentence) &&
-        date && tail.endsWith("review on "+date+" ["+profile.row_id+"].") && !/[\[\]]/.test(tail.slice(0,tail.lastIndexOf("["))) &&
+    const mention=/^(?:The|This) (?:draft|email) (?:recaps|summarizes|mentions|includes|covers) the /i.exec(sentence);
+    const rest=sentence.slice(mention?.[0].length);
+    const rate=/^(?:\/year| per year)\b/i.exec(rest.slice(term.figure.length));
+    const tail=rest.slice(term.figure.length+(rate?.[0].length ?? 0));
+    const estimate=/^ (?:([a-z]+|\d+)[- ]year )?(?:tuition )?estimate\b/i.exec(tail);
+    const years=estimate?.[1];
+    const dated=term.citedIds.length===1 && term.citedIds[0]===profile.row_id && date &&
+      tail.endsWith("review on "+date+" ["+profile.row_id+"].") && !/[\[\]]/.test(tail.slice(0,tail.lastIndexOf("[")));
+    const uncited=term.reason==="uncited" && !/[\[\]]/.test(sentence);
+    if (mention && rest.startsWith(term.figure) && rate && estimate && start===text.lastIndexOf(sentence) &&
+        (dated || uncited) && (!years || [m.preview,note.snippet,body].every(s=>s && subjectPattern("for "+years+" years").test(s))) &&
         !/\b(?:paid|posted|received|deposited|withdrawn|contributed|monthly)\b/i.test(tail) &&
         prior.includes(note.citation) && prior.includes(email.citation) && subjectPattern(plan[1]!+"'s").test(prior.replaceAll("’","'")) &&
         body && matchesPlan(body) && supported(term) && [...financialFigures(body)].filter(t=>t.kind==="amount").some(t=>
           t.value===term.value && t.unit===term.unit && !t.conflict && /^(?: per |\/)year\b/i.test(body.slice(t.index+t.figure.length)))) {
-      const at=start+mention[0].length+rate.length;
+      const at=start+mention[0].length+term.figure.length+rate[0].length;
       const candidate=text.slice(0,at)+" "+note.citation+" "+email.citation+text.slice(at);
       const after=verifyFinancialClaims(candidate,context.evidence,context.question,context.asOf);
       const c=after[0];

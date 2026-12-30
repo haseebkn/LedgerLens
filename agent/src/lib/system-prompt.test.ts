@@ -72,6 +72,10 @@ describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("separates monthly comparisons, individual deposits and annual totals",()=>{
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("give the two monthly net flows and their difference");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("A 12-month total cannot prove an individual deposit");
+  });
   it("requires both months for changes and direct evidence for planning estimates", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Cite both months again with the difference");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("cost estimate and its time unit directly to the note or email");

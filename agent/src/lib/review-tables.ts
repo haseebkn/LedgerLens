@@ -343,6 +343,11 @@ function profileMember(record:ToolRow, name:unknown) {
     record.members.filter(m=>rowObject(m) && m.full_name===name && (!m.household_id || m.household_id===record.row_id)).length===1;
 }
 
+function jointSurname(record:ToolRow, name:unknown) {
+  return typeof name==="string" && /^[\p{L}’'-]{2,}$/u.test(name) && typeof record.household_name==="string" &&
+    record.household_name.includes(" & ") && record.household_name.split(" ").at(-1)===name;
+}
+
 export class TurnReviewTables {
   private current?: Current;
   private activity?: Current;
@@ -447,10 +452,7 @@ export class TurnReviewTables {
       // document to identify the full household subsequently confirmed by
       // the profile and receipt. A surname alone cannot establish identity.
       const query=this.notes.client;
-      const sharedSurname=!!query && /^[\p{L}’'-]{2,}$/u.test(query) &&
-        typeof previousProfile.household_name==="string" && previousProfile.household_name.includes(" & ") &&
-        previousProfile.household_name.split(" ").at(-1)===query;
-      const sameFamily=(profileMember(previousProfile,query) || sharedSurname) && this.notes.rows.length>0 &&
+      const sameFamily=(profileMember(previousProfile,query) || jointSurname(previousProfile,query)) && this.notes.rows.length>0 &&
         this.notes.rows.every(hit=>rowObject(hit) && hit.household_id===previousProfile.row_id &&
           hit.household_name===previousProfile.household_name);
       if (typeof record.proposal_id==="string" && /^prop_[\w-]+$/.test(record.proposal_id) &&
@@ -474,7 +476,8 @@ export class TurnReviewTables {
       } else this.failedReads++;
       if (this.observations===1) this.initialProfile=this.profile;
       if (this.notes && (!rowObject(input) || typeof input.client_id!=="string" ||
-          (![record.row_id,record.household_name].includes(input.client_id) && !profileMember(record,input.client_id)) ||
+          (![record.row_id,record.household_name].includes(input.client_id) && !profileMember(record,input.client_id) &&
+            !(input.client_id===this.notes.client && jointSurname(record,input.client_id))) ||
           record.error || record.has_more || record.portfolio_projection)) this.notes=undefined;
       if (!id) this.activity=undefined;
       if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;

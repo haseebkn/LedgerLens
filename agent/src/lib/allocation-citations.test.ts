@@ -123,15 +123,15 @@ describe("education estimates", () => {
       "The draft recaps the $12,500/year estimate, and invites them to schedule a meeting ahead of their next review on 2026-12-21 [hh_park].";
     const proposal={proposalId:"prop_letter",kind:"draft_follow_up",status:"pending",householdId:"hh_park",
       householdName:name,sources:["hh_park","note_plan","email_plan"],after:{body:excerpt}};
-    function run(text=line,change={},members=[member],lookup="Bo Park") {
+    function run(text=line,change={},members=[member],lookup="Bo Park",source=excerpt) {
       const evidence=new Map<string,Set<number>>(), turn=new TurnReviewTables(evidence);
       const observe=(tool:string,record:unknown,input:unknown)=>{
         const content=JSON.stringify(record);
         extractEvidence(content,evidence,{name:tool,input});turn.observe(tool,content,input);
       };
-      observe("search_notes",[{...note,household_name:name},{...email,household_name:name}],{client_id:lookup});
+      observe("search_notes",[{...note,household_name:name,snippet:source},{...email,household_name:name}],{client_id:lookup});
       observe("get_client_profile",{...profile,household_name:name,household:{...family,household_name:name,next_review_date:"2026-12-21"},
-        members,accounts:[]},{client_id:lookup});
+        members,accounts:[],recent_meetings:[{...meeting,preview:source}]},{client_id:lookup});
       observe("draft_follow_up",{proposal_id:"prop_letter",status:"pending",proposal:{...proposal,...change}},{client_id:"hh_park"});
       return turn.repairMissingCitations(text,request);
     }
@@ -145,6 +145,17 @@ describe("education estimates", () => {
       {householdId:"hh_other"}]) expect(run(line,change)).toBe(line);
     expect(run(line,{},[member,member])).toBe(line);
     expect(run(line,{},[member],"Jo Park")).toBe(line);
+    const undated=line.split("estimate,")[0]!.trimEnd()+" four-year estimate, and invites them to a review.";
+    const source=excerpt.replace("per year.","per year for four years.");
+    const fromSurname=(text:string,lookup="Park",body=source)=>run(text,{after:{body}},[member],lookup,source);
+    const cited=undated.replace("/year","/year [note_plan] [email_plan]");
+    expect(fromSurname(undated)).toBe(cited);
+    expect(fromSurname(cited)).toBe(cited);
+    expect(fromSurname(undated,"Other")).toBe(undated);
+    expect(fromSurname(undated,"Park",excerpt)).toBe(undated);
+    for(const bad of [undated.replace("four-year","five-year"),undated.replace("12,500","12,510"),
+      undated.replace("year estimate","year estimate already paid"),undated.replace("Jordan","Sam")])
+      expect(fromSurname(bad),bad).toBe(bad);
   });
 
   it("repeats both sources after the annual rate when a surname search resolves to one confirmed family",()=>{

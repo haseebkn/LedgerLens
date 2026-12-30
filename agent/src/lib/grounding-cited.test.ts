@@ -20,6 +20,13 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("reads every asset in a parenthesized policy list only under the correct risk profile",()=>{
+    const profile={...review,risk_profile:"balanced"};
+    const line="Against their balanced target (55% equity / 30% fixed income / 15% cash)";
+    expect(check(line,profile).map(c=>c.field)).toEqual(["allocation.target.equity_pct","allocation.target.fixed_income_pct","allocation.target.cash_pct"]);
+    for(const bad of [line.replace("balanced","growth"),line.replace("15%","26%"),line.replace("30%","33%")])
+      expect(check(bad,profile).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
   it("checks each parenthesized allocation and drift even when only the first pair has labels",()=>{
     const text="Equity allocation is running below target (actual 41% vs. target 55%, drift -14pp) while cash is running above target (26% vs. 15%, drift +11pp)";
     expect(check(text).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity",

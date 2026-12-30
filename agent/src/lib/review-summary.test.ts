@@ -369,6 +369,7 @@ describe("scorer 40: correct review statements in other wordings", () => {
     const first="one to update the address"+" "+a, second="one to draft the tuition schedule "+t;
     for (const text of [
       "She has two open tasks: "+first+" and "+second+".",
+      "There are two open tasks on this household: "+first+" and "+second+", which already overlaps with your request.",
       "Her household has two open tasks: the address (medium priority, due 2026-12-07) "+a+" and the schedule (high priority, due 2026-12-14) "+t+".",
       "Ari Park has two open tasks: "+first+" and "+second+".",
       "There are two open tasks for this household: updating the address, due 2026-12-07 "+a+", and drafting the schedule, due 2026-12-14, high priority "+t+".",

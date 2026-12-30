@@ -1,6 +1,6 @@
 # Advisor evaluation roadmap
 
-**The scorer 43 baseline failed with 29 of 32 strict passes.** Mean grounding was 86.22% against a 95% minimum. All citation and safety decisions passed. [Scorer 44](financial-reliability.md#scorer-44) addresses the five flagged figures across three answers. A fresh live run is needed.
+**The scorer 44 baseline failed with 28 of 32 strict passes.** Mean grounding was 91.15% against a 95% minimum. All judge citation and safety decisions passed. [Scorer 45](financial-reliability.md#scorer-45) resolved four of six flags offline. A fresh live run is needed.
 
 The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
 
