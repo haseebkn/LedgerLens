@@ -137,6 +137,15 @@ const ambiguous = { status: "ambiguous", household_count: 2, households: rows };
 const lookup = (delta = {}) => observe("get_client_profile", { ...ambiguous, ...delta }, { client_id: query });
 
 describe("missing household match sources", () => {
+  it("checks tentative matches against the exact complete lookup",()=>{
+    const {repair,evidence}=lookup();
+    const line=reply.replace("matching","that could match");
+    const fixed=line.replace('" —','" [hh_east] [hh_west] —');
+    expect(repair(line,request)).toBe(fixed);
+    expect(lookup({has_more:true}).repair(line,request)).toBe(line);
+    expect(verifyFinancialClaims(fixed.replace(query,"Mira Lee"),evidence,request)[0]?.status).not.toBe("verified");
+  });
+
   it("cites all distinct returned rows for the exact lookup and keeps the ambiguity unresolved", () => {
     const { repair, evidence, state } = lookup();
     const fixed = repair(reply, request);

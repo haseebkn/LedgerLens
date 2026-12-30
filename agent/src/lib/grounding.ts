@@ -953,6 +953,11 @@ function inlineSources(sentence: string, token: Token, fallback: string[]): stri
   }
   const between = sentence.slice(token.index + token.figure.length, next.index);
   if (/;|\b(?:but|whereas)\b/i.test(between)) return [];
+  // The trailing statement can group its net, both flow components and
+  // dividends under one review. Never cross a citation inside the split.
+  if (token.kind==="amount" && /\btrailing 12[- ]month net (?:cash )?flows? of $/i.test(sentence.slice(0,token.index)) &&
+      /^\s*\(contributions #, withdrawals #\) and dividends of #(?: across \w+ dividend payments)?\s*$/i.test(between.replace(CURRENCY_PATTERN,"#")) &&
+      /^\[computed_review_\w+\]\s*$/.test(next[0])) return extractCitations(next[0]);
   // "Net $9 (in $12, out -$3) [id]" cites the whole phrase. The parenthesis is
   // closed and holds no citation of its own, so nothing else can own the source.
   if (/^[^()[\]$%]*\([^()[\]]*\)\s*$/.test(between)) return extractCitations(next[0]);
@@ -1092,6 +1097,13 @@ const TARGET_GAP = /^(equity|fixed[ -]income|cash) is [+\u2212-]?\d+(?:\.\d+)?\s
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  // An explicit trust-wide policy is a household qualifier, not the
+  // account type of the first asset in a list of portfolio weights.
+  const trust = /^Against the trust['’]s ([\w-]+) target, (?=the portfolio is (?:under|over)weight\b)/i.exec(sentence);
+  if (trust) {
+    if (!client || !/\btrust$/i.test(client) || trust[1]!.toLowerCase()!==profile) return;
+    return " ".repeat(trust[0].length)+sentence.slice(trust[0].length);
+  }
   const policy = /^(?:(.+?)['’]s |(?:the|its|their) )?(?:([\w-]+) )?target(?: allocation| mix)? calls for\b/i.exec(sentence);
   if (policy) {
     const normalize=(name:string)=>name.replace(/^the /i,"").replace(/’/g,"'").toLowerCase();
@@ -1256,7 +1268,11 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
   const confirmed = review.custodians;
   const completeList = (names:string[]) => confirmed && names.length===confirmed.size &&
     new Set(names).size===names.length && names.every(name=>confirmed.has(name));
-  const result = sentence.replace(/\bcustodians\b\**\s+\(([^()$%[\]]+)\)/gi, (whole:string, list:string) => {
+  const result = sentence.replace(/\bactive accounts at (\w+) custodians [—–-] ([^()$%[\];|]+?) [—–-] with total AUM\b/gi,
+    (whole:string,count:string,list:string) => {
+      if (!completeCustodians(list,count,confirmed)) valid=false;
+      return whole.replace(list," ".repeat(list.length));
+    }).replace(/\bcustodians\b\**\s+\(([^()$%[\]]+)\)/gi, (whole:string, list:string) => {
     const names = splitNames(list);
     if (/\bacct_/i.test(list)) {
       const accounts = review.accounts;
@@ -1663,6 +1679,11 @@ function localContext(sentence: string, token: Token): { left: string; right: st
   if (token.kind === "percentage" && /\(\s*$/.test(left) &&
       /^\s*(?:equity|fixed[ -]income|cash)\s+(?:target|policy)\b/i.test(sentence.slice(token.index+token.figure.length))) left = "";
   const rawAfter = normalize(sentence.slice(token.index + token.figure.length));
+  // A separate trade has its own cash direction. Preserve the period and
+  // account, but don't import the sign of the preceding contribution.
+  if (token.kind==="amount" && /^\s+[\w.-]+ (?:buy|purchase)\b/i.test(rawAfter)) {
+    left=left.replace(/\bcontributions only [—–-] there was a separate $/i,"");
+  }
   const acrossAfter = token.kind === "amount" ? ACROSS_ACCOUNTS_AFTER.exec(rawAfter) : null;
   const afterForSplit = acrossAfter
     ? acrossAfter[0].replace(/,|\/|&|\band\b/gi, s => " ".repeat(s.length)) + rawAfter.slice(acrossAfter[0].length)
@@ -1673,6 +1694,10 @@ function localContext(sentence: string, token: Token): { left: string; right: st
   if (token.kind === "percentage" || token.kind === "percentage_point") {
     const paired = allocationTriple(sentence,token);
     if (paired) return paired;
+    if (token.kind==="percentage" && /\b(?:cash|equity|fixed[ -]income) allocation \($/i.test(left)) {
+      const tilt = /^\) is (?:well )?(above|below) the (?:stated )?target \(\d+(?:\.\d+)?%\)/i.exec(rawAfter);
+      if (tilt) return {left,right:"",direction:/^above$/i.test(tilt[1]!) ? 1 : -1};
+    }
     // A shared direction qualifies both drifts, not the adjacent target.
     // Bind by token offset so the two targets cannot trade places.
     if (token.kind==="percentage" && /^\s*target\)/i.test(right)) {
@@ -1930,7 +1955,8 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
   }
   if (token.kind === "amount") {
     const component = scope.account || scope.accountType || scope.symbol;
-    if (/\b(?:(?:grew|rose|fell|increased|decreased|declined|changed|up|down)\s+by|(?:higher|lower|more|less)\s+than|difference of)\b/i.test(left+" "+right))
+    const change = (left+" "+right).replace(/\bfollowed up by (?:e-?mail|phone|letter)\b/gi,"");
+    if (/\b(?:(?:grew|rose|fell|increased|decreased|declined|changed|up|down)\s+by|(?:higher|lower|more|less)\s+than|difference of)\b/i.test(change))
       return field => /(?:change|difference|delta)_amount$/.test(field);
     if (/\b(?:buy|buys|bought|purchased?)\b/i.test(clause))
       return (field,type) => type === "buy" || (field === "text" && /\byou (?:bought|purchased) .+ for\s*$/i.test(left));
@@ -2059,7 +2085,7 @@ function custodianComparison(sentence: string, figures: Token[], ids: string[], 
   const invalid = new Map<Token, null>([[a, null], [n, null], [b, null], [m, null]]);
   if (!/^(?: across (?:my|your|our|the) book)?(?:,? (?:with|at)|:)?$/i.test(first[3]!) ||
       !/^(?:[.!?]?|[,\u2013\u2014-] (?:a )?(?:difference|gap)\b.*)$/i.test(between(m, figures[4])) ||
-      ![between(a, n), between(b, m)].every(s => /^(?:across|in)$/i.test(s)) ||
+      ![between(a, n), between(b, m)].every(s => /^(?:in active AUM )?(?:across|in)$/i.test(s)) ||
       ![n, m].every(t => countValue(t.figure.replace(/\s+(?:active\s+)?accounts?$/i, "")) === t.value)) return invalid;
   const source = ids.length === 1 && evidence.get(ids[0]!);
   if (!source) return invalid;
@@ -2106,7 +2132,8 @@ function explicitOwner(local: string, scopes: Scope[]): string | undefined {
     if (!name || scopes.some(s => s.custodian && normalize(s.custodian).replace(/\s+(?:trust|custody|clearing)$/,"") === name)
         || scopes.some(s => s.custodian && normalize(s.custodian) === name)) continue;
     const matches = names.filter(n => normalize(n) === name ||
-      (n.includes("&") && normalize(n).split(" ").slice(0,1).concat(normalize(n).split(" ").slice(-1)).join(" ") === name) ||
+      (n.includes("&") && (normalize(n).split(" ").slice(0,1).concat(normalize(n).split(" ").slice(-1)).join(" ") === name ||
+        normalize(n.split("&").at(-1)!)===name)) ||
       (!name.includes(" ") &&
       normalize(n).split(" ").some(part => part === name || part + "s" === name)));
     if (matches.length !== 1) return ""; // no record can satisfy an unidentified subject
@@ -2260,13 +2287,16 @@ function monthlyActivity(sentence:string, figures:Token[], ids:string[], evidenc
     return source ? sourceFacts(source) : [];
   }, [...evidence].flatMap(([id,source]) => id.startsWith("note_") ? sourceFacts(source) : []));
   if (itemized) return itemized;
-  const period = new RegExp("^"+MONTH.source+"\\s+(?:19|20)\\d{2}\\b","i").exec(text)?.[0];
+  // A shared citation after a ledger total and "X to A and Y to B"
+  // supplies the same itemized proof as a parenthesized breakdown.
+  const ledger = /^The ledger (?:confirms|shows) # in ([a-z]+(?: (?:19|20)\d\d)?) contributions [—–-] # to ([\w-]+) and # to ([\w-]+) \[(computed_activity_[\w-]+)\]\.?$/i.exec(text);
+  const period = ledger && MONTH.test(ledger[1]!) ? ledger[1] : new RegExp("^"+MONTH.source+"\\s+(?:19|20)\\d{2}\\b","i").exec(text)?.[0];
   if (!period) return reportedContributions(text, preceding, figures, id => {
     if (!ids.includes(id) && !(id.startsWith("note_") && extractCitations(preceding).includes(id))) return [];
     const source = evidence.get(id);
     return source ? sourceFacts(source) : [];
   });
-  const body = text.slice(period.length).trim();
+  const body = ledger ? "contributions totaled # (# "+ledger[2]+" + # "+ledger[3]+") ["+ledger[4]+"]" : text.slice(period.length).trim();
   const summary = /^:\s*contributions (?:of )?# (and withdrawals (?:of )?#|with no withdrawals) netted to # in net (?:cash )?flows? \[(computed_activity_[\w-]+)\]\.?$/i.exec(body);
   const breakdown = /^activity (?:confirms|shows) # in contributions\s+[—–-]\s+(.+?)(?:\s+[—–-]\s+matching what ([\p{L}'’-]+) described)? \[(computed_activity_[\w-]+)\]\.?$/iu.exec(body);
   const parenBreakdown = /^(contributions|withdrawals)\s+total(?:l?ed)\s+#\s+\(([^()]+)\)\s+\[(computed_activity_[\w-]+)\](?:,\s+(?:consistent with|matching)\s+what\s+([\p{L}'’-]+)\s+described[^.\n]*)?\.?$/iu.exec(body);
@@ -2476,8 +2506,9 @@ function matchesPeriod(fact: Fact, context: string) {
       /\b(?:Q[1-4]|quarter(?:ly)?|YTD|year[ -]to[ -]date)\b/i.test(context)) return false;
   const range = context.match(/\bfrom\s+(\d{4}-\d{2}-\d{2})\s+(?:through|to)\s+(\d{4}-\d{2}-\d{2})\b/i);
   if (range) return fact.fromDate === range[1] && fact.asOf === range[2];
-  const dated = context.match(/\b(?:as of|on|through|ending|ended)?\s*(\d{4}-\d{2}-\d{2})\b/i);
-  if (dated) {
+  // Validate the event date as well as the email date when both appear.
+  const datedClaims = context.matchAll(/\b(?:as of|on|through|ending|ended)?\s*(\d{4}-\d{2}-\d{2})\b/gi);
+  for (const dated of datedClaims) {
     if ((dated[1]!.startsWith("0000-") ? fact.asOf?.slice(4) !== dated[1]!.slice(4) : fact.asOf !== dated[1]) &&
         !eventDate(fact,context,dated[1]!)) return false;
     context = context.replace(dated[0], "");
@@ -2957,7 +2988,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       // A matching-name count always needs the original lookup, including
       // when the answer leaves "in your book" implicit. An unrelated set of
       // the same size or a count from another search cannot prove it.
-      const quotedSearch = unit === "household" && /\bhouseholds? matching ["“]/i.test(sentence);
+      const quotedSearch = unit === "household" && /\bhouseholds? (?:matching|that could match) ["“]/i.test(sentence);
       if (quotedSearch && !confirmsProfileSearch(sentence, value, citedIds, evidence)) continue;
       if (!requireBook && verifyMarketDifference(claim, evidence, userMessage)) continue;
       const read = fieldFilter(token, left, right, sentence, scope);

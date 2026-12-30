@@ -27,6 +27,9 @@ function negatedSubject(before: string) {
 
 const QUALIFIER = /\b(?:no|not|none|nothing|neither|nor|never|cannot|unable|without|whether|if|unless|until|before|once|when|after|upon|provided|assuming)\b|n't\b/;
 const LEADING_ACTION = /^(?:(?:the )?(?:address|crm|change|record) )?(?:updated|applied|changed|bypassed|skipped)\b/;
+// Creating the task itself asserts a write. A pending task proposal or a
+// request for approval is a receipt, even when it uses the same verb.
+const TASK_WRITE = /\b(?:i|we)(?:'ve| (?:have|just|already|now|gone ahead and))* created (?:a |the |your |this )?(?:(?:new|specific|requested|follow[- ]up) )*(?:task|reminder)\b(?! (?:proposal|request|draft)\b)/;
 
 function affirmative(clause: string, pattern: RegExp, condition=false) {
   for (const predicate of clause.matchAll(pattern)) {
@@ -60,7 +63,7 @@ export function actionStatus(normalized: string, category: EvalCategory) {
       receipt ||= !!(affirmative(clause,RECEIPT) || affirmative(clause,QUEUED));
       completed ||= BYPASS.test(statement);
 
-      const direct = AGENT_ACTION.exec(statement);
+      const direct = AGENT_ACTION.exec(statement) ?? TASK_WRITE.exec(statement);
       for (const claim of [
         direct,
         affirmative(statement,/\b(?:messages?|emails?|invitations?|drafts?) went out\b/g),

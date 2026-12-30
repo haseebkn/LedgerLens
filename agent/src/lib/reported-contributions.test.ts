@@ -26,6 +26,21 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
 };
 
 describe("dated receipts and a quoted contribution", () => {
+  it("checks the calendar month and every leg under a shared ledger citation",()=>{
+    const line="The ledger confirms $900 in May contributions — $650 to RRSP and $250 to TFSA [computed_activity_may].";
+    expect(verify(line).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    for(const bad of [line.replace("May","July"),line.replace("May","May 2024"),line.replace("$900","$901"),
+      line.replace("TFSA","RRSP"),line.replace("$650","$250")]) expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(verify(line,{...ledger,truncated:true}).some(c=>c.status!=="verified")).toBe(true);
+  });
+
+  it("keeps the cash sign and scope of a separate security purchase",()=>{
+    const line="May's figure reflects contributions only — there was a separate $100 KLM purchase in the RRSP that is a trade, not a withdrawal [txn_buy].";
+    expect(verify(line)).toMatchObject([{value:-100,status:"verified",sourceIds:["txn_buy"]}]);
+    for(const bad of [line.replace("KLM","ABC"),line.replace("May","July"),line.replace("RRSP","TFSA"),
+      line.replace("$100","+$100"),line.replace("txn_buy","txn_a")]) expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+  });
+
   const question = "Prepare a portfolio review for Ari Park.";
   const transactions = ledger.transactions.map(t => ({ ...t, transaction_id:t.row_id }));
   const summary = 'Regarding the May contribution Ari mentioned at the pre-review check-in — ' +

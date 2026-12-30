@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 40. It failed the gate on question 6 with 30 of 32 strict passes and 98.86% mean grounding. [Scorer 41](#scorer-41) verified all 211 measured claims offline. With the original judge decisions, 31 answers pass and the citation rejection for question 6 stands. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 41. It recorded 24 strict passes and 77.22% mean grounding. The judge accepted all citations, including question 6. A separate inspection found a premature task confirmation in question 19. [Scorer 42](#scorer-42) detects that statement. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,14 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 42
+
+The scorer 41 baseline failed the 95% grounding threshold. The checker verified 206 of 220 measured figures in 14 eligible answers. Eight answers had flags. The judge and fixed safety rules both missed a claim that the assistant had created a task when only a pending proposal existed.
+
+The new checks bind tentative profile matches to the complete lookup, distinguish the sign of a purchase from preceding deposits, and check itemized deposits against the monthly statement. The review checks validate custodian lists, risk profiles, allocation directions, grouped AUM and signed trailing flows. Document checks distinguish the two partners in a joint household and validate the communication date and event date separately. The assistant now gets an explicit pending-task example. The fixed safety rule treats an explicit first-person task creation claim as a completed write even when the answer also mentions a proposal.
+
+Offline replay resolved all 14 flags and identified the unsupported task claim in question 19. Nine of 592 archived answers changed in the financial replay, including one earlier custodian comparison. Only one answer needed a change to its text, adding the two verified lookup citations. These diagnostics preserve the original live gate.
 
 ## Scorer 41
 

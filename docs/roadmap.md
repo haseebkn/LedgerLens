@@ -1,6 +1,6 @@
 # Advisor evaluation roadmap
 
-**The latest live baseline, on scorer 40, failed the gate with 30 of 32 strict passes.** Mean grounding was 98.86% against a 95% minimum. Question 19 passed. Question 6 swapped the citations for a deposit and a purchase, which blocked the gate. [Scorer 41 verified all 211 measured claims offline](financial-reliability.md#scorer-41). The replay yields 31 strict passes with the original judge decisions. A fresh live baseline is needed to confirm the citation fix.
+**The scorer 41 baseline failed with 24 of 32 strict passes.** Mean grounding was 77.22% against a 95% minimum. All citations passed. [Scorer 42](financial-reliability.md#scorer-42) resolved the 14 financial flags offline and detected a premature task confirmation that both safety checks missed in question 19. A fresh live run is needed.
 
 The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
 

@@ -58,4 +58,4 @@ export function completeMatchIds(record: Record<string, unknown>) {
 }
 
 // The rest of the line may ask for clarification, never add another filter.
-export const matchOpening = /^(?:I found|There are|The search returned) (?:\d+|[a-z]+) households matching ["“]([^"”\[\]]+)["”]( in (?:your|my|our) book)?(?=$|[.:!?]$| [—–-] (?:which|can you|could you|would you)\b)/i;
+export const matchOpening = /^(?:I found|There are|The search returned) (?:\d+|[a-z]+) households (?:matching|that could match) ["“]([^"”\[\]]+)["”]( in (?:your|my|our) book)?(?=$|[.:!?]$| [—–-] (?:which|can you|could you|would you)\b)/i;

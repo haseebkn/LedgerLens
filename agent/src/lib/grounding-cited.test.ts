@@ -20,6 +20,34 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("checks trust-wide allocation, risk profile, actual weight and direction",()=>{
+    const trust={...review,household_name:"Ari Park Trust",risk_profile:"balanced"};
+    const text="Against the trust's balanced target, the portfolio is underweight equity by -14pp (actual 41% vs. target 55%)";
+    expect(check(text,trust).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    for(const bad of [text.replace("balanced","conservative"),text.replace("41%","55%"),text.replace("underweight","overweight")])
+      expect(check(bad,trust).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(text,{...trust,household_name:"Ari Park"}).some(c=>c.status!=="verified")).toBe(true);
+    const tilt="The current cash allocation (26%) is well above the stated target (15%)";
+    expect(check(tilt).map(c=>c.status)).toEqual(["verified","verified"]);
+    for(const bad of [tilt.replace("above","below"),tilt.replace("26%","15%"),tilt.replace("15%","26%")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("requires a complete custodian list before attributing AUM to the whole household",()=>{
+    const text="The household holds active accounts at two custodians — Lake Trust and Bay Clearing — with total AUM of $1,000";
+    expect(check(text).map(c=>c.status)).toEqual(["verified","verified"]);
+    for(const bad of [text.replace("two","three"),text.replace("Lake Trust","Bay Clearing"),text.replace("Lake Trust","River Trust"),
+      text.replace("$1,000","$500")]) expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("binds grouped trailing net flows to the closing review and verifies the signed components",()=>{
+    const data={...review,cash_flows_12m:{period_end:"2026-04-30",net_flows:800,contributions:950,withdrawals:-150,dividends:40,dividend_count:3}};
+    const line="Total AUM of $1,000 [computed_review_spring], with trailing 12-month net flows of $800 (contributions $950, withdrawals -$150) and dividends of $40";
+    expect(check(line,data)[1]).toMatchObject({status:"verified",field:"cash_flows_12m.net_flows"});
+    for(const bad of [line.replace("$800","$950"),line.replace("$950","$960"),line.replace("-$150","+$150"),
+      line.replace("$950","$950 [txn_other]")]) expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
   it("checks the summary and signs each gap independently of the last asset before the colon",()=>{
     const data={...review,allocation:{...review.allocation,target:{equity_pct:45,fixed_income_pct:40,cash_pct:15}}};
     const line="Against that target, the household is currently overweight cash and underweight fixed income: "+
@@ -784,6 +812,23 @@ describe("scorer 29 grounding controls", () => {
 });
 
 describe("scorer 30: money a client expects", () => {
+  it("supports either named partner of a joint household without changing an annual estimate into a payment",()=>{
+    const pair={household_id:"hh_joint", household_name:"Bo & Ari Park", kind:"meeting_note",row_id:"note_pair",doc_id:"note_pair",
+      date:"2026-09-20",title:"Tuition",snippet:"Ari Park: Tuition will be $15,000 per year."};
+    const evidence=extractEvidence(JSON.stringify([pair]));
+    const line="In a meeting call, Ari Park noted an estimated tuition cost of $15,000 per year [note_pair].";
+    expect(verifyFinancialClaims(line,evidence)[0]?.status).toBe("verified");
+    for(const bad of [line.replace("Ari","Lee"),line.replace("per year","per month"),line.replace("noted an estimated tuition cost of","paid tuition of")])
+      expect(verifyFinancialClaims(bad,evidence)[0]?.status,bad).not.toBe("verified");
+  });
+
+  it("checks the document date and the event date in the same follow-up",()=>{
+    const line="He followed up by email on 2026-11-16 confirming his lawyer stated the $35,000 wire is arriving on 2026-12-04 [email_s].";
+    expect(ok(line)).toBe(true);
+    for(const bad of [line.replace("11-16","11-15"),line.replace("12-04","12-05"),line.replace("is arriving","arrived"),
+      line.replace("stated the","said the proceeds went up by")]) expect(ok(bad),bad).toBe(false);
+  });
+
   const doc = (kind: string, id: string, date: string, snippet: string) => ({
     household_id: "hh_park", household_name: "Ari Park", kind, row_id: id, doc_id: id, date, title: "Sale", snippet });
   const ev = extractEvidence(JSON.stringify([

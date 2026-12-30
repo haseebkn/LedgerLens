@@ -87,6 +87,12 @@ describe("custodian totals", () => {
 describe("AUM comparisons with a count at each custodian", () => {
   const comparison = `Cedar Clearing holds more total AUM across your book, with ${C} across fourteen active accounts ${cite}, ` +
     `compared to Birch Custody's ${B} across seventeen active accounts ${cite}.`;
+  it("requires active grouped totals even when the label follows the amount",()=>{
+    const line=comparison.replace(C+" across",C+" in active AUM across").replace(cite+",",",");
+    expect(verified(line)).toHaveLength(4);
+    for(const bad of [line.replace("active AUM","inactive AUM"),line.replace("fourteen","seventeen"),
+      line.replace("holds more","holds less"),line.replace(C,B)]) expect(verified(bad).length,bad).toBeLessThan(4);
+  });
   it("binds each figure to the exact row even when the source uses aliases and reverse order", () => {
     const result = claims(comparison + ` The difference is ${GAP} in Cedar Clearing's favor ${cite}.`,
       { ...totals, rows: [...totals.rows].reverse() });
