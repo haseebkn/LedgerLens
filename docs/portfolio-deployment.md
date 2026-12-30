@@ -1,6 +1,6 @@
 # Guided portfolio deployment
 
-The [public demo](https://diet428vkdg66.cloudfront.net/) serves saved synthetic results from private S3 through CloudFront. The [static hosting guide](../infra/static-site/README.md) covers its separate deployment. The live-query AWS profile remains closed. [Phase 8](phase8-results.md) still blocks public release of the free-form agent.
+The [live guided app](https://diet428vkdg66.cloudfront.net/live/) and [saved demo](https://diet428vkdg66.cloudfront.net/) share CloudFront. Use the [live operator guide](../infra/live/README.md) for this installation and the [static hosting guide](../infra/static-site/README.md) for the saved root. The dedicated-account Terraform profile described below remains closed. [Phase 8](phase8-results.md) still blocks public release of the free-form agent.
 
 ## Standalone demo
 
@@ -13,6 +13,8 @@ Run `npm run build:portfolio` at the repository root with Node.js 22. Open `dist
 To verify data provenance, run `npm run test:portfolio` with the PostgreSQL prerequisites below. The rehearsal generates a fresh book, runs both guided turns with the restricted login, opens their citations and compares the public fields to `web/portfolio/snapshot.json`. For intentional changes run `npm run refresh:portfolio`, review the snapshot diff and run both tests again. Only the synthetic names, financial aggregates, valuation date, account types, custodians, questions and computed result IDs belong in the public snapshot.
 
 ## Live AWS profile
+
+The following infrastructure and release instructions apply to the separate Terraform profile. The shared distribution uses project-scoped budgeting and its own release procedure.
 
 The shared login runs the MSFT lookup and Priya Nair review against PostgreSQL. It has no live model, free-form text entry, uploads, shared history or write actions on client records. Keep `portfolio_open=false` and `DEPLOY_ENABLED` disabled when using the standalone demo.
 

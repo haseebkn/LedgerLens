@@ -6,6 +6,8 @@ LedgerLens helps a wealth advisor find households, prepare a portfolio review ac
 
 ## Try the portfolio
 
+**[Run the live queries](https://diet428vkdg66.cloudfront.net/live/)** · Select **Try the demo** to use a shared synthetic advisor login. Choose either question and open its source to check the result against PostgreSQL. If the shared quota is exhausted, the saved demo remains available.
+
 **[Open the interactive LedgerLens demo](https://diet428vkdg66.cloudfront.net/)** · No sign-in required. Explore Priya Nair’s portfolio, find households holding MSFT and open each answer’s source table. Both answers use saved results from synthetic PostgreSQL records.
 
 Run `npm run build:portfolio` with Node.js 22 and open `dist/portfolio/index.html` in a browser. The build uses only Node built-ins. The single HTML file includes both saved answers, the household filter, the allocation chart and the source tables. It works without a network connection, database, API key or AWS account.
@@ -69,7 +71,7 @@ The archived 34-case **personal-finance** evaluation reported 100% tool-choice a
 
 The [public static site](https://diet428vkdg66.cloudfront.net/) serves a single HTML file through CloudFront from a private S3 bucket. The [static hosting guide](infra/static-site/README.md) covers cache updates, verification and costs.
 
-The separate [live-query configuration](docs/portfolio-deployment.md#live-aws-profile) remains closed. It uses Lambda, Cognito, SSM, CloudWatch and a Neon database to run both queries on demand. It checks the AWS account plan to protect a monthly budget below US$1. The shared login cannot upload documents, read saved conversations or approve changes.
+The [live installation](infra/live/README.md) uses Lambda, Cognito, SSM, CloudWatch and Neon Free. A project budget and automatic usage cutoff target less than US$1 per month. The shared login cannot upload documents, read saved conversations or approve changes.
 
 To rehearse the guided deployment offline, set `PG_BIN` to a PostgreSQL 16 installation with pgvector and run `npm run test:portfolio`. This builds the agent and creates and removes a temporary database. Live identity checks, a rollback rehearsal and a fresh evaluation of the free-form agent remain open. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
 

@@ -49,13 +49,17 @@ Run `npm run test:postgres` from the repository root with Python, the workspace 
 
 ## Phase 9 production hardening
 
-The [static demo](https://diet428vkdg66.cloudfront.net/) is deployed on S3 and CloudFront. Both guided answers and their cited rows come from the synthetic PostgreSQL rehearsal. The same HTML runs offline with `npm run build:portfolio`. Public HTTP, HTTPS, caching, origin isolation and both guided interactions were checked. The live-query stack remains closed.
+**Complete for the guided portfolio on 2026-12-30.** The live installation uses the shared distribution and a project-specific budget.
+
+The [live guided app](https://diet428vkdg66.cloudfront.net/live/) and the [saved demo](https://diet428vkdg66.cloudfront.net/) share a CloudFront Free distribution. The live app reads synthetic records from Neon through a signed Lambda origin. The saved HTML runs offline with `npm run build:portfolio`. See the [current deployment and recovery guide](../infra/live/README.md) for the project budget, cutoff and release procedure. The Terraform profile below remains a separate option.
 
 The [guided portfolio](portfolio-deployment.md) targets less than US$1 in monthly AWS charges. The default Terraform profile checks the AWS Free account plan and starts closed. It uses an external Neon Free database with migration 015, a restricted SQL login, Cognito, SSM and a Lambda outside a customer VPC. Two predefined questions use the advisor queries without an AI provider. The full private advisor application retains chat, extraction and shared usage limits. Local tests exercise the guided workflow, independent pools, concurrent admissions, retries, incomplete turns, tenant isolation and an upgrade with existing data.
 
 The release workflow checks the AWS account, reported monthly spending, alarm configuration and deployment limits before uploading. It stages versioned web assets and restores both the Lambda alias and frontend on failure. Offline rehearsals cover interrupted releases, recovery on a clean runner and two locally signed advisor identities with separate PostgreSQL results. The guided login has direct grants with no private role membership. A read-only operator check verifies mappings and book isolation before opening traffic. The release smoke test exercises both questions and reconciles the review total with its citation.
 
-The live-query stack still needs an eligible account and Lambda quota, hosted database connectivity, live Cognito isolation, notification delivery and a hosted rollback rehearsal. Keep the free-form agent private while the [Phase 8 validation failures](phase8-results.md) remain unresolved.
+Hosted verification covered both guided questions and citations in Chrome, denial of anonymous chat, disjoint results for two Cognito identities, blocked cross-advisor access, denial of unsigned Lambda access, automatic API shutdown and restoration of the previous alias and frontend.
+
+The confirmed SNS email subscription matched the recipient of all three budget notifications. A controlled CloudWatch outage alarm test produced one published message, one delivery and zero failures. The alarm returned to OK automatically. Both demos and the API health endpoint returned HTTP 200. Keep the free-form agent private while the [Phase 8 validation failures](phase8-results.md) remain unresolved.
 
 ## Later work
 

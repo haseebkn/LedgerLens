@@ -18,6 +18,24 @@ export async function initLambdaApp(options?: {
 }): Promise<Hono<any, any, any>> {
   await (options?.hydrate ?? hydrateEnvFromSsm)();
   const mod = await (options?.loadApp ?? (() => import("./index.js")))();
+  if (process.env.PORTFOLIO_OAC === "true") {
+    if (process.env.PORTFOLIO_DEMO !== "true" || process.env.HOSTED_ADVISOR !== "true") {
+      throw new Error("CloudFront token forwarding requires a hosted portfolio");
+    }
+    // CloudFront signs the origin request with its own Authorization header.
+    // The app still verifies both the origin secret and the Cognito JWT.
+    const { Hono } = await import("hono");
+    const gateway = new Hono();
+    gateway.all("*", c => {
+      const request = c.req.raw;
+      const token = request.headers.get("x-ledgerlens-token");
+      request.headers.delete("authorization");
+      if (token) request.headers.set("authorization", "Bearer " + token);
+      request.headers.delete("x-ledgerlens-token");
+      return mod.app.fetch(request);
+    });
+    return gateway;
+  }
   return mod.app;
 }
 

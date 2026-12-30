@@ -7,7 +7,28 @@ import { initLambdaApp } from "./lambda.js";
 
 describe("Lambda streaming entrypoint", () => {
   afterEach(() => {
+    vi.unstubAllEnvs();
     delete (globalThis as Record<string, unknown>).awslambda;
+  });
+
+  it("keeps the signed origin separate from Cognito credentials", async () => {
+    vi.stubEnv("PORTFOLIO_OAC", "true");
+    vi.stubEnv("PORTFOLIO_DEMO", "true");
+    vi.stubEnv("HOSTED_ADVISOR", "true");
+    const inner = new Hono();
+    inner.get("/api/test", c => c.json({
+      auth: c.req.header("authorization"),
+      origin: c.req.header("x-origin-verify"),
+      token: c.req.header("x-ledgerlens-token"),
+    }));
+    const init = () => initLambdaApp({ hydrate: async () => {}, loadApp: async () => ({ app: inner }) });
+    const gateway = await init();
+    const headers = { authorization: "AWS4-HMAC-SHA256 example", "x-origin-verify": "example" };
+    expect(await (await gateway.request("/api/test", { headers })).json()).toEqual({ origin: "example" });
+    const signed = await gateway.request("/api/test", { headers: { ...headers, "x-ledgerlens-token": "jwt" } });
+    expect(await signed.json()).toEqual({ origin: "example", auth: "Bearer jwt" });
+    vi.stubEnv("PORTFOLIO_DEMO", "false");
+    await expect(init()).rejects.toThrow("hosted portfolio");
   });
 
   it("hydrates SSM secrets before loading the app module", async () => {

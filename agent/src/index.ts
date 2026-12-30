@@ -694,7 +694,9 @@ export function createApp(options: AppOptions) {
 function optionsFromEnv(): AppOptions {
   const cognito = env.AUTH_MODE === "cognito";
   const advisorPool = env.DATABASE_URL ? createPool(env.DATABASE_URL,
-    env.PORTFOLIO_DEMO ? { max: 2, idleTimeoutMillis: 5_000 } : undefined) : undefined;
+    // Lambda should finish as soon as the response and active database work
+    // complete. An idle connection otherwise keeps every request open for 5s.
+    env.PORTFOLIO_DEMO ? { max: 2, idleTimeoutMillis: 5_000, allowExitOnIdle: true } : undefined) : undefined;
   const limits = {
     turnsPerHour: env.TURNS_PER_HOUR,
     userTokensPerDay: env.USER_TOKENS_PER_DAY,

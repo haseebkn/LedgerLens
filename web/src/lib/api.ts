@@ -53,11 +53,23 @@ export function onSessionChange(fn: () => void): () => void {
   return () => listeners.delete(fn);
 }
 
+const signedOrigin = import.meta.env.VITE_PORTFOLIO_OAC === "true";
+
+async function send(path: string, init: RequestInit): Promise<Response> {
+  if (!signedOrigin || init.method !== "POST") return fetch(path, init);
+  if (init.body != null && typeof init.body !== "string") throw new Error("Expected a JSON string");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(init.body ?? ""));
+  const headers = new Headers(init.headers);
+  headers.set("x-amz-content-sha256", Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join(""));
+  return fetch(path, { ...init, headers });
+}
+
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const session = getSession();
   const headers = new Headers(init.headers);
-  if (session) headers.set("Authorization", `Bearer ${session.accessToken}`);
-  const response = await fetch(path, { ...init, headers });
+  if (session && signedOrigin) headers.set("x-ledgerlens-token", session.accessToken);
+  else if (session) headers.set("Authorization", `Bearer ${session.accessToken}`);
+  const response = await send(path, { ...init, headers });
   if (response.status === 401 && session) setSession(null);
   return response;
 }
@@ -89,7 +101,7 @@ export async function fetchAuthConfig(): Promise<AuthConfig | null> {
 }
 
 export async function signInAsDemo(now = Date.now()): Promise<void> {
-  const response = await fetch("/api/auth/demo", { method: "POST" });
+  const response = await send("/api/auth/demo", { method: "POST" });
   if (!response.ok) throw new Error(await errorMessage(response, "The demo account is unavailable right now."));
   const { accessToken, expiresIn } = (await response.json()) as { accessToken: string; expiresIn: number };
   setSession({ accessToken, expiresAt: now + expiresIn * 1000 });

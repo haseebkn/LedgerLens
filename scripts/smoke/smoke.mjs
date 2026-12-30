@@ -10,7 +10,22 @@
 //
 // EXPECT_STREAMING_GAP_MS=300 additionally fails if the first token arrived
 // less than that long before done, i.e. the answer was buffered.
+import { createHash } from "node:crypto";
 const BASE_URL = (process.env.BASE_URL ?? "http://localhost:8080").replace(/\/$/, "");
+function fetch(url, options = {}) {
+  if (process.env.PORTFOLIO_OAC !== "true") return globalThis.fetch(url, options);
+  if (!portfolio || new URL(url).protocol !== "https:") fail("Signed origin requires HTTPS portfolio mode");
+  const headers = new Headers(options.headers);
+  const bearer = headers.get("authorization");
+  if (bearer) {
+    headers.set("x-ledgerlens-token", bearer.replace(/^Bearer /, ""));
+    headers.delete("authorization");
+  }
+  if (options.method === "POST") {
+    headers.set("x-amz-content-sha256", createHash("sha256").update(options.body ?? "").digest("hex"));
+  }
+  return globalThis.fetch(url, { ...options, headers, redirect: "error" });
+}
 const portfolio = process.env.EXPECT_PORTFOLIO === "true";
 const QUESTION = portfolio ? "Which clients hold MSFT?" :
   (process.env.SMOKE_QUESTION ?? "How much did I spend from June through November, by category?");
