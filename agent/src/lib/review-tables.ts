@@ -437,12 +437,21 @@ export class TurnReviewTables {
         rowObject(input) && rowObject(record.proposal) && !record.error && !record.truncated && !record.partial_result) {
       const p=record.proposal;
       const subjects=[previousProfile.row_id,previousProfile.household_name];
+      // A search may use just the shared surname. Require every returned
+      // document to identify the full household subsequently confirmed by
+      // the profile and receipt. A surname alone cannot establish identity.
+      const surname=this.notes.client;
+      const sameFamily=!!surname && /^[\p{L}’'-]{2,}$/u.test(surname) &&
+        typeof previousProfile.household_name==="string" && previousProfile.household_name.includes(" & ") &&
+        previousProfile.household_name.split(" ").at(-1)===surname && this.notes.rows.length>0 &&
+        this.notes.rows.every(hit=>rowObject(hit) && hit.household_id===previousProfile.row_id &&
+          hit.household_name===previousProfile.household_name);
       if (typeof record.proposal_id==="string" && /^prop_[\w-]+$/.test(record.proposal_id) &&
           record.proposal_id===p.proposalId && this.evidence?.has(record.proposal_id) &&
           record.status==="pending" && p.status==="pending" && p.kind==="draft_follow_up" &&
           p.householdId===previousProfile.row_id && p.householdName===previousProfile.household_name &&
           typeof input.client_id==="string" && subjects.includes(input.client_id) &&
-          (this.notes.client===undefined || subjects.includes(this.notes.client))) this.draftProfile=previousProfile;
+          (this.notes.client===undefined || subjects.includes(this.notes.client) || sameFamily)) this.draftProfile=previousProfile;
     }
     if (name==="create_task" && this.current) this.task={record,input};
     if (name==="query_warehouse") this.warehouse=record;

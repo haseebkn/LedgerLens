@@ -2,7 +2,9 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 42 and judge prompt 7
+## Scorer 43 and judge prompt 7
+
+[Scorer 43](financial-reliability.md#scorer-43) checks paired monthly flows, allocation summaries and the source of an annual estimate. It removes a redundant review citation from a task list only when the individual rows verify the count.
 
 [Scorer 42](financial-reliability.md#scorer-42) checks the supporting records for the eight answers flagged in the scorer 41 baseline and detects a claim that a task was already created despite a pending proposal. The baseline gate and judge settings remain unchanged.
 

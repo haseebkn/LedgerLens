@@ -415,7 +415,7 @@ export function resolveCustodianCorrection(text:string, record:Row, id:string, c
 // only if each task keeps its own ID and no figure loses its evidence.
 export function dropTaskAttribution(text:string, record:Row, id:string, context:CitationContext) {
   if (!text.includes("[task_") || /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) || !Array.isArray(record.open_tasks) || record.open_tasks_truncated) return text;
-  const pattern=/(\[task_[\w-]+\])(?:,| [—–-]) (?:(?:both|all|each) )?(?:of which (?:are|is) )?(?:cited|listed|shown|recorded) (?:with|from|in|by) (?:the|this|her|his|their)(?: portfolio)? review \[(computed_review_\w+)\](?=[.;]?(?:\s|$))/gi;
+  const pattern=/(\[task_[\w-]+\])(?:,| [—–-]) (?:(?:both|all|each) )?(?:of which (?:are|is) )?(?:(?:cited|listed|shown|recorded) (?:with|from|in|by) (?:the|this|her|his|their)(?: portfolio)? review|already (?:logged|recorded|listed)) \[(computed_review_\w+)\](?=[.;]?(?:\s|$))/gi;
   const matches=[...text.matchAll(pattern)];
   const remark=matches[0];
   if (matches.length!==1 || !remark || remark[2]!==id) return text;
@@ -423,9 +423,14 @@ export function dropTaskAttribution(text:string, record:Row, id:string, context:
   const open=new Set(record.open_tasks.map((task:Row)=>task?.task_id));
   const beside=[...text.slice(text.lastIndexOf("\n",start)+1,start).matchAll(/\[(task_[\w-]+)\]/g)];
   if (!beside.every(task=>open.has(task[1]) && context.evidence.has(task[1]!))) return text;
+  if (/\balready\b/i.test(remark[0]) && (beside.length!==open.size ||
+      new Set(beside.map(m=>m[1])).size!==open.size || (/\bboth\b/i.test(remark[0]) && open.size!==2))) return text;
   const candidate=text.slice(0,start)+text.slice(end);
   const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
   const before=check(text), after=check(candidate);
+  if (/\balready\b/i.test(remark[0]) && !after.some((claim,i)=>before[i]?.sentence.includes(remark[0]) &&
+      claim.unit==="task" && claim.status==="verified" && claim.sourceIds.length===open.size &&
+      claim.sourceIds.every(source=>open.has(source)))) return text;
   return before.length===after.length && after.every((c,i)=>{
     const prior=before[i]!;
     if (!prior.sentence.includes(remark[0])) return isDeepStrictEqual(prior,c);

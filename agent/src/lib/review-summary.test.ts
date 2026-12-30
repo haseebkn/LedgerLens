@@ -424,9 +424,13 @@ describe("scorer 40: correct review statements in other wordings", () => {
   it("removes a remark crediting listed tasks to the review and nothing else",()=>{
     const head="She has two open tasks: one to update the address "+a+" and one to draft the schedule "+t;
     const fix=(s:string)=>state.repairMissingCitations(s,question);
-    for (const remark of [", both cited from this review "+review,", both cited with the review "+review," — all listed in the review "+review])
+    for (const remark of [", both cited from this review "+review,", both cited with the review "+review," — all listed in the review "+review,
+      ", both already logged "+review])
       expect(fix("AUM is $1,000 "+review+".\n\n"+head+remark+".")).toBe("AUM is $1,000 "+review+".\n\n"+head+".");
     for (const same of [head+".",head+", both cited from this review [computed_review_other].",
+      head.replace("two","three")+", both already logged "+review+".",
+      head.replace(a,t)+", both already logged "+review+".",
+      head+", both already logged [computed_review_old].",
       head.replace(t,"[task_other]")+", both cited from this review "+review+".",
       head+", both due before the 2026-12-20 next review date "+review+".",
       "AUM is $1,000, cited from this review "+review+".",

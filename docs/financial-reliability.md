@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 41. It recorded 24 strict passes and 77.22% mean grounding. The judge accepted all citations, including question 6. A separate inspection found a premature task confirmation in question 19. [Scorer 42](#scorer-42) detects that statement. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 42. It recorded 28 strict passes and 89.45% mean grounding. The pending status in question 19 was correct, but the judge rejected the attribution of existing tasks to a portfolio review. [Scorer 43](#scorer-43) addresses these findings. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,12 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 43
+
+The scorer 42 baseline failed on grounding and citation validity. The financial checker verified 185 of 193 measured figures. Scorer 43 checks the month order and both complete ledgers when one month's net flow exceeded another's. It verifies the risk profile in a trust-wide allocation and associates each signed gap with its asset. A surname search can support an education estimate after the complete profile, matching note, confirmation email and pending draft resolve to one household. A task list can omit a redundant review credit when the individual tasks verify the count and each task keeps its own citation.
+
+The financial replay changed four of 624 saved answers. All 193 measured figures verify offline. The original judge rejection remains in the archived run. A new live run must evaluate the changed answer and instructions.
 
 ## Scorer 42
 

@@ -116,6 +116,34 @@ const estimate = "Note: the $12,500/year figure is a client-stated planning esti
 const draft = summary + "\n" + estimate;
 
 describe("education estimates", () => {
+  it("repeats both sources after the annual rate when a surname search resolves to one confirmed family",()=>{
+    const name="Bo & Ari Park", client={client_id:family.household_id};
+    const request="Draft an email to Bo & Ari Park about Jordan's September 2028 tuition plan.";
+    const line="I've drafted a recap of Jordan's tuition plan. It draws on the education call [note_plan] and the confirming email from Bo [email_plan], where the $12,500/year estimate for four years starting September 2028 was discussed.";
+    const preview=excerpt.replace("per year.","per year for four years.");
+    function fix(text:string,search="Park",extra={}) {
+      const evidence=new Map<string,Set<number>>(), turn=new TurnReviewTables(evidence);
+      const observe=(tool:string,record:unknown,input:unknown)=>{
+        const content=JSON.stringify(record);
+        extractEvidence(content,evidence,{name:tool,input});turn.observe(tool,content,input);
+      };
+      observe("search_notes",[{...note,household_name:name,snippet:preview},{...email,household_name:name,...extra}],{client_id:search});
+      observe("get_client_profile",{...profile,household_name:name,household:{...family,household_name:name},
+        recent_meetings:[{...meeting,preview}],accounts:[]},client);
+      observe("draft_follow_up",{proposal_id:"prop_letter",status:"pending",proposal:{proposalId:"prop_letter",status:"pending",
+        kind:"draft_follow_up",householdId:family.household_id,householdName:name}},client);
+      return turn.repairMissingCitations(text,request);
+    }
+    const fixed=line.replace("/year","/year [note_plan] [email_plan]");
+    expect(fix(line)).toBe(fixed);
+    expect(fix(fixed)).toBe(fixed);
+    for(const bad of [line.replace("four","six"),line.replace("2028","2029"),line.replace("Jordan","Sam"),
+      line.replace("Bo","Sam"),line.replace("12,500","11,500"),line.replace("/year","/month")]) expect(fix(bad),bad).toBe(bad);
+    expect(fix(line,"Other")).toBe(line);
+    for(const change of [{household_id:"hh_other"},{truncated:true},{snippet:email.snippet.replace("12,500","10,000")}])
+      expect(fix(line,"Park",change)).toBe(line);
+  });
+
   it("requires a pending draft receipt for exactly the same client and invalidates stale lookups", () => {
     const client = { client_id:profile.row_id };
     const receipt = { proposal_id:"prop_email", status:"pending", proposal:{

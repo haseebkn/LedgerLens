@@ -1097,9 +1097,17 @@ const TARGET_GAP = /^(equity|fixed[ -]income|cash) is [+\u2212-]?\d+(?:\.\d+)?\s
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  // A trailing risk label qualifies the whole target list. Validate the
+  // profile before excluding the label from the last asset's name.
+  const risk = / against (?:an?|the) ([\w-]+) risk profile(?= \[computed_review_\w+\])/i.exec(sentence);
+  if (risk && /\btarget allocation\b/i.test(sentence.slice(0,risk.index))) {
+    if (risk[1]!.toLowerCase()!==profile) return;
+    sentence=sentence.replace(risk[0]," ".repeat(risk[0].length));
+  }
   // An explicit trust-wide policy is a household qualifier, not the
   // account type of the first asset in a list of portfolio weights.
-  const trust = /^Against the trust['’]s ([\w-]+) target, (?=the portfolio is (?:under|over)weight\b)/i.exec(sentence);
+  const trust = /^Against the trust['’]s ([\w-]+) target, (?=the portfolio is (?:under|over)weight\b)/i.exec(sentence)
+    ?? /^The trust['’]s actual allocation (?:sits|is) (?:well )?off its ([\w-]+) target:\s+(?=(?:equity|fixed[ -]income|cash)\b)/i.exec(sentence);
   if (trust) {
     if (!client || !/\btrust$/i.test(client) || trust[1]!.toLowerCase()!==profile) return;
     return " ".repeat(trust[0].length)+sentence.slice(trust[0].length);
@@ -1694,6 +1702,11 @@ function localContext(sentence: string, token: Token): { left: string; right: st
   if (token.kind === "percentage" || token.kind === "percentage_point") {
     const paired = allocationTriple(sentence,token);
     if (paired) return paired;
+    // In a list of signed gaps the asset immediately after each value
+    // names that gap. Preserve all preceding dates and owner qualifiers.
+    if (token.kind==="percentage_point" && /^\s+(?:equity|fixed[ -]income|cash)\b/i.test(right)) {
+      left=left.replace(/(?:[+−-]?\d+(?:\.\d+)?\s*pp\s+(?:equity|fixed[ -]income|cash),\s*)+$/i,"");
+    }
     if (token.kind==="percentage" && /\b(?:cash|equity|fixed[ -]income) allocation \($/i.test(left)) {
       const tilt = /^\) is (?:well )?(above|below) the (?:stated )?target \(\d+(?:\.\d+)?%\)/i.exec(rawAfter);
       if (tilt) return {left,right:"",direction:/^above$/i.test(tilt[1]!) ? 1 : -1};
@@ -1726,7 +1739,7 @@ function localContext(sentence: string, token: Token): { left: string; right: st
     }
     // "Fixed income is overweight at 34.16% versus a 15% target" states the
     // actual weight alongside the drift direction; "overweight by 19%" stays rejected.
-    const actualAt = /\b(equity|fixed[ -]income|cash) (?:is |are )?(?:(?:significantly|slightly|well|modestly) )?(overweight|underweight|(?:above|below|close to) (?:the )?target)\s+at\s*$/i.exec(left);
+    const actualAt = /\b(equity|fixed[ -]income|cash) (?:is |are )?(?:(?:significantly|substantially|slightly|well|modestly) )?(overweight|underweight|(?:above|below|close to) (?:the )?target)\s+at\s*$/i.exec(left);
     if (actualAt && token.kind==="percentage" && /^\s*(?:actual\s*)?$/i.test(right) &&
         /^\s*(?:actual\s+)?(?:vs\.?|versus|against)\s+(?:an?\s+|the\s+)?\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter)) {
       const label = actualAt[2]!;
@@ -1881,7 +1894,8 @@ function allocationList(sentence:string, token:Token) {
   // In "the target mix of ... / 5% cash calls for", the closing verb
   // belongs to the list, not to a new measure of cash.
   const closing = !tail && items.length && /^target/i.test(role[1]!) && TARGET_LIST_END.exec(rest);
-  const after = closing ? closing[1]! : rest.split(/[,;/|).]|\band\b/i)[0]!.trim();
+  const after = closing ? closing[1]! : rest.split(/[,;/|).]|\band\b/i)[0]!.trim()
+    .replace(/ against (?:an?|the) [\w-]+ risk profile$/i,"");
   if (closing || (callsFor && !tail)) {
     const labels = items.filter(Boolean).map(item=>item.replace(/[\d.]+%/,"").trim());
     labels.push(after);
@@ -2383,6 +2397,15 @@ function monthlyActivity(sentence:string, figures:Token[], ids:string[], evidenc
 function monthlyChange(sentence:string, figures:Token[], ids:string[], claims:FinancialClaim[], recent:string[]) {
   if (figures.length !== 1 || figures[0]!.kind !== "amount" || sentence.includes("#")) return;
   const text = sentence.replace(CURRENCY_PATTERN,"#").replace(/\*/g,"").trim();
+  // Possessive month labels identify the two operands. Keep citation
+  // order, direction, sign and continuity checks in compareFlows.
+  const exceeded = /^([a-z]+(?: (?:19|20)\d\d)?)['’]s net ((?:cash )?flows?|inflows?) exceeded ([a-z]+(?: (?:19|20)\d\d)?)['’]s by #,? (?:comparing )?\[(computed_activity_[\w-]+)\] (?:and|to|with) \[(computed_activity_[\w-]+)\]\.?$/i.exec(text);
+  if (exceeded) {
+    const months=[exceeded[1]!,exceeded[3]!], ordered=[exceeded[4]!,exceeded[5]!];
+    const valid=months.every(m=>MONTH.test(m)) && ordered[0]!==ordered[1] &&
+      ordered.every(id=>ids.includes(id)) && !figures[0]!.conflict;
+    return {valid,ids:ordered,months,direction:"higher",inflow:/inflow/i.test(exceeded[2]!)};
+  }
   // A comparison can follow a single sentence giving both monthly net
   // flows. Require the stated direction, month order and source order to
   // agree before compareFlows checks the two ledgers and the difference.

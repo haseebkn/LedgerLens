@@ -139,6 +139,29 @@ export function citeEducationEstimate(text: string, profile: Row, hits: unknown[
   if (!m.preview || m.row_id !== note.doc_id || m.meeting_date !== note.date ||
       (m.household_id && m.household_id !== profile.row_id)) return text;
   const claims = verifyFinancialClaims(text,context.evidence,context.question,context.asOf);
+  const plan = /\b([a-z'-]+)['’]s ([a-z]+ 20\d\d) tuition\b/i.exec(context.question);
+  if (!plan) return text;
+  const matchesPlan = (s:string) => subjectPattern(plan[1]!).test(s) && subjectPattern(plan[2]!).test(s);
+  const supported = (estimate:FinancialClaim) =>
+    [m.preview!,note.snippet,email.snippet].every(s => annualTuition(s,estimate) && matchesPlan(s));
+  // A joint recap can cite both documents before the amount. Repeat
+  // the sources at the rate only if all three records agree on the plan.
+  if (claims.length===1 && claims[0]!.reason==="uncited" && claims[0]!.kind==="amount") {
+    const rate=claims[0]!, line=rate.sentence;
+    const prefix=/^(?:It|The draft) (?:draws on|references|cites) (?:the )?(?:(?:funding )?discussion from the )?(?:education |meeting )?(?:call|note) (\[note_[\w-]+\]) and the (?:confirming |confirmation )?email(?: from ([\p{L}'’-]+))? (\[email_[\w-]+\]), where the /iu.exec(line);
+    const duration=/^\/year estimate( for \w+ years?)? starting /i.exec(line.slice((prefix?.[0].length ?? 0)+rate.figure.length));
+    if (prefix && prefix[1]===note.citation && prefix[3]===email.citation &&
+        (!prefix[2] || subjectPattern(prefix[2]).test(profile.household_name)) &&
+        subjectPattern(plan[1]!+"'s").test(text.replaceAll("’","'")) &&
+        duration && (!duration[1] || [m.preview,note.snippet].every(s=>s.includes(duration[1]!))) &&
+        line.slice(prefix[0].length).startsWith(rate.figure+duration[0]+plan[2]) && supported(rate) &&
+        !/\b(?:paid|posted|received|deposited|withdrawn|contributed)\b/i.test(line)) {
+      const at=text.indexOf(line)+prefix[0].length+rate.figure.length+"/year".length;
+      const candidate=text.slice(0,at)+" "+note.citation+" "+email.citation+text.slice(at);
+      return checkedInsertion(text,candidate,context,1,c=>c.sourceIds[0]===note.doc_id &&
+        c.citedIds.includes(email.doc_id) && /^recent_meetings\.\d+\.preview$/.test(c.field ?? ""),claims);
+    }
+  }
   const estimates = claims.filter(c => c.reason === "uncited" &&
     /^(?:Note: )?the \$[\d,.]+\/year figure is a client-stated planning estimate from the meeting and email, not a posted ledger transaction\b/i.test(c.sentence));
   if (estimates.length !== 1) return text;
@@ -147,10 +170,7 @@ export function citeEducationEstimate(text: string, profile: Row, hits: unknown[
   const {value} = estimate;
   // A household can have multiple education plans with the same expense.
   // Bind a named beneficiary and start term across every source and recap.
-  const plan = /\b([a-z'-]+)['’]s ([a-z]+ 20\d\d) tuition\b/i.exec(context.question);
-  if (!plan) return text;
-  const matchesPlan = (s:string) => subjectPattern(plan[1]!).test(s) && subjectPattern(plan[2]!).test(s);
-  if (![m.preview,note.snippet,email.snippet].every(s => annualTuition(s,estimate) && matchesPlan(s)) ||
+  if (!supported(estimate) ||
       !claims.slice(0,i).some(c => c.status === "verified" && c.kind === "amount" && c.value === value &&
         c.unit === estimate.unit && c.sourceIds[0] === note.doc_id && matchesPlan(c.sentence) &&
         c.sentence.includes(note.date) && c.sentence.includes(note.citation) &&

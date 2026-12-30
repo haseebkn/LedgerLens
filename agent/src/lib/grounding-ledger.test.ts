@@ -73,6 +73,16 @@ describe("month-over-month changes", () => {
   const change = "That's a $400 increase in net inflows month-over-month, comparing [computed_activity_may] to [computed_activity_apr].";
   const amounts = "- May 2026 net flow: $900 [computed_activity_may]\n- April 2026 net flow: $500 [computed_activity_apr]\n\n";
   const difference = "The difference is an increase of $400 (May minus April), comparing [computed_activity_may] and [computed_activity_apr].";
+  it("binds a named excess to the correct months, receipts and net flows",()=>{
+    const line="May's net inflow exceeded April's by $400, comparing [computed_activity_may] and [computed_activity_apr].";
+    expect(verify(line)[0]).toMatchObject({status:"verified",method:"difference",sourceIds:["computed_activity_may","computed_activity_apr"]});
+    for(const bad of [line.replace("$400","$500"),line.replace("May","April"),line.replace("May","June"),
+      line.replace("May","May 2024"),line.replace("_may","_apr"),line.replace("net inflow","deposits"),
+      line.replace("_may] and [computed_activity_apr","_apr] and [computed_activity_may")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+    for(const change of [{household_id:"hh_other"},{transactions_truncated:true},{transactions:[]}])
+      expect(verify(line,ledger({...may,...change}))[0]?.status).not.toBe("verified");
+  });
   it("resolves a named subtraction of the preceding net flows with the correct sign", () => {
     for (const line of [difference, difference.replace("May minus April", "May 2026 minus April 2026")]) {
       expect(verify(amounts + line).at(-1)).toMatchObject({ status: "verified", method: "difference",

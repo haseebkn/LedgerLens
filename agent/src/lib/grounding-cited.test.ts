@@ -20,6 +20,19 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("keeps risk labels separate from the last target and reads each signed gap against its own asset",()=>{
+    const trust={...review,household_name:"Ari Park Trust",risk_profile:"balanced"};
+    const intro="The trust's actual allocation sits well off its balanced target: equity is modestly underweight at 41% vs. a 55% target (-14 pp drift), and cash is substantially overweight at 26% vs. a 15% target (+11 pp drift)";
+    const list="Her target allocation is 55% equity / 30% fixed income / 15% cash against a balanced risk profile [computed_review_spring], and current drift is -14pp equity, +3pp fixed income, +11pp cash";
+    for (const text of [intro,list]) {
+      expect(check(text,trust).map(c=>c.status)).toEqual(Array(6).fill("verified"));
+      expect(check(text.replace("balanced","growth"),trust).some(c=>c.status!=="verified")).toBe(true);
+    }
+    for(const bad of [intro.replace("41%","55%"),intro.replace("overweight","underweight"),
+      list.replace("+3pp","+11pp"),list.replace("+3pp","-3pp"),list.replace("15% cash","26% cash")])
+      expect(check(bad,trust).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
   it("checks trust-wide allocation, risk profile, actual weight and direction",()=>{
     const trust={...review,household_name:"Ari Park Trust",risk_profile:"balanced"};
     const text="Against the trust's balanced target, the portfolio is underweight equity by -14pp (actual 41% vs. target 55%)";
