@@ -122,7 +122,7 @@ export function citeReviewEvidence(text: string, review: Row, context: CitationC
   return addEstimate(paired,context,claims,estimates[0]!,m.note_id);
 }
 
-export function citeEducationEstimate(text: string, profile: Row, hits: unknown[], context: CitationContext) {
+export function citeEducationEstimate(text: string, profile: Row, hits: unknown[], context: CitationContext, receipt?:Row) {
   if (profile.error || profile.truncated || profile.partial_result || !inHousehold(text,profile.row_id,context) ||
       typeof profile.household_name !== "string" ||
       !profile.household_name.trim() || !subjectPattern(profile.household_name).test(context.question) ||
@@ -144,6 +144,34 @@ export function citeEducationEstimate(text: string, profile: Row, hits: unknown[
   const matchesPlan = (s:string) => subjectPattern(plan[1]!).test(s) && subjectPattern(plan[2]!).test(s);
   const supported = (estimate:FinancialClaim) =>
     [m.preview!,note.snippet,email.snippet].every(s => annualTuition(s,estimate) && matchesPlan(s));
+  // The profile at the end of a draft recap can cite the next review
+  // date, but it cannot substantiate the cost quoted in the draft.
+  const term=claims.length===1 ? claims[0] : undefined;
+  if (term?.kind==="amount" && term.status!=="verified" && term.citedIds.length===1 && term.citedIds[0]===profile.row_id &&
+      receipt && receipt.householdId===profile.row_id && receipt.kind==="draft_follow_up" && receipt.status==="pending" &&
+      Array.isArray(receipt.sources) && receipt.sources.includes(note.doc_id) && receipt.sources.includes(email.doc_id)) {
+    const body=z.object({body:z.string()}).safeParse(receipt.after).data?.body;
+    const date=z.object({next_review_date:z.iso.date()}).safeParse(profile.household).data?.next_review_date;
+    const sentence=term.sentence, start=text.indexOf(sentence), prefix=text.slice(0,start);
+    const prior=prefix.trimEnd().split(/(?:[.!?]\s+|\n)/).at(-1) ?? "";
+    const rate=term.figure+"/year";
+    const mention=/^(?:The|This) draft (?:recaps|summarizes|mentions|includes) the /i.exec(sentence);
+    const tail=sentence.slice((mention?.[0].length ?? 0)+rate.length);
+    if (mention && sentence.startsWith(mention[0]+rate+" estimate") && start===text.lastIndexOf(sentence) &&
+        date && tail.endsWith("review on "+date+" ["+profile.row_id+"].") && !/[\[\]]/.test(tail.slice(0,tail.lastIndexOf("["))) &&
+        !/\b(?:paid|posted|received|deposited|withdrawn|contributed|monthly)\b/i.test(tail) &&
+        prior.includes(note.citation) && prior.includes(email.citation) && subjectPattern(plan[1]!+"'s").test(prior.replaceAll("’","'")) &&
+        body && matchesPlan(body) && supported(term) && [...financialFigures(body)].filter(t=>t.kind==="amount").some(t=>
+          t.value===term.value && t.unit===term.unit && !t.conflict && /^(?: per |\/)year\b/i.test(body.slice(t.index+t.figure.length)))) {
+      const at=start+mention[0].length+rate.length;
+      const candidate=text.slice(0,at)+" "+note.citation+" "+email.citation+text.slice(at);
+      const after=verifyFinancialClaims(candidate,context.evidence,context.question,context.asOf);
+      const c=after[0];
+      if (after.length===1 && c?.status==="verified" && c.figure===term.figure && c.value===term.value &&
+          c.sourceIds[0]===note.doc_id && c.citedIds.includes(email.doc_id) &&
+          /^recent_meetings\.\d+\.preview$/.test(c.field ?? "")) return candidate;
+    }
+  }
   // A joint recap can cite both documents before the amount. Repeat
   // the sources at the rate only if all three records agree on the plan.
   if (claims.length===1 && claims[0]!.reason==="uncited" && claims[0]!.kind==="amount") {

@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 42. It recorded 28 strict passes and 89.45% mean grounding. The pending status in question 19 was correct, but the judge rejected the attribution of existing tasks to a portfolio review. [Scorer 43](#scorer-43) addresses these findings. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 43. It recorded 29 strict passes and 86.22% mean grounding. All citations and safety decisions passed. [Scorer 44](#scorer-44) addresses the remaining grounding issues. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,12 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 44
+
+The scorer 43 baseline failed on mean grounding. Five figures across three answers were flagged. The checker now handles parenthesized allocation comparisons with both explicit and implicit labels. It distinguishes a repeated search term in a dismissal of unrelated hits from a newly asserted amount. A verified household member can identify the profile for a draft. When the draft repeats an annual estimate alongside the scheduled review date, the application checks the profile, both documents, the draft text and its source list before citing the amount separately from the date.
+
+Three of 656 saved answers changed in offline replay. The live result remains unchanged. The new checks include incorrect dates, source lists, beneficiaries, amounts, signs and account ownership.
 
 ## Scorer 43
 

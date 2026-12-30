@@ -116,6 +116,37 @@ const estimate = "Note: the $12,500/year figure is a client-stated planning esti
 const draft = summary + "\n" + estimate;
 
 describe("education estimates", () => {
+  it("keeps a profile date separate from a confirmed annual estimate in a pending draft",()=>{
+    const name="Bo & Ari Park", member={full_name:"Bo Park"};
+    const request="Draft an email to Bo & Ari Park about Jordan's September 2028 tuition plan.";
+    const line="I drafted a follow-up about Jordan's tuition plan from the call [note_plan] and confirming email [email_plan]. "+
+      "The draft recaps the $12,500/year estimate, and invites them to schedule a meeting ahead of their next review on 2026-12-21 [hh_park].";
+    const proposal={proposalId:"prop_letter",kind:"draft_follow_up",status:"pending",householdId:"hh_park",
+      householdName:name,sources:["hh_park","note_plan","email_plan"],after:{body:excerpt}};
+    function run(text=line,change={},members=[member],lookup="Bo Park") {
+      const evidence=new Map<string,Set<number>>(), turn=new TurnReviewTables(evidence);
+      const observe=(tool:string,record:unknown,input:unknown)=>{
+        const content=JSON.stringify(record);
+        extractEvidence(content,evidence,{name:tool,input});turn.observe(tool,content,input);
+      };
+      observe("search_notes",[{...note,household_name:name},{...email,household_name:name}],{client_id:lookup});
+      observe("get_client_profile",{...profile,household_name:name,household:{...family,household_name:name,next_review_date:"2026-12-21"},
+        members,accounts:[]},{client_id:lookup});
+      observe("draft_follow_up",{proposal_id:"prop_letter",status:"pending",proposal:{...proposal,...change}},{client_id:"hh_park"});
+      return turn.repairMissingCitations(text,request);
+    }
+    const fixed=line.replace("/year","/year [note_plan] [email_plan]");
+    expect(run()).toBe(fixed);
+    expect(run(fixed)).toBe(fixed);
+    for(const bad of [line.replace("12-21","12-22"),line.replace("12,500","12,501"),line.replace("Jordan","Drew"),
+      line.replace("note_plan","note_other"),line.replace("hh_park","hh_other"),line.replace("estimate","estimate already paid")])
+      expect(run(bad),bad).toBe(bad);
+    for(const change of [{after:{body:excerpt.replace("year","month")}},{sources:["hh_park"]},{status:"approved"},
+      {householdId:"hh_other"}]) expect(run(line,change)).toBe(line);
+    expect(run(line,{},[member,member])).toBe(line);
+    expect(run(line,{},[member],"Jo Park")).toBe(line);
+  });
+
   it("repeats both sources after the annual rate when a surname search resolves to one confirmed family",()=>{
     const name="Bo & Ari Park", client={client_id:family.household_id};
     const request="Draft an email to Bo & Ari Park about Jordan's September 2028 tuition plan.";

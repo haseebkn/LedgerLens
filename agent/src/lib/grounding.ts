@@ -877,6 +877,13 @@ function* recordCounts(text: string) {
 // Only exempt the term containing this token, never a result after the list.
 function quotedSearchInput(sentence:string, token:Token, question:string):boolean {
   if (token.kind!=="amount" || token.conflict) return false;
+  // Rejecting unrelated search hits can restate the advisor's exact
+  // search term. Never extend this to proceeds reported as a result.
+  const before=sentence.slice(0,token.index), after=sentence.slice(token.index+token.figure.length);
+  if (/^(?:the |these )?(?:hits|results|notes|emails)(?: returned)?(?: \([^()$%]*\))? (?:are|were) unrelated to (?:an? [\p{L}' -]{1,60} or )?$/iu.test(before) &&
+      /^ proceeds(?:[.!]?| [—–-] (?:they['’]re|they are|these are) [^$%]*\bunrelated[.!]?)$/i.test(after) &&
+      !/\b(?:posted|paid|credited|confirmed|verified|received|deposited|transferred|wired|sold|found)\b/i.test(after) &&
+      /\b(?:search|look for|find)\b/i.test(question) && subjectPattern(token.figure+" proceeds").test(question)) return true;
   const start = /\bsearch (?:on|using|with) (?:the )?(?:search )?(?:terms?|phrases?|keywords?):?\s+/i.exec(sentence);
   if (!start) return false;
   const item = /"[^"“”\n]+"|“[^"“”\n]+”/y;
@@ -1633,16 +1640,20 @@ const ASSET_AFTER = /^\s*\((?:equit(?:y|ies)|fixed[ -]income|cash)\)/i;
 // weight, a target and a signed gap for one asset. Bind each by its position in
 // the clause, not its value. The verifier still checks all three against the
 // review, and an over- or underweight label must match the sign of the drift.
-const ALLOCATION_TRIPLE = new RegExp(String.raw`\b(equity|fixed[ -]income|cash)(?: allocation| weight| exposure)? ` +
+const ALLOCATION_LEAD = String.raw`\b(equity|fixed[ -]income|cash)(?: allocation| weight| exposure)? ` +
   String.raw`(?:(?:is|sits|stands|runs|remains) )?(?:(?:currently|running|sitting|well|slightly|modestly|significantly|substantially|materially|roughly|broadly) )*` +
-  String.raw`(?:((?:under|over)[ -]?weight(?:ed)?|(?:below|above|under|over) (?:(?:its|the) )?target)|(?:close to|near|on|in line with) (?:(?:its|the) )?target)?,? ?` +
+  String.raw`(?:((?:under|over)[ -]?weight(?:ed)?|(?:below|above|under|over) (?:(?:its|the) )?target)|(?:close to|near|on|in line with) (?:(?:its|the) )?target)?,? ?`;
+const PAREN_TRIPLE = new RegExp(ALLOCATION_LEAD +
+  String.raw`\( *(?:actual )?(\d+(?:\.\d+)?%)(?: actual)? (?:vs\.?|versus|against) (?:target )?(\d+(?:\.\d+)?%)(?: target)?, ` +
+  String.raw`(?:drift|gap|difference)(?: of)? ([+−-]\d+(?:\.\d+)?\s*(?:pp|percentage points?))\)`,"dgi");
+const ALLOCATION_TRIPLE = new RegExp(ALLOCATION_LEAD +
   String.raw`at (\d+(?:\.\d+)?%)(?: actual)? (?:vs\.?|versus|against|compared (?:to|with)) (?:(?:an?|the|its) )?(?:target of )?(\d+(?:\.\d+)?%)(?: target)?` +
   String.raw`(?:,| [—–-]) (?:(?:with )?an? )?(?:drift|gap|difference) of ([+−-]\d+(?:\.\d+)?\s*(?:pp|percentage points?))(?!\w)`,"dgi");
 // What may follow: a citation, the end, or the next asset. Anything else, such
 // as "last quarter" or "in the RRSP", could change the date or the scope.
 const AFTER_TRIPLE = /^(?:\*\*)?(?:\s*\[[^\]]+\])*(?:\s*[.;)]?\s*$|[.)]\s|(?:[,;]| [—–-])?\s+(?:(?:and|while|whereas|but|with)\s+)?(?:the\s+)?(?:equity|fixed[ -]income|cash)\b|(?<=\])[,;]\s)/i;
 function allocationTriple(sentence:string, token:Token) {
-  for (const match of sentence.matchAll(ALLOCATION_TRIPLE)) {
+  for (const pattern of [ALLOCATION_TRIPLE,PAREN_TRIPLE]) for (const match of sentence.matchAll(pattern)) {
     const measure = ["actual","target","drift"].find((_,i)=>match.indices![i+3]![0]===token.index);
     if (!measure) continue;
     // Another date or a projection changes what the weights describe.

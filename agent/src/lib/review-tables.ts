@@ -338,6 +338,11 @@ function sameProfile(profile:ToolRow,review:ToolRow) {
   });
 }
 
+function profileMember(record:ToolRow, name:unknown) {
+  return typeof name==="string" && !!name.trim() && !record.members_truncated && Array.isArray(record.members) &&
+    record.members.filter(m=>rowObject(m) && m.full_name===name && (!m.household_id || m.household_id===record.row_id)).length===1;
+}
+
 export class TurnReviewTables {
   private current?: Current;
   private activity?: Current;
@@ -361,6 +366,7 @@ export class TurnReviewTables {
   private foundNotes?: unknown[];
   private noteReads=0;
   private draftProfile?: ToolRow;
+  private draftReceipt?: ToolRow;
   private warehouse?: ToolRow;
   constructor(private readonly evidence?: ReturnType<typeof extractEvidence>) {}
 
@@ -437,13 +443,14 @@ export class TurnReviewTables {
         rowObject(input) && rowObject(record.proposal) && !record.error && !record.truncated && !record.partial_result) {
       const p=record.proposal;
       const subjects=[previousProfile.row_id,previousProfile.household_name];
-      // A search may use just the shared surname. Require every returned
+      // A search may use one member's name or a shared surname. Require every returned
       // document to identify the full household subsequently confirmed by
       // the profile and receipt. A surname alone cannot establish identity.
-      const surname=this.notes.client;
-      const sameFamily=!!surname && /^[\p{L}’'-]{2,}$/u.test(surname) &&
+      const query=this.notes.client;
+      const sharedSurname=!!query && /^[\p{L}’'-]{2,}$/u.test(query) &&
         typeof previousProfile.household_name==="string" && previousProfile.household_name.includes(" & ") &&
-        previousProfile.household_name.split(" ").at(-1)===surname && this.notes.rows.length>0 &&
+        previousProfile.household_name.split(" ").at(-1)===query;
+      const sameFamily=(profileMember(previousProfile,query) || sharedSurname) && this.notes.rows.length>0 &&
         this.notes.rows.every(hit=>rowObject(hit) && hit.household_id===previousProfile.row_id &&
           hit.household_name===previousProfile.household_name);
       if (typeof record.proposal_id==="string" && /^prop_[\w-]+$/.test(record.proposal_id) &&
@@ -451,7 +458,10 @@ export class TurnReviewTables {
           record.status==="pending" && p.status==="pending" && p.kind==="draft_follow_up" &&
           p.householdId===previousProfile.row_id && p.householdName===previousProfile.household_name &&
           typeof input.client_id==="string" && subjects.includes(input.client_id) &&
-          (this.notes.client===undefined || subjects.includes(this.notes.client) || sameFamily)) this.draftProfile=previousProfile;
+          (this.notes.client===undefined || subjects.includes(this.notes.client) || sameFamily)) {
+        this.draftProfile=previousProfile;
+        this.draftReceipt=p;
+      }
     }
     if (name==="create_task" && this.current) this.task={record,input};
     if (name==="query_warehouse") this.warehouse=record;
@@ -464,7 +474,7 @@ export class TurnReviewTables {
       } else this.failedReads++;
       if (this.observations===1) this.initialProfile=this.profile;
       if (this.notes && (!rowObject(input) || typeof input.client_id!=="string" ||
-          ![record.row_id,record.household_name].includes(input.client_id) ||
+          (![record.row_id,record.household_name].includes(input.client_id) && !profileMember(record,input.client_id)) ||
           record.error || record.has_more || record.portfolio_projection)) this.notes=undefined;
       if (!id) this.activity=undefined;
       if (!previous || previous.household!==id || !sameProfile(record,previous.record)) return;
@@ -520,7 +530,7 @@ export class TurnReviewTables {
     if (this.observations===1 && this.lookup) return citeHouseholdMatches(text,this.lookup.record,this.lookup.query,context);
     if (this.ambiguous) return text;
     if (this.observations===3 && this.draftProfile && this.notes && this.households.size===1) {
-      return citeEducationEstimate(text,this.draftProfile,this.notes.rows,context);
+      return citeEducationEstimate(text,this.draftProfile,this.notes.rows,context,this.draftReceipt);
     }
     if (this.task && this.current && this.households.size===1 && this.observations===2+this.failedTasks) {
       return citeTaskHolding(text,this.current.record,this.task,context);

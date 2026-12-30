@@ -20,6 +20,15 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("checks each parenthesized allocation and drift even when only the first pair has labels",()=>{
+    const text="Equity allocation is running below target (actual 41% vs. target 55%, drift -14pp) while cash is running above target (26% vs. 15%, drift +11pp)";
+    expect(check(text).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity",
+      "allocation.actual.cash_pct","allocation.target.cash_pct","allocation.drift_pct.cash"]);
+    for(const bad of [text.replace("-14pp","+14pp"),text.replace("26% vs. 15%","15% vs. 26%"),text.replace("cash","fixed income"),
+      text.replace("above","below"),text.replace("41%","55%")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
   it("keeps risk labels separate from the last target and reads each signed gap against its own asset",()=>{
     const trust={...review,household_name:"Ari Park Trust",risk_profile:"balanced"};
     const intro="The trust's actual allocation sits well off its balanced target: equity is modestly underweight at 41% vs. a 55% target (-14 pp drift), and cash is substantially overweight at 26% vs. a 15% target (+11 pp drift)";
@@ -303,6 +312,18 @@ describe("a household summary with an explicit custodian list",()=>{
 });
 
 describe("search offers",()=>{
+  it("exempts an exact search term in a rejected hit, never an affirmative finding",()=>{
+    const request="Search my notes for a property sale or $32,000 proceeds.";
+    const line="The hits returned (planning notes) are unrelated to a property sale or $32,000 proceeds";
+    const status=(s:string,q=request)=>verifyFinancialClaims(s,new Map(),q)[0]?.status;
+    expect(status(line+".")).toBe("user_input");
+    expect(status(line+" — they're generic notes, so I'm omitting them as unrelated.")).toBe("user_input");
+    for(const bad of [line.replace("unrelated","related"),line.replace("32,000","33,000"),line+" that were paid.",
+      line+" — they are confirmed as deposited but unrelated.",line.replace("proceeds","contributions")])
+      expect(status(bad),bad).not.toBe("user_input");
+    expect(status(line,request.replace("proceeds","balance"))).not.toBe("user_input");
+  });
+
   it("recognizes user-supplied terms in a quoted list without exempting findings",()=>{
     const ask="Search my notes for a property sale or $32,000 proceeds.";
     const line='This was a book-wide search on the terms "property sale" and "$32,000 proceeds" across meeting notes and emails — it found no matching record.';
