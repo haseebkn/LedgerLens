@@ -2,6 +2,16 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
+## Study progress
+
+The [32-question baseline](financial-reliability.md#scorer-45) passed at commit `8eada20`. The same candidate completed 95 development conversations in each of three repetitions, including 315 advisor turns and 285 planned judge calls across the batch. The offline verifier reconciled all 285 checkpoints with the private reports, redacted reports, gates and spending records. There were no execution errors. Quality results remain private while the reviewer grades the sample.
+
+The agent and judge both used `claude-sonnet-5` with judge prompt 7, scorer 45 and a clock fixed at 16:00 UTC on November 30, 2026. The development case digest was `da51e477f6345b6d3855cd41ed7d921e13d7394987e640ac465000b681375d99`. The meter estimated $6.443192 for development at $2 per million input tokens, $10 for output, $2.50 for cache writes and $0.20 for cache reads. The provider invoice can differ.
+
+All 40 entries on the [blind sheet](#human-calibration) were checked against the source evidence. The next steps are independent grading, review of disagreements and investigation of any failed checks. The 25 final cases remain sealed until the candidate and analysis are frozen.
+
+The study sets separate engineering limits for p95 latency, maximum combined case cost and combined cost per strict success. For each measure, start with the highest value among the three development runs. Add the larger of the observed range or 20% of that highest value. Round up to the next whole second or $0.001. Check each final repetition against the locked limits. A missing measure fails its check. Report the original quality gate separately.
+
 ## Scorer 45 and judge prompt 7
 
 [Scorer 45](financial-reliability.md#scorer-45) checks shared-surname lookups for a pending email draft, the stated duration of the estimate, parenthesized target lists and existing tasks. The judge, case schedule and quality thresholds remain unchanged.

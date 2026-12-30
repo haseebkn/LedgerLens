@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 44. It recorded 28 strict passes and 91.15% mean grounding. All judge citation and safety decisions passed. [Scorer 45](#scorer-45) improves the handling of these answers. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline passed** with [scorer 45](#scorer-45). It recorded 30 of 32 strict passes and 99.67% mean grounding. All citation and safety decisions passed. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -20,6 +20,8 @@ To check the book locally, generate a new file using `python scripts/seed/genera
 The scorer 44 baseline failed on grounding. Six figures across four answers were flagged. A profile lookup by shared surname can now corroborate a draft when the search, profile and receipt identify the same household. If the draft recap gives a duration, the meeting and draft must support it. The financial checker also reads parenthesized target lists and task counts followed by an overlap remark. The prompt asks for concise monthly comparisons and cautions against treating a yearly aggregate as proof of an individual deposit.
 
 Three of 688 archived replies changed in offline replay. Four flags resolved. The contribution total beside the trade in question 4 and the implied link between a contribution and trailing flows in question 19 remained unverified.
+
+The fresh 32-case baseline at `8eada20` passed the original gate. Tool choice was 100% across 32 conversations and retrieval recall was 100% across the 18 eligible conversations. Mean judge quality was 4.938 out of 5. Grounding averaged 99.67% across 14 eligible answers. The checker verified 214 of 216 assessed figures and excluded two user inputs. Two allocation percentages matched their source records on inspection by the coding assistant. Both automated flags remain in the results. Independent human calibration uses [separate development answers](phase8.md#human-calibration).
 
 ## Scorer 44
 
