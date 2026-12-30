@@ -72,14 +72,27 @@ export function completeMovements(facts: Fact[]) {
 
 // A ledger recap can cite each deposit inside parentheses. Those receipts
 // identify the postings, but only the complete activity can prove the total.
-const deposits = /^(?:her|his|their) ([a-z]+)(?: (\d{4}))? ([\w-]+)\/([\w-]+) contributions totall?ed #(?: \[(computed_activity_[\w-]+)\])? \(# ([\w-]+) \[(txn_[\w-]+)\] \+ # ([\w-]+) \[(txn_[\w-]+)\]\), (?:confirmed|verified) (?:against|in|by) the ledger\.?$/i;
-function depositBreakdown(match:RegExpExecArray, figures:Amount[], factsFor:(id:string)=>Fact[]) {
-  const [,month,year,first,second,id,typeA,idA,typeB,idB]=match;
-  const accounts=[first!,second!].map(s=>s.toLowerCase());
+const deposits = /^(?:her|his|their) (?<month>[a-z]+)(?: (?<year>\d{4}))? (?<first>[\w-]+)\/(?<second>[\w-]+) contributions totall?ed #(?: \[(?<id>computed_activity_[\w-]+)\])? \(# (?<typeA>[\w-]+) \[(?<idA>txn_[\w-]+)\] \+ # (?<typeB>[\w-]+) \[(?<idB>txn_[\w-]+)\]\), (?:confirmed|verified) (?:against|in|by) the ledger\.?$/i;
+// Two receipts grouped after the dates may be in either order. Match by
+// account and posting date. A subsequent trade keeps its own citation.
+const datedDeposits = /^The (?<month>[a-z]+)(?: (?<year>\d{4}))? contribution total of #(?: \[(?<id>computed_activity_[\w-]+)\])? is (?:confirmed|verified) (?:in|by) the ledger\s+[—–-]\s+# to (?<typeA>[\w-]+) on (?<dateA>\d{4}-\d\d-\d\d) and # to (?<typeB>[\w-]+) on (?<dateB>\d{4}-\d\d-\d\d) \[(?<idA>txn_[\w-]+)\]\s*\[(?<idB>txn_[\w-]+)\](?:, alongside a # [\w.-]+ (?:buy|purchase) in the [\w-]+ on \d{4}-\d\d-\d\d \[txn_[\w-]+\])?\.?$/i;
+function depositBreakdown(text:string, figures:Amount[], factsFor:(id:string)=>Fact[]) {
+  const match = (figures.length===3 ? deposits.exec(text) : null) ?? datedDeposits.exec(text);
+  if (!match?.groups) return;
+  const {month,year,first,second,id,typeA,idA,typeB,idB,dateA,dateB}=match.groups;
+  const accounts=[first ?? typeA!,second ?? typeB!].map(s=>s.toLowerCase());
   const label=month+(year ? " "+year : "")+" contributions";
-  const parts=[{id:idA!,type:typeA!.toLowerCase()},{id:idB!,type:typeB!.toLowerCase()}];
-  const rows=parts.map(p=>factsFor(p.id).find(f=>f.transactionType==="contribution" &&
-    f.movementGroup?.datedRows && !f.incomplete && f.scope.accountType===p.type));
+  const receipts=[idA!,idB!];
+  const parts=[typeA!,typeB!].map((account,i)=>{
+    const type=account.toLowerCase();
+    const date=i===0 ? dateA : dateB;
+    const options=date ? receipts : [receipts[i]!];
+    const candidates=options.flatMap(id=>factsFor(id).filter(f=>f.transactionType==="contribution" &&
+      f.movementGroup?.datedRows && !f.incomplete && f.scope.accountType===type && (!date || f.asOf===date))
+      .map(row=>({id,row})));
+    return {type,id:candidates[0]?.id ?? receipts[i]!,row:candidates.length===1 ? candidates[0]!.row : undefined};
+  });
+  const rows=parts.map(p=>p.row);
   const valid=idA!==idB && accounts[0]!==accounts[1] && parts[0]!.type!==parts[1]!.type &&
     rows[0]?.movementGroup===rows[1]?.movementGroup &&
     (!rows[0]?.scope.account || rows[0].scope.account!==rows[1]?.scope.account) &&
@@ -91,7 +104,7 @@ function depositBreakdown(match:RegExpExecArray, figures:Amount[], factsFor:(id:
     facts.filter(f=>f.transactionType==="contribution").length===parts.length &&
     rows.every(f=>!!f && facts.includes(f));
   return [
-    id ? {id,field:"totals.contributions",valid:complete,left:label,right:"",multiAccounts:accounts,skipCalc:true} : undefined,
+    {id,field:"totals.contributions",valid:complete,left:label,right:"",multiAccounts:accounts,skipCalc:true},
     ...parts.map((p,i)=>({id:p.id,field:rows[i]?.field ?? "",accountType:p.type,valid,
       left:label,right:"",skipCalc:true})),
   ];
@@ -104,8 +117,8 @@ export function reportedContributions(
 ) {
   if (figures.length !== 3 && figures.length !== 4) return;
   const recap = figures.length === 4;
-  const itemized = !recap && deposits.exec(text);
-  if (itemized) return depositBreakdown(itemized,figures,factsFor);
+  const itemized = depositBreakdown(text,figures,factsFor);
+  if (itemized) return itemized;
   const netRecap = recap && netPattern.exec(text)?.groups;
   const report = netRecap || (recap ? recapPattern : splitPattern).exec(text)?.groups;
   if (!report?.id) return;

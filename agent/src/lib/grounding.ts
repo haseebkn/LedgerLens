@@ -1068,6 +1068,8 @@ function ownMeasure(kind: Token["kind"], left: string, right: string) {
 const FLOW_LABEL = /\b(?:net (?:cash )?(?:(?:in|out)?flows?|invested|investment)|contributions?|withdrawals?|dividends?|fees?|cash balances?|market value|worth|aum|ytd returns?)\b/gi;
 function inheritedMeasure(sentence: string, token: Token, left: string, right: string) {
   if (token.kind === "count" || (left + " " + right).match(FLOW_LABEL)) return "";
+  // A trade after a list of deposits has its own direction and measure.
+  if (token.kind === "amount" && /^\s*(?:[\w.-]+ )?(?:buy|purchase|sale|sell)\b/i.test(right)) return "";
   if (token.kind !== "score" && (OWN_LABEL[token.kind].before.test(words(left)) || OWN_LABEL[token.kind].after.test(words(right)))) return "";
   const prefix = sentence.slice(0, token.index).split(/[|;]/).at(-1)!;
   const previous = [...financialFigures(prefix)].filter(t => t.kind === token.kind).at(-1);
@@ -1080,6 +1082,12 @@ const CURRENT_BALANCE = /\b(?:though|whereas)\s+(?:the\s+)?current cash balance\
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
+  const policy = /^(?:(.+?)['’]s |(?:the|its|their) )?(?:([\w-]+) )?target(?: allocation| mix)? calls for\b/i.exec(sentence);
+  if (policy) {
+    const normalize=(name:string)=>name.replace(/^the /i,"").replace(/’/g,"'").toLowerCase();
+    if ((policy[1] && (!client || normalize(policy[1])!==normalize(client))) ||
+        (policy[2] && policy[2].toLowerCase()!==profile)) return;
+  }
   const supportsTilt = (asset:string, direction:string) => {
     const sign = /^(below|under|light)$/i.test(direction) ? -1 : 1;
     return facts.some(f=>f.field==="allocation.drift_pct."+assetKey(asset) &&
@@ -1087,10 +1095,13 @@ function allocationSummary(sentence:string, facts:Fact[], client?:string, profil
   };
   // A pair of qualitative tilts before a colon can name a different asset
   // than the first numeric gap. Preserve offsets and bind each gap locally.
-  const tilts = /^Against (?:its|their|the) ([\w-]+) target, the portfolio is (?:running )?(light|heavy) on (equity|fixed[ -]income|cash) and (light|heavy) on (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is (?:under|over) target by )/i.exec(sentence);
+  const against = /^Against (?:its|their|the) ([\w-]+) target, the portfolio is (?:running )?(light|heavy) on (equity|fixed[ -]income|cash) and (light|heavy) on (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is (?:under|over) target by )/i.exec(sentence);
+  if (against && against[1]!.toLowerCase()!==profile) return;
+  const tilts = against ?? /^(?:its|their|the) current allocation is (?:running )?(?:(?:significantly|slightly|modestly) )?(under|over)[ -]?weight (equity|fixed[ -]income|cash) and (?:(?:significantly|slightly|modestly) )?(under|over)[ -]?weight (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is \d)/i.exec(sentence);
   if (tilts) {
-    if (tilts[1]!.toLowerCase()!==profile || assetKey(tilts[3]!)===assetKey(tilts[5]!) ||
-        !supportsTilt(tilts[3]!,tilts[2]!) || !supportsTilt(tilts[5]!,tilts[4]!)) return;
+    const [firstDirection,firstAsset,secondDirection,secondAsset]=tilts.slice(-4);
+    if (assetKey(firstAsset!)===assetKey(secondAsset!) ||
+        !supportsTilt(firstAsset!,firstDirection!) || !supportsTilt(secondAsset!,secondDirection!)) return;
     return " ".repeat(tilts[0].length)+sentence.slice(tilts[0].length);
   }
   // A qualitative summary may end with the *opposite* direction for
@@ -1258,8 +1269,11 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
       // both counts visible for the ordinary count and source checks.
       const countOnly = /^(\d+|\d{1,3}(?:,\d{3})+|[a-z][a-z ‐‑-]*) custodians?$/i.exec(list);
       if (accounts && countOnly && countValue(countOnly[1]!)!==null) return whole;
-      const names = splitNames(list);
-      if (accounts && names.length===1) {
+      const counted = accounts && /^(\w+) custodians?,\s+/i.exec(list);
+      const institutions = counted ? list.slice(counted[0].length) : list;
+      const names = splitNames(institutions);
+      if (counted && countValue(counted[1]!)!==names.length) valid=false;
+      if (accounts && !counted && names.length===1) {
         // Preserve a single institution's own count. An unknown name must
         // not fall through to the household just because it has no facts.
         if (!confirmed?.has(names[0]!)) valid=false;
@@ -1274,7 +1288,7 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
           !total || !matchesPeriod(total,subject) || parseAccountTypes(subject).length ||
           names.some(name=>subject.includes(name)) || /\b(?:each|apiece|respectively|every|either|per|prior|previous|projected|forecast|excluding|except|clearing|custody)\b/.test(subject) ||
           owner!==undefined && owner!==scope?.client) valid=false;
-      return whole.replace(list," ".repeat(list.length));
+      return whole.replace(institutions," ".repeat(institutions.length));
     }).replace(/\bnext review\s+(\d{4}-\d\d-\d\d)(?=,\s+[^,]*\bvalued as of \d{4}-\d\d-\d\d)/i,
     (whole:string, date:string) => {
       if (date!==review.nextReview) valid=false;
@@ -1377,20 +1391,24 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
   const subject=sentence.slice(0,token.index).replace(/^(?:\*\*)?Open tasks:(?:\*\*)? /i,"");
   if (!/^(?:there (?:is|are) |(?:she|he) has |they have )?$/i.test(subject)) return;
   const end=token.index+token.figure.length;
-  const separator=/^(?: (?:(?:already )?exists? )?(?:for|on) this household: | [—–-] | (?:(?:are|is) )?(?:already )?on file(?:: | [—–-] ))/i.exec(sentence.slice(end));
+  const separator=/^(?: (?:(?:already )?exists? )?(?:for|on) this household(?: \[(computed_review_\w+)\])?: | [—–-] | (?:(?:are|is) )?(?:already )?on file(?:: | [—–-] ))/i.exec(sentence.slice(end));
   if (!separator) return;
   const body = sentence.slice(end+separator[0].length).split(/ [—–] /,1)[0]!;
   const deadline = /, (?:both|all) due before the (\d{4}-\d\d-\d\d) next review date \[(computed_review_\w+)\]\.?$/i.exec(body);
   const list = body.slice(0,deadline?.index);
   const entries = [...list.matchAll(/\[(task_[\w-]+)\]/g)];
   const ids = entries.map(m=>m[1]!);
-  if (!ids.length || extractCitations(list).length!==ids.length || new Set(ids).size!==ids.length ||
+  const reviewId=separator[1], citations=extractCitations(list);
+  // With only a review citation, check the review's own task count.
+  if (reviewId && !ids.length && !citations.length && !deadline) return;
+  if (!ids.length || citations.length!==ids.length || new Set(ids).size!==ids.length ||
       !/\[task_[\w-]+\]\.?$/.test(list) ||
       (deadline && (!calendarDate(deadline[1]) || (/^, both/i.test(deadline[0]) && ids.length!==2))))
     return {ids,sentence:undefined};
   const lists = [...evidence.values()].filter(source=>{
     const tasks=openTaskLists.get(source);
     return tasks?.size===ids.length && ids.every(id=>tasks.has(id) && tasks.get(id)===evidence.get(id)) &&
+      (!reviewId || (source===evidence.get(reviewId) && reviewContext.has(source))) &&
       (!deadline || (source===evidence.get(deadline[2]!) && reviewContext.get(source)?.nextReview===deadline[1]));
   });
   const owner=lists[0] && factsBySource.get(lists[0])?.scope.household;
@@ -1506,6 +1524,13 @@ function localContext(sentence: string, token: Token): { left: string; right: st
   const multiAccounts = acrossAfter ? parseAccountTypes(acrossAfter[1]!)
     : acrossBefore ? parseAccountTypes(acrossBefore[1]!) : undefined;
   if (token.kind === "percentage" || token.kind === "percentage_point") {
+    // "Close to target at A% actual vs. B%, a drift of C pp" names
+    // the target before the pair. Bind all three by position, not value.
+    const paired = /^(equity|fixed[ -]income|cash) is close to (?:the )?target at (\d+(?:\.\d+)?%) actual (?:vs\.?|versus|against) (\d+(?:\.\d+)?%), (?:a )?drift of ([+−-]\d+(?:\.\d+)?\s*(?:pp|percentage points?)) \[computed_review_\w+\]\.?$/di.exec(sentence);
+    if (paired) {
+      const field = ["actual","target","drift"].find((_,i)=>paired.indices![i+2]![0]===token.index);
+      if (field) return {left:paired[1]+" "+field+" ",right:""};
+    }
     // A shared direction qualifies both drifts, not the adjacent target.
     // Bind by token offset so the two targets cannot trade places.
     if (token.kind==="percentage" && /^\s*target\)/i.test(right)) {
@@ -1681,14 +1706,16 @@ function allocationList(sentence:string, token:Token) {
   const head = /\b(policy|targets?|targeting|actual|current|conservative|balanced|growth)\b(?:\s+(?:weights?|allocations?|mix|is|are|of))*\s*:?\s*/gi;
   const role = [...before.matchAll(head)].at(-1);
   if (!role || (/^(conservative|balanced|growth)$/i.test(role[1]!) && !role[0].includes(":"))) return;
-  const items = before.slice(role.index + role[0].length).split(/\s*(?:\/|,|\band\b)\s*/i);
+  const body = before.slice(role.index + role[0].length);
+  const callsFor = /^target/i.test(role[1]!) && /^calls? for\b/i.test(body);
+  const items = (callsFor ? body.replace(/^calls? for\s*/i,"") : body).split(/\s*(?:\/|,|\band\b)\s*/i);
   const tail = items.pop()!.trim();
   if (items.some(item => item && (!/[\d.]+%/.test(item) || !asset.test(item.replace(/[\d.]+%/,"").trim())))) return;
   // In "the target mix of ... / 5% cash calls for", the closing verb
   // belongs to the list, not to a new measure of cash.
   const closing = !tail && items.length && /^target/i.test(role[1]!) && TARGET_LIST_END.exec(rest);
   const after = closing ? closing[1]! : rest.split(/[,;/|).]|\band\b/i)[0]!.trim();
-  if (closing) {
+  if (closing || (callsFor && !tail)) {
     const labels = items.filter(Boolean).map(item=>item.replace(/[\d.]+%/,"").trim());
     labels.push(after);
     if (new Set(labels.map(assetKey)).size!==labels.length) return "invalid";
@@ -2044,8 +2071,9 @@ function namedScope(sentence: string, token: Token, scopes: Scope[], multiAccoun
   const accountType = accountText.replace(/\b(?:family trust|joint household)\b/gi,"").match(/\b(tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)\b/i)?.[1];
   if (accountType && token.kind !== "count") selected.accountType = accountType.toLowerCase();
   // Unknown tickers must not borrow another holding's value.
-  if (!selected.symbol && scopes.some(s => s.symbol)) {
-    const ticker = local.match(/\b([A-Z]{2,6})\s+(?:(?:is|was) worth|market value|holding value|cost basis|shares?|weight|unrealized gain)\b/)?.[1]
+  const tradeSymbol = token.kind==="amount" ? suffix.match(/^\s+([A-Z][A-Z0-9.-]{0,9})\s+(?:buy|purchase|sale|sell)\b/)?.[1] : undefined;
+  if (!selected.symbol && (tradeSymbol || scopes.some(s => s.symbol))) {
+    const ticker = tradeSymbol ?? local.match(/\b([A-Z]{2,6})\s+(?:(?:is|was) worth|market value|holding value|cost basis|shares?|weight|unrealized gain)\b/)?.[1]
       ?? local.match(/\bshares? of ([A-Z]{2,6})\b/)?.[1]
       ?? local.match(/\b[Hh]olds?\s+\$[\d,.]+\s+in\s+([A-Z]{2,6})\b/)?.[1];
     if (ticker && ticker.toLowerCase() !== selected.accountType &&
@@ -2076,7 +2104,7 @@ const NET_FLOW = /\bnet\s+(?:(?:cash|money)\s+)?(?:invest(?:ed|ments?|ing)|(?:in
 // and its net. Bind each figure to its own label and the shared period.
 // Keep the original sentence and offsets for attribution and the audit.
 type ActivityRole = {
-  id: string; field: string; valid: boolean; left: string; right: string;
+  id: string | undefined; field: string; valid: boolean; left: string; right: string;
   accountType?: string; multiAccounts?: string[]; skipCalc?: boolean;
 };
 
@@ -2594,7 +2622,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       const diffIds = !role && !change ? comparisonDifferenceIds(sentence, raw) : undefined;
       const counted = role ? undefined : groups && raw.unit==="custodian" ? {ids:[groups.id],sentence:clauses}
         : countedAccounts(sentence, raw, evidence) ?? countedTasks(sentence, raw, evidence);
-      const citedIds = role ? [role.id] : change ? change.ids : counted ? counted.ids : diffIds ?? (ratio && raw.kind === "percentage" ? lineSources : raw.kind === "count" && listed.length
+      const citedIds = role ? (role.id ? [role.id] : []) : change ? change.ids : counted ? counted.ids : diffIds ?? (ratio && raw.kind === "percentage" ? lineSources : raw.kind === "count" && listed.length
         ? [...new Set([...lineSources, ...listed])] : inlineSources(sentence, raw, lineSources));
       const detail = flowDetail(clauses,raw);
       const baseReview = counted && !counted.sentence ? undefined : reviewSentence(counted?.sentence ?? detail ?? clauses,citedIds,evidence);

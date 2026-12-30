@@ -38,6 +38,33 @@ function turn(overrides:object={}) {
 }
 
 describe("a full portfolio review", () => {
+  it("checks both counts when a list of custodians follows the account count",()=>{
+    const {id,claims}=turn();
+    const text="Ari Park's household holds a total AUM of $1,000 ["+id+"] across three active accounts with two custodians, Lake Trust and Bay Clearing ["+id+"].";
+    expect(claims(text).map(c=>[c.status,c.value])).toEqual([["verified",1000],["verified",3],["verified",2]]);
+    for (const bad of [text.replace("two custodians","three custodians"),text.replace("three active","two active"),
+      text.replace("Lake Trust","Bay Clearing"),text.replace("Lake Trust","Other Bank"),text.replace(" and Bay Clearing",""),
+      text.replace("Ari Park","Bea Lane"),text.replace(id,"computed_review_other"),text.replace("$1,000","$1,001")])
+      expect(claims(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("matches a review-cited open task count to the complete dated task list",()=>{
+    const task={row_id:"task_address",task_id:"task_address",due_date:"2026-12-07"};
+    const {id,claims}=turn({open_tasks:[task]});
+    const text="There is 1 open task on this household ["+id+"]: updating the address, due 2026-12-07 [task_address].";
+    expect(claims(text)).toMatchObject([{status:"verified",sourceIds:["task_address"],method:"count_rows"}]);
+    for(const bad of [text.replace("1 open","2 open"),text.replace("task_address","task_other"),text.replace("12-07","12-09"),
+      text.replace(id,"computed_review_other"),text.replace(" [task_address]"," [task_address] [task_address]")])
+      expect(claims(bad)[0]?.status,bad).not.toBe("verified");
+    for(const open_tasks of [[{...task,status:"closed"}],[task,{row_id:"task_other",task_id:"task_other"}]]) {
+      const other=turn({open_tasks});
+      expect(other.claims(text.replace(id,other.id))[0]?.status).not.toBe("verified");
+    }
+    const all=turn();
+    expect(all.claims("There are two open tasks on this household ["+all.id+"]: address and review."))
+      .toMatchObject([{status:"verified",field:"open_tasks"}]);
+  });
+
   it("retains only an explicit, independently verified correction of a reversed split",()=>{
     const {state,id,claims}=turn();
     const wrong="The household holds two active accounts with Lake Trust and one with Bay Clearing ["+id+"]";

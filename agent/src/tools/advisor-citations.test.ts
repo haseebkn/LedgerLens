@@ -50,6 +50,11 @@ describe("advisor lookup citation boundaries", () => {
       .toEqual(["hh_unknown", "hh_other", "computed_search_guess"]);
   });
 
+  it("scopes unsuccessful matches to the search without exposing unrelated hits", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Report search errors separately");
+    expect(search).toMatchObject({description:expect.stringContaining("Results are ranked and limited")});
+  });
+
   it("distinguishes a search hit from a computed result and a proposal from its source", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("search_notes has no computed result ID");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Never bracket a lookup argument");

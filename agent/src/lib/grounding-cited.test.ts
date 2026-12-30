@@ -20,6 +20,35 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("keeps the policy label through a target that calls for a list of weights",()=>{
+    const data={...review,risk_profile:"balanced"};
+    const text="Ari Park's balanced target calls for 55% equity / 30% fixed income / 15% cash";
+    expect(check(text,data).map(c=>c.field)).toEqual(["allocation.target.equity_pct","allocation.target.fixed_income_pct","allocation.target.cash_pct"]);
+    for(const bad of [text.replace("30%","33%"),text.replace("15%","26%"),text.replace("15% cash","55% equity"),
+      text.replace("balanced","growth"),text.replace("Ari Park","Bea Lane"),text.replace("target","actual")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("checks both qualitative tilts and scopes the following comparisons to each asset",()=>{
+    const data={...review,allocation:{...review.allocation,target:{equity_pct:45,fixed_income_pct:40,cash_pct:15}}};
+    const text="Its current allocation is running under-weight fixed income and significantly over-weight cash: fixed income is 33% actual vs. 40% target, a drift of -7 pp [computed_review_spring], while cash sits at 26% actual vs. 15% target, a drift of +11 pp";
+    expect(check(text,data).map(c=>c.status)).toEqual(Array(6).fill("verified"));
+    for(const bad of [text.replace("under-weight","overweight"),text.replace("over-weight","underweight"),
+      text.replace("over-weight cash","over-weight fixed income"),text.replace("-7","+7"),text.replace("+11","-11"),
+      text.replace("33%","40%"),text.replace("15%","26%")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("binds a bare target between an explicitly labelled actual and signed drift",()=>{
+    const data={...review,allocation:{...review.allocation,target:{equity_pct:43,fixed_income_pct:42,cash_pct:15}}};
+    const text="Equity is close to target at 41% actual vs. 43%, a drift of -2 pp";
+    expect(check(text,data).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity"]);
+    for(const bad of [text.replace("41%","43%"),text.replace("43%","41%"),text.replace("Equity","Cash"),
+      text.replace("-2","+2"),text.replace("-2 pp","-2%"),text.replace("43%","42%")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(verifyFinancialClaims(text,extractEvidence(JSON.stringify(data))).every(c=>c.reason==="uncited")).toBe(true);
+  });
+
   it("keeps the final asset in a target list when the list is the subject of a verb",()=>{
     const data={...review,risk_profile:"balanced"};
     const line="The portfolio holds more cash than the stated target allocation of 55% equity / 30% fixed income / 15% cash calls for";

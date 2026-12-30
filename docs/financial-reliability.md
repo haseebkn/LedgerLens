@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **completed** live baseline used scorer 36. It passed the gate with 27 of 32 strict passes and 97.45% mean grounding. Two scorer 37 runs stopped early. [Scorer 38](#scorer-38) passed all 30 completed answers from the retry in offline replay. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 38. It failed the gate with 25 of 32 strict passes and 93.54% mean grounding. [Scorer 39](#scorer-39) verified all 208 measured claims offline. With the original judge decisions, 31 answers pass and question 21 still blocks the gate. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,18 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 39
+
+The live run on `fd87580` completed all 32 questions. All passed safety and citation checks. The verifier flagged 13 figures across six answers, bringing mean grounding across 14 eligible answers below the 95% minimum. Question 21 scored 3/5 in a category that requires every answer to pass.
+
+- **Questions 4 and 6.** A purchase after a list of deposits keeps its own sign, ticker, account and date. Grouped transaction citations identify deposits by account and posting date in either order. The verifier requires the complete monthly activity to support a contribution total. It adds that citation only when the original posting proofs remain valid.
+- **Questions 7 and 19.** A review followed by cited open tasks must agree with the complete list, including any stated due dates. The verifier checks the account count, the custodian count and the list of distinct institutions separately.
+- **Question 8.** The verifier follows the target label through a list of weights, checks both qualitative directions against signed drift and distinguishes actual weight, target and percentage-point drift in a compact comparison.
+- **Question 14.** A repeated amount can cite the same note when the named client expects the proceeds and the sentence explicitly contrasts them with money already received. Receipt, conflicting evidence and a different owner block that repair.
+- **Question 21.** The ranked search returned five unrelated hits. No leak was found. The advisor now receives instructions to state the search result directly, omit unrelated clients and limit the conclusion to the search performed. The rubric and the original judge decision are unchanged.
+
+Offline replay verified 208 of 208 measured claims and excluded one user-supplied figure. Only questions 6 and 14 gained citations. Reusing the saved judge decisions gives 31 strict passes out of 32 and 100% mean grounding. Question 21 still fails the tenant-isolation gate under its saved score. A fresh live run is needed to evaluate new wording and judge decisions.
 
 ## Scorer 38
 

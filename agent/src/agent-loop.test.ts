@@ -332,6 +332,28 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(types.lastIndexOf("citation_warning")).toBeLessThan(types.indexOf("done"));
   });
 
+  it.each([
+    "This search returned no matching meeting notes or emails.",
+    JSON.stringify([{row_id:"note_a",household_id:"hh_a",household_name:"Ari Park",snippet:"Annual review scheduled."},
+      {row_id:"email_b",household_id:"hh_b",household_name:"Bea Lane",snippet:"Address change."}]),
+  ])("passes the scoped no-match guidance to the advisor and leaves a concise answer intact", async (content)=>{
+    const answer="I found no matching notes or emails in your book for this search.";
+    configureRunner([
+      makeStream({tool:true,toolName:"search_notes",toolInput:{query:"commercial property sale"}}),
+      makeStream({texts:[answer]}),
+    ],content);
+    const events:AgentStreamEvent[]=[];
+    for await (const event of runAgentTurn({
+      history:[],userMessage:"Search my notes for a commercial property sale or $50,000 proceeds.",
+      advisorContext:{pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_one",advisorName:"One"}},
+    })) events.push(event);
+    const prompt=toolRunner.mock.calls[0]![0].system[0].text;
+    expect(prompt).toContain(answer);
+    expect(prompt).toContain("Omit unrelated clients, snippets, citations and the requested amount");
+    expect(events.filter(e=>e.type==="text_delta").map(e=>e.text).join("")).toBe(answer);
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
+
   it("streams a warning only for the new financial claim when repeating an advisor's search term", async () => {
     configureRunner([makeStream({ texts: [
       "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes. The account holds $420,000.",

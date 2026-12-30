@@ -30,6 +30,21 @@ describe("figures repeated after they were verified", () => {
   const lead = "Ari expects $35,000 in net proceeds [note_p].\n\n";
   const search = turn(["search_notes", [note]]);
 
+  it("distinguishes expected proceeds from a statement that funds already arrived",()=>{
+    const text="Since the $35,000 is proceeds Ari expects rather than funds already received, I have not checked whether it has posted to the ledger.";
+    const fixed=lead+text.replace("$35,000","$35,000 [note_p]");
+    expect(search.fix(lead+text)).toBe(fixed);
+    expect(search.fix(fixed)).toBe(fixed);
+    for(const bad of [text.replace("Ari","Bea"),text.replace("$35,000","$34,000"),
+      text.replace("rather than","and"),text.replace("I have not checked","it was deposited and I checked"),
+      text.replace("Ari expects","Ari no longer expects")]) expect(search.fix(lead+bad),bad).toBe(lead+bad);
+    const revised=turn(["search_notes",[note,doc("email","email_p","Ari Park: It was cancelled.")]]);
+    expect(revised.fix(lead+text)).toBe(lead+text);
+    const settled=turn(["search_notes",[{...note,snippet:"Ari Park: Received $35,000 in net proceeds."}]]);
+    const receipt="Ari received $35,000 in net proceeds [note_p].\n\n";
+    expect(settled.fix(receipt+text)).toBe(receipt+text);
+  });
+
   it("cites the repeat whatever the sentence says about it", () => {
     for (const s of ["This $35,000 represents proceeds Ari expects but has not yet received.", "The $35,000 is expected but not yet received.",
       "Plan how to deploy the $35,000 once it arrives.", "He wants the $35,000 kept quiet until closing settles.", "That $35,000 is based on the meeting note.", "I can draft a note about the $35,000 if that helps."]) {

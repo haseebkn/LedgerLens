@@ -12,7 +12,7 @@ const second = { ...first, row_id: "txn_b", account_type: "TFSA", amount: 250, t
 const ledger = {
   ...household, result_id: "computed_activity_may",
   period: { start: "2026-05-01", end: "2026-06-01", end_inclusive: false },
-  transactions: [second, { ...first, row_id: "txn_buy", txn_type: "buy", amount: -100 }, first],
+  transactions: [second, { ...first, row_id: "txn_buy", txn_type: "buy", symbol:"KLM", amount: -100 }, first],
   totals: { contributions: 900, withdrawals: 0, net_flows: 900, contribution_count: 2, transaction_count: 3 },
 };
 const header = "- 2026-06-10 Check-In: Ari confirmed a change of address [note_meeting]. ";
@@ -26,22 +26,57 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
 };
 
 describe("reported contributions reconciled with itemized ledger activity", () => {
+  const question="Prepare a portfolio review for Ari Park.";
+  function fixture(change:object={}) {
+    const {result_id,...payload}={...ledger,...change};
+    const id=createResultId("activity",payload);
+    const raw=JSON.stringify({...payload,result_id:id});
+    const evidence=extractEvidence(raw);
+    const state=new TurnReviewTables(evidence);
+    state.observe("get_client_activity",raw);
+    return {id,state,fix:(s:string,q=question)=>state.repairMissingCitations(s,q),verify:(s:string)=>verifyFinancialClaims(s,evidence)};
+  }
+
+  it("keeps an independently cited purchase separate from the preceding contributions",()=>{
+    const text="- May: TFSA contribution of $250 on 2026-05-21 [txn_b], RRSP contribution of $650 on 2026-05-03 [txn_a], and a $100 KLM buy on 2026-05-03 in the RRSP (not a cash flow, excluded from net) [txn_buy].";
+    expect(verify(text).map(c=>[c.status,c.value,c.sourceIds[0]])).toEqual([
+      ["verified",250,"txn_b"],["verified",650,"txn_a"],["verified",-100,"txn_buy"]]);
+    const unidentified={...ledger,transactions:ledger.transactions.map(t=>({...t,symbol:undefined}))};
+    expect(verify(text,unidentified).at(-1)?.status).not.toBe("verified");
+    for(const bad of [text.replace("$100","+$100"),text.replace("$100","$101"),text.replace("KLM","XYZ"),
+      text.replace("buy on","sale on"),text.replace("buy on 2026-05-03","buy on 2026-05-04"),
+      text.replace("the RRSP","the TFSA"),text.replace("txn_buy","txn_a")])
+      expect(verify(bad).at(-1)?.status,bad).not.toBe("verified");
+  });
+
+  it("resolves grouped posting IDs by date and account and separately proves the monthly total",()=>{
+    const text="The May contribution total of $900 is confirmed in the ledger — $650 to RRSP on 2026-05-03 and $250 to TFSA on 2026-05-21 [txn_b][txn_a]";
+    const trade=", alongside a $100 KLM purchase in the RRSP on 2026-05-03 [txn_buy].";
+    const {id,fix,verify:claims}=fixture();
+    expect(claims(text+trade).map(c=>c.reason)).toEqual(["uncited","matched","matched","matched"]);
+    for (const s of [text+trade,text+".",text.replace("[txn_b][txn_a]","[txn_a] [txn_b]")+trade]) {
+      const fixed=s.replace("$900","$900 ["+id+"]");
+      expect(fix(s)).toBe(fixed);
+      expect(fix(fixed)).toBe(fixed);
+      expect(claims(fixed).map(c=>c.sourceIds)).toEqual([[id],["txn_a"],["txn_b"],["txn_buy"]].slice(0,s.includes("KLM")?4:3));
+    }
+    expect(fix(text+trade,"Prepare a portfolio review for Bea Lane.")).toBe(text+trade);
+    for(const bad of [text.replace("May","April"),text.replace("$900","$650"),text.replace("$900","USD $900"),
+      text.replace("$250","$251"),text.replace("txn_a","txn_b"),text.replace("txn_b","txn_buy"),
+      text.replace("TFSA","RRSP"),text.replace("05-21","05-03"),text.replace("05-03","05-21"),
+      text+trade.replace("$100","$101"),text+trade.replace("txn_buy","txn_b")]) expect(fix(bad),bad).toBe(bad);
+    for(const change of [{truncated:true},{has_more:true},{totals:{...ledger.totals,transaction_count:4}},
+      {transactions:ledger.transactions.slice(1)}]) expect(fixture(change).fix(text)).toBe(text);
+    expect(verify(text.replace("$900","$900 [computed_activity_may]"),ledger,review,
+      {...ledger,household_id:"hh_other",result_id:"computed_activity_other"})[0]?.status).not.toBe("verified");
+  });
+
   it("cites an uncited total only when both individually cited postings reconcile to the exact month",()=>{
     const summary="Her May RRSP/TFSA contributions totaled $900 ($650 RRSP [txn_a] + $250 TFSA [txn_b]), confirmed against the ledger.";
-    const question="Prepare a portfolio review for Ari Park.";
-    function fixture(change:object={}){
-      const {result_id,...payload}={...ledger,...change};
-      const id=createResultId("activity",payload);
-      const raw=JSON.stringify({...payload,result_id:id});
-      const evidence=extractEvidence(raw);
-      const state=new TurnReviewTables(evidence);
-      state.observe("get_client_activity",raw);
-      return {id,state,fix:(s=summary,q=question)=>state.repairMissingCitations(s,q),verify:(s:string)=>verifyFinancialClaims(s,evidence)};
-    }
     const f=fixture();
     expect(f.verify(summary).map(c=>c.reason)).toEqual(["uncited","matched","matched"]);
     const fixed=summary.replace("$900","$900 ["+f.id+"]");
-    expect(f.fix()).toBe(fixed);
+    expect(f.fix(summary)).toBe(fixed);
     expect(f.fix(fixed)).toBe(fixed);
     expect(f.verify(fixed).map(c=>[c.status,c.field,c.sourceIds[0]])).toEqual([
       ["verified","totals.contributions",f.id],["verified","transactions.2.amount","txn_a"],["verified","transactions.0.amount","txn_b"]]);
@@ -60,9 +95,9 @@ describe("reported contributions reconciled with itemized ledger activity", () =
       {transactions:ledger.transactions.map(t=>({...t,txn_date:undefined}))},
       {transactions:[...ledger.transactions,{...first,row_id:"txn_c",amount:50}],
        totals:{...ledger.totals,contributions:950,transaction_count:4,contribution_count:3}}])
-      expect(fixture(record).fix()).toBe(summary);
+      expect(fixture(record).fix(summary)).toBe(summary);
     f.state.observe("get_client_activity","");
-    expect(f.fix()).toBe(summary);
+    expect(f.fix(summary)).toBe(summary);
   });
 
   it("requires a reconciled net when the reported deposits are said to make up all net flows", () => {

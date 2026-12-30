@@ -131,14 +131,20 @@ export function citeRepeatedFigures(text: string, documents: ReturnType<typeof d
       const index = sentence.indexOf(claim.figure);
       if (!prior || claim.kind === "count" || prior.sourceIds.length !== 1 || index < offset || index !== sentence.lastIndexOf(claim.figure)) break;
       const id = prior.sourceIds[0]!, document = DOCUMENT.test(id);
-      if (introducesName(sentence,known,document ? documents.find(d=>d.id===id)?.owner : undefined)) break;
+      const source = document ? documents.find(d=>d.id===id) : undefined;
+      if (introducesName(sentence,known,source?.owner)) break;
       // Two records can hold the same number. Two documents can report the same event.
       if (earlier.some(c => c.sourceIds.join() !== id && !(document && c.sourceIds.every(s => DOCUMENT.test(s))) || c.sourceIds.join() === id && c.field !== prior.field)) break;
       const left = sentence.slice(0, index), right = sentence.slice(index + claim.figure.length);
       if (CHANGED.test(prior.sentence) || NOT_EXPECTED.test(prior.sentence) || [...cited].some(s => s !== id)) break;
       if (!sharesLabel(sentence, prior) || !sameRole(sentence, prior.sentence) || claim.kind === "percentage" && OTHER_WHOLE.test(right)) break;
       if (OTHER_FIGURE.test(left) || MULTIPLIED.test(right)) break;
-      const rest = sentence.replace(AWAITED, " ");
+      // A contrast with received funds describes an expectation. Remove
+      // only that contrast, so a separate assertion of receipt still blocks.
+      const contrast = /^ is (?:net )?proceeds ([\p{L}'’-]+) expects rather than funds already received\b/iu.exec(right);
+      const expected = contrast && source && source.owner.split(" ")[0]===contrast[1] &&
+        [prior.sentence,source.text].every(s=>/\b(?:expect\w*|anticipat\w*)\b[^.!?\n]*\bproceeds\b/i.test(s));
+      const rest = (expected ? left + right.slice(contrast[0].length) : sentence).replace(AWAITED, " ");
       if (document && (!POINTS_BACK.test(left) && !/^[*_]*(?:\/\w+| per \w+)? (?:figure|estimate|amount)\b/i.test(right) || !AS_STATED.test(sentence) || MOVED.test(rest) || CAME.test(rest) || !documentsAgree(id, claim, documents, context, context.question + " " + text.slice(0, start)))) break;
       const unit = /^(?:[*_]*(?:\/[a-z]+| (?:a|per) (?:year|month|week)| of (?:the )?(?:total )?(?:active )?aum)\b)?[*_]*/i.exec(right)![0];
       const end = index + claim.figure.length + unit.length;

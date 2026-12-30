@@ -536,8 +536,8 @@ export function citeVerifiedNoteActivity(text: string, record: Row, id: string, 
     // total. Insert the statement ID at the total only if the two posting
     // proofs survive unchanged and the complete statement verifies the sum.
     const head=claims[0]!;
-    if (claims.length===3 && head.reason==="uncited" && head.kind==="amount" && currentHousehold(text,record,context.question) &&
-        /^(?:her|his|their) [a-z]+(?: \d{4})? [\w-]+\/[\w-]+ contributions totall?ed /i.test(sentence) &&
+    if ((claims.length===3 || claims.length===4) && head.reason==="uncited" && head.kind==="amount" && currentHousehold(text,record,context.question) &&
+        /^(?:(?:her|his|their) [a-z]+(?: \d{4})? [\w-]+\/[\w-]+ contributions totall?ed |the [a-z]+(?: \d{4})? contribution total of )/i.test(sentence) &&
         claims.slice(1).every(c=>c.status==="verified" && c.sourceIds.length===1 && c.sourceIds[0]!.startsWith("txn_"))) {
       const pos=text.indexOf(sentence,offset);
       if (pos<0 || pos!==text.lastIndexOf(sentence)) continue;
