@@ -57,7 +57,11 @@ The live **advisor** suite passed **16/32 (50%)** on its first run and **20/32 (
 
 The archived 34-case **personal-finance** evaluation reported 100% tool-choice accuracy, 100% mean recall and a mean judge score of 4.86/5. One low-scoring case has a documented manual adjudication. [Personal-finance report and adjudication](docs/results.md#historical-personal-finance-evaluation) · [Advisor evaluation roadmap](docs/roadmap.md)
 
-There is no public hosted demo. The usage limiter keeps per-instance in-memory counters that reset on restart. Shared enforcement and wiring hosted Postgres into the Lambda deployment are launch blockers for a public advisor service. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
+## Portfolio deployment
+
+There is no public deployment. The [portfolio configuration](docs/portfolio-deployment.md) uses S3, CloudFront, Lambda, Cognito, SSM, CloudWatch and a separate Neon Free database. It starts closed and checks the AWS account plan to protect a monthly budget below US$1. Two guided questions run actual PostgreSQL queries and open their cited results without a model key. The shared login cannot upload documents, read saved conversations or approve changes.
+
+To rehearse the guided deployment offline, set `PG_BIN` to a PostgreSQL 16 installation with pgvector and run `npm run test:portfolio`. This builds the agent and creates and removes a temporary database. Live identity checks, a rollback rehearsal and a fresh evaluation of the free-form agent remain open. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
 
 ## Optional personal-finance pipeline
 

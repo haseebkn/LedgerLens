@@ -61,6 +61,8 @@ export async function checkReadiness(advisorPool?: Pool): Promise<Readiness> {
         SELECT to_regclass('v_positions') IS NOT NULL
           AND to_regclass('threads') IS NOT NULL
           AND to_regclass('advisor_computed_results') IS NOT NULL
+          AND to_regclass('advisor_model_usage') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM model_usage_global WHERE singleton)
           AND EXISTS (SELECT 1 FROM firms JOIN advisors USING (firm_id))
           AND to_regclass('proposals') IS NOT NULL AS warehouse,
           EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS retrieval`), TIMEOUT_MS);

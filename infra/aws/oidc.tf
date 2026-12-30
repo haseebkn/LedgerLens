@@ -47,6 +47,11 @@ resource "aws_iam_role_policy" "github_deploy" {
     Statement = [
       {
         Effect   = "Allow"
+        Action   = ["freetier:GetAccountPlanState"]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
         Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
         Resource = ["${aws_s3_bucket.web.arn}/*", "${aws_s3_bucket.artifacts.arn}/*"]
       },
@@ -65,7 +70,7 @@ resource "aws_iam_role_policy" "github_deploy" {
           "lambda:UpdateAlias",
           "lambda:GetAlias",
         ]
-        Resource = aws_lambda_function.agent.arn
+        Resource = [aws_lambda_function.agent.arn, aws_lambda_alias.live.arn]
       },
       {
         Effect   = "Allow"

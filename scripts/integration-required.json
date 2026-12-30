@@ -8,6 +8,10 @@
     "isolates two seeded cases and cleans up after a failed case"
   ],
   "agent/src/db/rls.integration.test.ts": [
+    "runs the guided portfolio with real cited queries and denies private advisor routes",
+    "serializes cross-instance usage reservations and reconciles exactly once",
+    "shares a daily budget across advisors and retains uncertain charges",
+    "shares the rolling hourly limit across uploads, chat and replacement workers",
     "keeps Cognito subjects separate from local aliases and rejects ambiguous local mappings",
     "does not resolve local aliases for a firm outside the demo",
     "binds activity evidence to the account owner and separates offsetting transactions",

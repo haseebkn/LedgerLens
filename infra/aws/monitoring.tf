@@ -2,11 +2,12 @@ locals {
   metric_namespace = "${var.project_name}/Agent"
   alarm_actions    = var.alarm_topic_arn == "" ? [] : [var.alarm_topic_arn]
 
-  turn_metrics = {
-    Turns       = { filter = "{ $.msg = \"Agent turn finished\" }", value = "1" }
-    TurnErrors  = { filter = "{ ($.msg = \"Agent turn finished\") && ($.turn_error = 1) }", value = "1" }
+  turn_metrics = merge({
+    Turns      = { filter = "{ $.msg = \"Agent turn finished\" }", value = "1" }
+    TurnErrors = { filter = "{ ($.msg = \"Agent turn finished\") && ($.turn_error = 1) }", value = "1" }
+    }, var.portfolio ? {} : {
     ChatCostUsd = { filter = "{ ($.msg = \"Agent turn finished\") && ($.cost_usd >= 0) }", value = "$.cost_usd" }
-  }
+  })
 }
 
 resource "aws_cloudwatch_log_metric_filter" "turn" {
@@ -62,6 +63,7 @@ resource "aws_cloudwatch_metric_alarm" "agent_error_rate" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "daily_agent_spend" {
+  count               = var.portfolio ? 0 : 1
   alarm_name          = "${var.project_name}-daily-agent-chat-spend"
   namespace           = local.metric_namespace
   metric_name         = "ChatCostUsd"

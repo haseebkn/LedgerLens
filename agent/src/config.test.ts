@@ -4,6 +4,43 @@ import { parseEnv } from "./config.js";
 const required = { ANTHROPIC_API_KEY: "test-key", RETRIEVAL_SERVICE_TOKEN: "test-token" };
 
 describe("service configuration", () => {
+  it("keeps hosted portfolio mode on a direct Neon runtime connection without a model key", () => {
+    const hosted = {
+      PORTFOLIO_DEMO: "true", RETRIEVAL_MODE: "local", DEMO_USERNAME: "demo", DEMO_PASSWORD: "example",
+      HOSTED_ADVISOR: "true", AUTH_MODE: "cognito", COGNITO_USER_POOL_ID: "us-east-1_Test",
+      COGNITO_CLIENT_ID: "app", DB_APP_ROLE: "ledgerlens_app", DB_RO_ROLE: "ledgerlens_ro",
+      ORIGIN_VERIFY_SECRET: "test", DATABASE_URL: "postgres://ledgerlens_portfolio:test@ep-demo.us-east-1.aws.neon.tech/demo?sslmode=verify-full",
+    };
+    expect(parseEnv(hosted).success).toBe(true);
+    for (const patch of [
+      { ANTHROPIC_API_KEY: "live" }, { ANTHROPIC_BASE_URL: "https://example.org" },
+      { ORIGIN_VERIFY_SECRET: undefined }, { AUTH_MODE: "none" }, { DATABASE_URL: undefined },
+      ...["ep-demo-pooler", "ep-demo"].map((host, i) => ({
+        DATABASE_URL: hosted.DATABASE_URL.replace("ep-demo", host).replace("ledgerlens_portfolio", i ? "owner" : "ledgerlens_portfolio"),
+      })),
+    ]) expect(parseEnv({ ...hosted, ...patch }).success).toBe(false);
+    expect(parseEnv({ RETRIEVAL_MODE: "local" }).success).toBe(false);
+  });
+  it("refuses a hosted advisor deployment with missing roles, local auth or unverified transport", () => {
+    const hosted = {
+      ...required, HOSTED_ADVISOR: "true", AUTH_MODE: "cognito", COGNITO_USER_POOL_ID: "us-east-1_AbC123",
+      COGNITO_CLIENT_ID: "example", DB_APP_ROLE: "ledgerlens_app", DB_RO_ROLE: "ledgerlens_ro",
+      DATABASE_URL: "postgresql://app:private-value@db.example.test/advisor?sslmode=verify-full",
+    };
+    expect(parseEnv(hosted).success).toBe(true);
+    for (const patch of [
+      { HOSTED_ADVISOR: "yes" }, { AUTH_MODE: "none" }, { DB_APP_ROLE: undefined },
+      { DB_RO_ROLE: "ledgerlens_app" }, { DB_APP_ROLE: "postgres" }, { DATABASE_URL: undefined },
+      ...["broken", "http://example.org", hosted.DATABASE_URL.split("?")[0],
+        hosted.DATABASE_URL.replace("verify-full","disable"), hosted.DATABASE_URL+"&sslmode=no-verify",
+        hosted.DATABASE_URL+"&ssl=false"].map(DATABASE_URL => ({ DATABASE_URL })),
+    ]) {
+      const result = parseEnv({ ...hosted, ...patch });
+      expect(result.success).toBe(false);
+      if (!result.success) expect(JSON.stringify(result.error.issues)).not.toContain("private-value");
+    }
+    expect(parseEnv({...required,DATABASE_URL:"postgres://localhost/test"}).success).toBe(true);
+  });
   it("requires pricing for both active and fallback models", () => {
     expect(parseEnv({ ...required, AGENT_MODEL: "unknown-model" }).success).toBe(false);
     expect(parseEnv({ ...required, AGENT_FALLBACK_MODEL: "unknown-model" }).success).toBe(false);

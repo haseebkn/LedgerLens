@@ -11,7 +11,9 @@
 // EXPECT_STREAMING_GAP_MS=300 additionally fails if the first token arrived
 // less than that long before done, i.e. the answer was buffered.
 const BASE_URL = (process.env.BASE_URL ?? "http://localhost:8080").replace(/\/$/, "");
-const QUESTION = process.env.SMOKE_QUESTION ?? "How much did I spend from June through November, by category?";
+const portfolio = process.env.EXPECT_PORTFOLIO === "true";
+const QUESTION = process.env.SMOKE_QUESTION ?? (portfolio ? "Which clients hold MSFT?" :
+  "How much did I spend from June through November, by category?");
 const READY_ATTEMPTS = Number(process.env.READY_ATTEMPTS ?? 30);
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 120_000);
 
@@ -46,6 +48,9 @@ async function waitReady() {
 
 async function authHeaders() {
   const config = await (await fetch(`${BASE_URL}/api/auth/config`)).json();
+  if (portfolio && !(config.authRequired && config.advisorMode && config.demoAvailable &&
+      config.portfolioQuestions?.includes(QUESTION))) fail("Expected a protected guided portfolio");
+  if (process.env.EXPECT_PORTFOLIO === "false" && config.portfolioQuestions) fail("Unexpected guided portfolio");
   if (!config.authRequired) return {};
   const unauthenticated = await fetch(`${BASE_URL}/api/chat`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: "hi" }),
@@ -90,13 +95,24 @@ async function ask(headers) {
       }
       if (event.type === "citation") citations.push(event.rowId);
       if (event.type === "error" && event.fatal) fail(`agent error: ${event.message}`);
-      if (event.type === "done") doneAt = Date.now();
+      if (event.type === "done") {
+        if (portfolio && (event.iterations !== 0 || event.usage?.estimatedCostUsd !== 0)) fail("Expected a no-model turn");
+        doneAt = Date.now();
+      }
     }
   }
   if (doneAt === null) fail(`stream ended without done (events: ${types.join(", ")})`);
   if (firstTextAt === null) fail("no text_delta events");
   if (types.indexOf("text_delta") > types.indexOf("done")) fail("text arrived after done");
   if (citations.length === 0) fail(`answer has no citation: ${JSON.stringify(text)}`);
+  if (portfolio) {
+    const id = citations[0];
+    if (!/^computed_clients_[0-9a-f]{16}$/.test(id) || !text.includes(`[${id}]`)) fail("Missing the client list citation");
+    const response = await fetch(`${BASE_URL}/api/rows/${id}`, { headers });
+    if (!response.ok || !(await response.json()).rows?.some(row => row.household_id === "hh_priya_nair")) {
+      fail("Portfolio source did not contain the seeded household");
+    }
+  }
   const deltas = types.filter((t) => t === "text_delta").length;
   console.log(`ok   streamed answer: first token ${firstTextAt - started} ms, done ${doneAt - started} ms, ${deltas} deltas`);
   console.log(`ok   cited ${citations.join(", ")}`);

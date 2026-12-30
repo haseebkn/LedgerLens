@@ -106,6 +106,8 @@ jobs:
             --warehouse financial_engine.db \
             --node-modules node_modules \
             --out /tmp/ci-lambda-bundle
+          node scripts/package-lambda.mjs --profile portfolio --node-modules node_modules --out /tmp/ci-lambda-bundle
+          test ! -e /tmp/ci-lambda-bundle/data/financial_engine.db
           rm -rf /tmp/ci-lambda-bundle
 
       - name: Web typecheck
@@ -348,3 +350,9 @@ jobs:
       - name: Validate
         working-directory: infra/aws
         run: terraform validate
+
+      - name: Check the portfolio budget and traffic controls offline
+        working-directory: infra/aws
+        run: |
+          node --test check-account.test.mjs
+          terraform test

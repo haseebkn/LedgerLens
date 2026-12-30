@@ -79,12 +79,12 @@ export function buildChatHistory(messages: ChatMessage[], userText: string) {
   return history;
 }
 
-export function chatStream(threadId?: string): StreamFn {
+export function chatStream(threadId?: string, guided = false): StreamFn {
   return async function* (message, history, signal, requestKey) {
     const response = await apiFetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey ?? crypto.randomUUID() },
-      body: JSON.stringify(threadId ? { message, thread_id: threadId } : { message, history }),
+      body: JSON.stringify(guided ? { message } : threadId ? { message, thread_id: threadId } : { message, history }),
       signal,
     });
     if (!response.ok) throw new Error(await errorMessage(response, `Chat request failed: ${response.status}`));

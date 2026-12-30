@@ -21,9 +21,11 @@ import { getLatestEvalReport } from "./lib/eval-reports.js";
 import { getRowById, ROW_ID_FORMAT } from "./lib/rows.js";
 import { checkReadiness } from "./lib/readiness.js";
 import { cognitoSignIn, cognitoVerifier, requireAuth, type AuthVariables, type SignInResult, type VerifyToken } from "./lib/auth.js";
-import { UsageLimiter } from "./lib/usage-limits.js";
+import { UsageLimiter, type LimitDecision, type UsageGate, type UsageReservation } from "./lib/usage-limits.js";
+import { PostgresUsageLimiter } from "./db/usage-limiter.js";
 import { closePool, createPool } from "./db/client.js";
 import { resolveAdvisorSession } from "./advisor/tenant.js";
+import { portfolioQuestions, portfolioTurn } from "./advisor/portfolio.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./db/agent-turns.js";
 import { getAdvisorRowById } from "./advisor/queries.js";
 import {
@@ -50,10 +52,11 @@ interface ServiceLifecycle {
 }
 
 export interface AppOptions {
+  portfolio?: boolean;
   lifecycle?: ServiceLifecycle;
   authMode: "cognito" | "none";
   verify?: VerifyToken;
-  limiter: UsageLimiter;
+  limiter: UsageGate;
   /** Signs in the shared demo user server-side; absent when no demo user is configured. */
   demoSignIn?: () => Promise<SignInResult>;
   /** SSE comment interval, so a long tool step never reaches the ALB's 60 s idle timeout. */
@@ -105,7 +108,18 @@ function workingTokens(events: AgentStreamEvent[], question: string): number {
   return r.input_tokens + r.output_tokens + r.cache_creation_input_tokens + r.cache_read_input_tokens;
 }
 
+// A failed settlement leaves the full reservation charged. Never retry a
+// model call or discard an otherwise successful response on this path.
+async function settleUsage(reservation: UsageReservation, tokens: number, complete: boolean, traceId: string) {
+  try {
+    await reservation.record(tokens, complete);
+  } catch {
+    logger.error({trace_id: traceId}, "Model usage settlement failed");
+  }
+}
+
 export function createApp(options: AppOptions) {
+  if (options.portfolio && !options.advisorPool) throw new Error("Portfolio requires advisor data");
   const app = new Hono<{ Variables: AuthVariables }>();
 
   app.use("*", async (c, next) => {
@@ -159,11 +173,12 @@ export function createApp(options: AppOptions) {
     authRequired: options.authMode === "cognito",
     demoAvailable: Boolean(options.demoSignIn),
     advisorMode: Boolean(options.advisorPool),
+    ...(options.portfolio && { portfolioQuestions }),
   }));
 
   // "Try the demo": the server signs in the shared demo user, so its password
   // never reaches the browser. The demo user has the same per-user limits as
-  // anyone else; the ALB's WAF rate rule limits how often this can be called.
+  // anyone else. The portfolio offers only predefined questions.
   app.post("/api/auth/demo", async (c) => {
     if (!options.demoSignIn) return c.json({ error: "The demo account is not enabled." }, 404);
     try {
@@ -181,6 +196,16 @@ export function createApp(options: AppOptions) {
     c.header("Cache-Control", "no-store");
   });
   app.use("/api/*", protect);
+
+  // The Cognito demo identity is shared. Never expose user-provided text,
+  // private threads, uploads, decisions or traces through a shared session.
+  if (options.portfolio) {
+    app.use("/api/*", async (c, next) => {
+      if (c.req.method === "POST" && c.req.path === "/api/chat") return next();
+      if (c.req.method === "GET" && /^\/api\/rows\/computed_(clients|review)_[0-9a-f]{16}$/.test(c.req.path)) return next();
+      return c.json({ error: "Unavailable in the guided demo." }, 403);
+    });
+  }
 
   app.get("/api/metrics", async (c) => {
     try {
@@ -238,6 +263,7 @@ export function createApp(options: AppOptions) {
       if (options.advisorPool) {
         const session = await resolveAdvisorSession(options.advisorPool, c.get("userId"), undefined, options.authMode);
         if (!session) return c.json({ error: "Advisor account not found" }, 403);
+        if (options.portfolio && !session.isSynthetic) return c.json({ error: "Synthetic book required" }, 403);
         row = await getAdvisorRowById(options.advisorPool, session, rowId);
       } else {
         row = await getRowById(rowId);
@@ -422,15 +448,25 @@ export function createApp(options: AppOptions) {
         },
         { extractFn: async (input) => {
           // Replaying a committed upload consumes no model call or usage allowance.
-          const decision = options.limiter.begin(userId);
+          let decision: LimitDecision;
+          try {
+            decision = await options.limiter.reserve(userId, session);
+          } catch {
+            throw new HTTPException(503, {res:c.json({error:"Usage tracking unavailable."},503)});
+          }
           if (!decision.allowed) {
             const res = c.json({ error: decision.message, reason: decision.reason, retryAfterSeconds: decision.retryAfterSeconds }, 429);
             res.headers.set("Retry-After", String(decision.retryAfterSeconds));
             throw new HTTPException(429, { res });
           }
-          const result = await (options.ingestExtractFn ?? extractWithAnthropic)(input);
-          options.limiter.record(userId, result.inputTokens + result.outputTokens);
-          return result;
+          let tokens: number | undefined;
+          try {
+            const result = await (options.ingestExtractFn ?? extractWithAnthropic)(input);
+            tokens = result.inputTokens + result.outputTokens;
+            return result;
+          } finally {
+            await settleUsage(decision, tokens ?? 0, tokens !== undefined, c.get("requestId"));
+          }
         } },
       );
       return c.json(result, 201);
@@ -460,6 +496,10 @@ export function createApp(options: AppOptions) {
       return c.json({ error: "Invalid request", details: parsed.error.issues }, 400);
     }
 
+    if (options.portfolio && (parsed.data.thread_id || parsed.data.history.length ||
+        !portfolioQuestions.some(q => q === parsed.data.message))) {
+      return c.json({ error: "Choose a guided demo question." }, 400);
+    }
     const userId = c.get("userId");
     let advisorSession = null;
     if (options.advisorPool) {
@@ -470,6 +510,7 @@ export function createApp(options: AppOptions) {
       }
       if (!advisorSession) return c.json({ error: "Advisor account not found" }, 403);
     }
+    if (options.portfolio && !advisorSession?.isSynthetic) return c.json({ error: "Synthetic book required" }, 403);
     if (options.advisorPool && parsed.data.history.length) {
       return c.json({error: "Use a saved conversation for advisor follow-ups."}, 400);
     }
@@ -496,7 +537,13 @@ export function createApp(options: AppOptions) {
       if (thread) await finishThreadTurn(thread.pool, thread.tenant, thread.id, traceId)
         .catch(() => logger.error({trace_id:traceId,route:"/api/chat"}, "Conversation lease release failed"));
     };
-    const decision = options.limiter.begin(userId);
+    let decision: LimitDecision;
+    try {
+      decision = await options.limiter.reserve(userId, advisorSession ?? undefined);
+    } catch {
+      await releaseUnusedTurn();
+      return c.json({error:"Usage tracking unavailable."},503);
+    }
     if (!decision.allowed) {
       await releaseUnusedTurn();
       c.header("Retry-After", String(decision.retryAfterSeconds));
@@ -511,7 +558,11 @@ export function createApp(options: AppOptions) {
         reservation = "unavailable";
       }
       if (reservation !== "new") {
-        decision.cancelBeforeStart();
+        try {
+          await decision.cancelBeforeStart();
+        } catch {
+          logger.error({trace_id:traceId}, "Unused model reservation release failed");
+        }
         await releaseUnusedTurn();
         if (reservation === "unavailable") return c.json({error:"Request tracking unavailable."},503);
         return c.json({error: reservation === "repeat"
@@ -554,16 +605,19 @@ export function createApp(options: AppOptions) {
           .finally(() => { renewing = false; });
       }, Math.max(1, Math.floor(leaseMs / 4)));
       try {
-        for await (const event of runAgentTurn({
-          history,
-          traceId,
-          onToolEvidence: evidence?.add,
-          userMessage: parsed.data.message,
-          signal: controller.signal,
-          ...(options.advisorPool && advisorSession
-            ? { advisorContext: { pool: options.advisorPool, tenant: advisorSession } }
-            : {}),
-        })) {
+        const turn = options.portfolio
+          ? portfolioTurn(options.advisorPool!, advisorSession!, parsed.data.message, traceId)
+          : runAgentTurn({
+              history,
+              traceId,
+              onToolEvidence: evidence?.add,
+              userMessage: parsed.data.message,
+              signal: controller.signal,
+              ...(options.advisorPool && advisorSession
+                ? { advisorContext: { pool: options.advisorPool, tenant: advisorSession } }
+                : {}),
+            });
+        for await (const event of turn) {
           if (thread) {
             answer = advanceThreadAnswer(answer, event);
             if (event.type === "done" && !controller.signal.aborted && answer.trim()) {
@@ -602,11 +656,12 @@ export function createApp(options: AppOptions) {
             });
           }
           // Charge what the turn actually used, including a failed or abandoned one.
-          options.limiter.record(userId, workingTokens(events, parsed.data.message));
+          await settleUsage(decision, workingTokens(events, parsed.data.message),
+            events.some(event => event.type === "done"), traceId);
           // Trace persistence is best-effort: a disk/permissions failure here
           // must never take down the response the user already received.
           try {
-            const record = buildTraceRecord(events, parsed.data.message);
+            const record = buildTraceRecord(events, parsed.data.message, options.portfolio ? "guided" : undefined);
             logger.info({ trace_id: record.trace_id, user_id: userId, route: "/api/chat",
               cost_usd: record.cost_usd, duration_ms: record.total_duration_ms, turn_error: Number(record.errored),
             }, "Agent turn finished");
@@ -633,17 +688,23 @@ export function createApp(options: AppOptions) {
 
 function optionsFromEnv(): AppOptions {
   const cognito = env.AUTH_MODE === "cognito";
+  const advisorPool = env.DATABASE_URL ? createPool(env.DATABASE_URL,
+    env.PORTFOLIO_DEMO ? { max: 2, idleTimeoutMillis: 5_000 } : undefined) : undefined;
+  const limits = {
+    turnsPerHour: env.TURNS_PER_HOUR,
+    userTokensPerDay: env.USER_TOKENS_PER_DAY,
+    globalTokensPerDay: env.GLOBAL_TOKENS_PER_DAY,
+  };
   const demo = cognito && env.DEMO_USERNAME && env.DEMO_PASSWORD
     ? { username: env.DEMO_USERNAME, password: env.DEMO_PASSWORD }
     : null;
   return {
     authMode: env.AUTH_MODE,
+    portfolio: env.PORTFOLIO_DEMO,
     verify: cognito ? cognitoVerifier(env.COGNITO_USER_POOL_ID!, env.COGNITO_CLIENT_ID!) : undefined,
-    limiter: new UsageLimiter({
-      turnsPerHour: env.TURNS_PER_HOUR,
-      userTokensPerDay: env.USER_TOKENS_PER_DAY,
-      globalTokensPerDay: env.GLOBAL_TOKENS_PER_DAY,
-    }),
+    limiter: advisorPool
+      ? new PostgresUsageLimiter(advisorPool, limits, env.TASK_BUDGET_TOKENS)
+      : new UsageLimiter(limits),
     demoSignIn: demo
       ? () => cognitoSignIn({
           region: env.COGNITO_USER_POOL_ID!.split("_")[0]!,
@@ -652,7 +713,7 @@ function optionsFromEnv(): AppOptions {
         })
       : undefined,
     originVerifySecret: env.ORIGIN_VERIFY_SECRET,
-    advisorPool: env.DATABASE_URL ? createPool(env.DATABASE_URL) : undefined,
+    advisorPool,
   };
 }
 

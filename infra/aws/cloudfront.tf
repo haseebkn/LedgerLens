@@ -1,4 +1,4 @@
-# Always-Free HTTPS CDN & router:
+# HTTPS CDN and router with monthly usage allowances:
 # - Free built-in HTTPS on https://<id>.cloudfront.net (no domain required;
 #   optional custom domain via domain_name + acm.tf)
 # - /*     -> private S3 bucket via OAC, with a CloudFront Function for SPA
@@ -84,7 +84,7 @@ resource "aws_cloudfront_response_headers_policy" "security" {
 }
 
 resource "aws_cloudfront_distribution" "main" {
-  enabled             = true
+  enabled             = local.serving
   is_ipv6_enabled     = true
   default_root_object = "index.html"
   price_class         = "PriceClass_100"

@@ -14,6 +14,7 @@ export interface AuthConfig {
   authRequired: boolean;
   demoAvailable: boolean;
   advisorMode?: boolean;
+  portfolioQuestions?: string[];
 }
 
 const STORAGE_KEY = "ledgerlens.session";

@@ -37,6 +37,7 @@ import { ingestDocument, type IngestDocumentResult } from "../advisor/ingest.js"
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
 import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
+import { PostgresUsageLimiter } from "./usage-limiter.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
 import { buildTraceRecord } from "../lib/trace-accumulator.js";
 import {
@@ -76,6 +77,134 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
 
   afterAll(async () => {
     if (pool) await closePool(pool);
+  });
+
+  describe("shared advisor usage", () => {
+    it("runs the guided portfolio with real cited queries and denies private advisor routes", async () => {
+      const app = createApp({ portfolio: true, authMode: "none", advisorPool: first,
+        limiter: quota(first, {turnsPerHour: 2}) });
+      const config = await (await app.request("/api/auth/config")).json() as { portfolioQuestions: string[] };
+      expect(config.portfolioQuestions).toEqual(["Which clients hold MSFT?", "Prepare a portfolio review for Priya Nair."]);
+      const post = (body: object) => app.request("/api/chat", { method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+        body: JSON.stringify(body) });
+      for (const path of ["/api/threads", "/api/traces/example", "/api/proposals", "/api/metrics",
+        "/api/rows/hh_priya_nair", "/api/audit-log", "/api/ingest", "/api/proposals/p1/approve"]) {
+        const method = path.endsWith("ingest") || path.endsWith("approve") ? "POST" : "GET";
+        expect((await app.request(path, { method })).status).toBe(403);
+      }
+      expect((await post({ message: "Please create a task" })).status).toBe(400);
+      expect((await post({ message: config.portfolioQuestions[0], thread_id: randomUUID() })).status).toBe(400);
+      for (const [index, message] of config.portfolioQuestions.entries()) {
+        const response = await post({ message });
+        expect(response.status).toBe(200);
+        const frames = (await response.text()).split("\n").filter(s => s.startsWith("data:"))
+          .map(s => JSON.parse(s.slice(5)));
+        expect(frames.at(-1)).toMatchObject({ type: "done", iterations: 0, usage: { estimatedCostUsd: 0 } });
+        const citation = frames.find(f => f.type === "citation");
+        const text = frames.filter(f => f.type === "text_delta").map(f => f.text).join("");
+        expect(text).toContain("[" + citation.rowId + "]");
+        const source = await app.request("/api/rows/" + citation.rowId);
+        expect(source.status).toBe(200);
+        const snapshot = await source.json() as { summary: { client_count: number; total_aum: number }; rows: unknown[] };
+        expect(snapshot.rows.length).toBeGreaterThan(0);
+        if (index === 0) expect(text).toContain(String(snapshot.summary.client_count));
+        else expect(text).toContain(snapshot.summary.total_aum.toLocaleString("en-US", { minimumFractionDigits: 2 }));
+      }
+      expect((await post({ message: config.portfolioQuestions[0] })).status).toBe(429);
+      expect(await total()).toBe(0);
+    });
+    // Give the independent workers a private copy of the quota tables so
+    // clock changes and interrupted calls cannot affect any existing usage.
+    const schema = "quota_" + randomUUID().replaceAll("-", "");
+    let first: Pool, second: Pool;
+    const worker = () => createPool(DATABASE_URL!, { max: 2, options: `-c search_path=${schema},public` });
+    const limits = { turnsPerHour: 5, userTokensPerDay: 150, globalTokensPerDay: 300 };
+    const quota = (db:Pool, overrides = {}) => new PostgresUsageLimiter(db, {...limits,...overrides},100);
+    const total = async () => Number((await first.query("SELECT tokens FROM model_usage_global")).rows[0].tokens);
+    beforeAll(async () => {
+      await pool.query(`CREATE SCHEMA ${schema}`);
+      await pool.query(`GRANT USAGE ON SCHEMA ${schema} TO ledgerlens_app, ledgerlens_ro`);
+      first = worker();
+      second = worker();
+      await first.query(readFileSync(new URL("./migrations/015_shared_usage.sql",import.meta.url),"utf8"));
+    });
+    beforeEach(async () => {
+      await first.query(`TRUNCATE ${schema}.advisor_model_usage`);
+      await first.query(`UPDATE ${schema}.model_usage_global SET tokens=0, usage_day=(now() AT TIME ZONE 'UTC')::date`);
+    });
+    afterAll(async () => {
+      await first?.end();
+      await second?.end();
+      await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+    });
+
+    it("serializes cross-instance usage reservations and reconciles exactly once", async () => {
+      const requests = await Promise.all([quota(first).reserve("demo",SARAH), quota(second).reserve("alias",SARAH)]);
+      const granted = requests.find(r=>r.allowed);
+      expect(requests.filter(r=>!r.allowed)).toMatchObject([{reason:"user_tokens_per_day"}]);
+      if (!granted) throw Error("No reservation");
+      expect(await total()).toBe(100);
+      await Promise.all([granted.record(25,true), granted.record(25,true)]);
+      await granted.cancelBeforeStart();
+      expect(await total()).toBe(25);
+      const retry = await quota(second).reserve("demo",SARAH);
+      if (!retry.allowed) throw Error("Unexpected denial");
+      await Promise.all([retry.cancelBeforeStart(), retry.cancelBeforeStart()]);
+      await retry.record(70,true);
+      expect(await total()).toBe(25);
+      const own = (ctx:TenantContext) => withTenantContext(first,ctx,c=>c.query("SELECT tokens FROM advisor_model_usage"));
+      expect((await own(SARAH)).rows).toEqual([{tokens:"25"}]);
+      expect((await own(MARCUS)).rows).toEqual([]);
+      for(const table of ["model_usage_global","advisor_model_usage"]) {
+        await expect(withTenantContext(first,SARAH,c=>c.query("SELECT * FROM "+table),
+          {readOnly:true,role:RO_ROLE})).rejects.toMatchObject({code:"42501"});
+      }
+    });
+
+    it("shares a daily budget across advisors and retains uncertain charges", async () => {
+      const config = {globalTokensPerDay:150};
+      const results = await Promise.all([quota(first,config).reserve("demo",SARAH),quota(second,config).reserve("other",MARCUS)]);
+      expect(results.filter(r=>!r.allowed)).toMatchObject([{reason:"global_tokens_per_day"}]);
+      const granted = results.find(r=>r.allowed);
+      if (!granted) throw Error("No reservation");
+      await granted.record(7,false);
+      expect(await total()).toBe(100);
+      await expect(quota(second,config).reserve("demo",SARAH)).resolves.toMatchObject({allowed:false,reason:"global_tokens_per_day"});
+      // Simulate a previous UTC day, retaining the last hour of requests.
+      await first.query(`UPDATE ${schema}.model_usage_global SET usage_day=usage_day-1`);
+      await first.query(`UPDATE ${schema}.advisor_model_usage SET started_at=now()-interval '25 hours'`);
+      const next = await quota(second,config).reserve("demo",SARAH);
+      if (!next.allowed) throw Error("Stale daily usage");
+      await next.record(165,true);
+      expect(await total()).toBe(165);
+      expect(await quota(first,config).reserve("other",MARCUS)).toMatchObject({reason:"global_tokens_per_day"});
+    });
+
+    it("shares the rolling hourly limit across uploads, chat and replacement workers", async () => {
+      const config = {turnsPerHour:1};
+      const extract = vi.fn(async () => ({ inputTokens: 7, outputTokens: 3, extraction: {
+        client_name_or_id: "hh_priya_nair", title: "Usage check", attendees: [], life_events: [],
+        action_items: [], injection_detected: false,
+      } }));
+      const app = createApp({ authMode:"none", advisorPool:first, limiter:quota(first,config), ingestExtractFn:extract });
+      const key = randomUUID();
+      const upload = () => app.request("/api/ingest", { method:"POST",
+        headers:{"Content-Type":"application/json","Idempotency-Key":key},
+        body:JSON.stringify({kind:"transcript",clientId:"hh_priya_nair",content:"Schedule the next review."}) });
+      expect((await upload()).status).toBe(201);
+      expect((await upload()).status).toBe(201);
+      expect(extract).toHaveBeenCalledTimes(1);
+      expect(await total()).toBe(10);
+      const other = createApp({authMode:"none",advisorPool:second,limiter:quota(second,config)});
+      const response = await other.request("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({message:"Check my tasks"})});
+      expect(response.status).toBe(429);
+      expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(await response.json()).toMatchObject({reason:"turns_per_hour"});
+      await first.query(`UPDATE ${schema}.advisor_model_usage SET started_at=now()-interval '61 minutes'`);
+      expect(await quota(second,config).reserve("demo",SARAH)).toMatchObject({allowed:true});
+    });
   });
 
   it("renders all active account figures from the owning advisor's profile for every seeded household", async () => {

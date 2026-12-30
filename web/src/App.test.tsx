@@ -57,6 +57,19 @@ afterEach(() => {
 });
 
 describe("workspace navigation", () => {
+  it("offers guided questions without an editable prompt, shared history or advisor writes", async () => {
+    const portfolioQuestions = ["Which clients hold MSFT?", "Prepare a portfolio review for Priya Nair."];
+    const { calls } = stubApi({ config: () => json({ authRequired: false, advisorMode: true, portfolioQuestions }) });
+    render(<App />);
+    const first = await screen.findByRole("button", { name: portfolioQuestions[0] });
+    expect(screen.getByText(/No live AI/)).toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Proposals" })).not.toBeInTheDocument();
+    fireEvent.click(first);
+    await vi.waitFor(() => expect(calls.some(c => c.path === "/api/chat")).toBe(true));
+    expect(JSON.parse(String(calls.find(c => c.path === "/api/chat")!.init?.body))).toEqual({ message: portfolioQuestions[0] });
+    expect(calls.some(c => c.path === "/api/threads")).toBe(false);
+  });
   it("opens advisor conversations with client prompts and sends the selected workflow to its thread", async () => {
     const { calls } = stubApi({ advisorMode: true });
     try {

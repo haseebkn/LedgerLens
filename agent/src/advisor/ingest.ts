@@ -478,7 +478,8 @@ export async function extractWithAnthropic(params: {
   const extraction = IngestExtractionSchema.parse(sanitizeRawExtraction(toolBlock.input));
   return {
     extraction,
-    inputTokens: response.usage.input_tokens,
+    inputTokens: response.usage.input_tokens + (response.usage.cache_creation_input_tokens ?? 0) +
+      (response.usage.cache_read_input_tokens ?? 0),
     outputTokens: response.usage.output_tokens,
   };
 }

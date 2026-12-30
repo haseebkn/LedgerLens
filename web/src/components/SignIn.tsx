@@ -7,7 +7,7 @@ import { signInAsDemo } from "../lib/api.js";
  * reaches the browser. The demo account has the same hourly and daily
  * limits as any other user.
  */
-export function SignIn({ demoAvailable }: { demoAvailable: boolean }) {
+export function SignIn({ demoAvailable, portfolio }: { demoAvailable: boolean; portfolio?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,10 +27,13 @@ export function SignIn({ demoAvailable }: { demoAvailable: boolean }) {
       <h1 className="sign-in-title">
         Ledger<span className="app-title-accent">Lens</span>
       </h1>
-      <p className="sign-in-copy">
+      {portfolio ? <p className="sign-in-copy">
+        Explore a fictional advisor’s client book. Choose a guided question and open its sources to
+        check the calculations. This demo uses synthetic records and predefined queries without a live AI model.
+      </p> : <p className="sign-in-copy">
         Ask questions about a financial book and get answers you can check: every figure links to the record
         behind it. The demo runs on synthetic data for one fictional person; no real financial data is involved.
-      </p>
+      </p>}
       {demoAvailable ? (
         <button type="button" className="chat-send sign-in-button" onClick={() => void tryDemo()} disabled={busy}>
           {busy ? "Signing in…" : "Try the demo"}

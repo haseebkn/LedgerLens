@@ -1,9 +1,10 @@
 name: Deploy to AWS
 
-# Every merge to main that passes CI deploys the Always-Free Serverless stack
-# (CloudFront + S3 + AWS Lambda Response Streaming) by commit SHA:
-#   1. Builds the deterministic synthetic DuckDB warehouse (scripts/seed/ + dbt).
-#   2. Packages the Node.js 22 agent + production deps + warehouse as an
+# For the portfolio set DEPLOY_PROFILE=portfolio. Only manual releases from
+# main are allowed. Leaving DEPLOY_ENABLED unset blocks both profiles.
+# Releases use CloudFront, S3 and AWS Lambda response streaming.
+#   1. Build the synthetic DuckDB warehouse for personal releases only.
+#   2. Package the Node.js 22 agent, dependencies and optional warehouse as an
 #      immutable SHA-tagged Lambda zip uploaded to S3.
 #   3. Publishes a new Lambda version and points the `live` alias to it.
 #   4. Syncs the built React SPA to S3 and invalidates CloudFront.
@@ -40,6 +41,8 @@ jobs:
   deploy:
     if: >-
       vars.DEPLOY_ENABLED == 'true' &&
+      (vars.DEPLOY_PROFILE == 'personal' ||
+       (vars.DEPLOY_PROFILE == 'portfolio' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) &&
       (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     env:
@@ -50,6 +53,7 @@ jobs:
       LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
       CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
       APP_URL: ${{ vars.APP_URL }}
+      DEPLOY_PROFILE: ${{ vars.DEPLOY_PROFILE }}
 
     steps:
       - uses: actions/checkout@v4
@@ -57,11 +61,13 @@ jobs:
           ref: ${{ env.COMMIT_SHA }}
 
       - name: Set up Python 3.11 (for synthetic warehouse build)
+        if: env.DEPLOY_PROFILE == 'personal'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Build deterministic synthetic DuckDB warehouse
+        if: env.DEPLOY_PROFILE == 'personal'
         run: |
           set -euo pipefail
           grep -E '^(dbt-core|dbt-duckdb|duckdb)==' requirements.txt > /tmp/dbt-requirements.txt
@@ -92,9 +98,10 @@ jobs:
           cp package.json package-lock.json /tmp/lambda-deps/
           cp agent/package.json /tmp/lambda-deps/agent/package.json
           cp web/package.json /tmp/lambda-deps/web/package.json
-          npm --prefix /tmp/lambda-deps ci --omit=dev --workspace agent
-          node scripts/package-lambda.mjs \
-            --warehouse .demo/financial_engine.db \
+          (cd /tmp/lambda-deps && npm ci --omit=dev --workspace financial-context-agent)
+          args=(--profile "$DEPLOY_PROFILE")
+          if [[ "$DEPLOY_PROFILE" == personal ]]; then args+=(--warehouse .demo/financial_engine.db); fi
+          node scripts/package-lambda.mjs "${args[@]}" \
             --node-modules /tmp/lambda-deps/node_modules \
             --out /tmp/lambda-bundle
           (cd /tmp/lambda-bundle && zip -qr "/tmp/agent-${COMMIT_SHA}.zip" .)
@@ -105,6 +112,18 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS billing and target profile before writing any resources
+        run: |
+          set -euo pipefail
+          mode=$(aws lambda get-function-configuration --function-name "$LAMBDA_FUNCTION_NAME" \
+            --query 'Environment.Variables.PORTFOLIO_DEMO' --output text)
+          if [[ "$DEPLOY_PROFILE" == "portfolio" ]]; then
+            [[ "$mode" == "true" ]]
+            node infra/aws/check-account.mjs --check
+          else
+            [[ "$mode" == "false" || "$mode" == "None" ]]
+          fi
 
       - name: Record current live Lambda version (for automatic rollback)
         run: |
@@ -148,11 +167,11 @@ jobs:
             --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
             --paths "/index.html" "/"
 
-      # Health, readiness, 401 without sign-in, demo sign-in, and one real
-      # streamed question that must carry a citation.
+      # Verify the profile before sending any question.
       - name: Smoke test the live HTTPS URL
         env:
           BASE_URL: ${{ env.APP_URL }}
+          EXPECT_PORTFOLIO: ${{ env.DEPLOY_PROFILE == 'portfolio' }}
         run: node scripts/smoke/smoke.mjs
 
       - name: Roll back live Lambda alias if smoke test failed

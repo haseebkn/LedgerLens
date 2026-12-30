@@ -34,6 +34,8 @@ describe("readiness checks", () => {
       .mockRejectedValueOnce(new Error("offline"));
     const pool = { query } as unknown as Pool;
     expect((await checkReadiness(pool)).ready).toBe(true);
+    expect(query.mock.calls[0]![0]).toContain("model_usage_global");
+    expect(query.mock.calls[0]![0]).toContain("advisor_model_usage");
     expect(await checkReadiness(pool)).toMatchObject({ ready: false, checks: { retrieval: "failed" } });
     expect(await checkReadiness(pool)).toMatchObject({ ready: false, checks: { warehouse: "failed" } });
     expect(mocks.queryRows).not.toHaveBeenCalled();

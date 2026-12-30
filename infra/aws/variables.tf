@@ -1,3 +1,21 @@
+variable "portfolio" {
+  description = "Use the no-key guided advisor demo and enforce the AWS Free account plan."
+  type        = bool
+  default     = true
+}
+
+variable "portfolio_open" {
+  description = "Enable portfolio traffic after account, database, Cognito and release checks."
+  type        = bool
+  default     = false
+}
+
+variable "budget_email" {
+  description = "Operator address for account-wide AWS cost notifications. Set locally, never in Git."
+  type        = string
+  default     = ""
+}
+
 variable "aws_region" {
   description = "AWS region for Lambda, Cognito, S3, and SSM Parameter Store."
   type        = string
@@ -53,7 +71,7 @@ variable "alarm_topic_arn" {
 }
 
 variable "lambda_memory_mb" {
-  description = "Memory (MiB) for the Node.js 22 agent Lambda. 1024 MiB gives fast CPU/cold starts while staying inside AWS Lambda's Always Free 400,000 GB-seconds/month."
+  description = "Memory (MiB) for the Node.js 22 agent Lambda. Portfolio functions use at most 512 MiB."
   type        = number
   default     = 1024
 }
@@ -68,6 +86,12 @@ variable "demo_username" {
   description = "Cognito username of the shared \"Try the demo\" account. Create the user and store its password in SSM outside Terraform (see README)."
   type        = string
   default     = "demo"
+}
+
+variable "hosted_advisor" {
+  description = "Enable advisor mode with a migrated Postgres database and runtime roles loaded from SSM."
+  type        = bool
+  default     = false
 }
 
 variable "turns_per_hour" {

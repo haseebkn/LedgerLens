@@ -47,6 +47,12 @@ The browser sends a UUID in `Idempotency-Key` on each chat submission. Reuse tha
 
 Run `npm run test:postgres` from the repository root with Python, the workspace dependencies and PostgreSQL 16 with pgvector. Set `PG_BIN` to the installation's binary directory when the local portable installation is absent. The script creates a fresh loopback cluster, generates a synthetic book, checks the integration suite and removes the temporary data. Reports are private.
 
+## Phase 9 production hardening
+
+The [guided portfolio](portfolio-deployment.md) targets less than US$1 in monthly AWS charges. The default Terraform profile checks the AWS Free account plan and starts closed. It uses an external Neon Free database with migration 015, a restricted SQL login, Cognito, SSM and a Lambda outside a customer VPC. Two predefined questions use the advisor queries without an AI provider. The full private advisor application retains chat, extraction and shared usage limits. Local tests exercise the guided workflow, independent pools, concurrent admissions, retries, incomplete turns, tenant isolation and an upgrade with existing data.
+
+Remaining work includes verifying the account plan and service quotas, hosted database provisioning and connectivity, live Cognito isolation checks, alarm verification and a rollback rehearsal. No AWS or Neon deployment has been verified. Keep the free-form agent private while the [Phase 8 validation failures](phase8-results.md) remain unresolved.
+
 ## Later work
 
 The baseline and human calibration are available. A future reviewer study should use the same fixed answers and known errors across reviewers. Preserve real failures separately from planted errors. Define hypotheses, power and paired analysis before running the study. Keep hosted observability, evaluation history UI, AWS rollout and the public demonstration separate from this measurement work.

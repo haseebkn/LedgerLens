@@ -1,13 +1,15 @@
 # AWS deployment configuration
 
-Terraform defines a private S3 frontend behind CloudFront and an SSE-capable Lambda Function URL for the Hono API. Cognito authenticates users. Lambda reads the Anthropic key and optional demo password from SSM Parameter Store on cold start. The GitHub Actions workflow builds a SHA-tagged Lambda bundle and updates the live alias. There is no public hosted demo.
+**Start with the [portfolio runbook](../../docs/portfolio-deployment.md).** Both Terraform roots default to `portfolio = true`. This configuration requires an active AWS Free account plan. CloudFront and public Lambda access are disabled until an explicit opening. No public deployment exists. Use separate state for the portfolio. An existing private installation must explicitly select `portfolio = false` in both roots to retain its configuration.
+
+Terraform defines a private S3 frontend behind CloudFront and a streaming Lambda Function URL for the Hono API. Cognito authenticates users. Lambda reads the database settings and demo password from SSM on cold start. Only private deployments can request the Anthropic key. The release workflow builds a SHA-tagged Lambda bundle and updates the live alias.
 
 | Component | Current behavior |
 |---|---|
 | CloudFront and S3 | CloudFront serves the React frontend and routes API requests to Lambda. The web bucket is private. CloudFront forwards a verification header to the API origin. |
 | Lambda and Cognito | Node.js 22 streams responses. The packaged synthetic DuckDB warehouse supports the personal-finance flow. The verifier uses the configured pool and client. |
-| Advisor Postgres | Local Compose provisions Postgres with pgvector. The AWS configuration does not provision an advisor database or connect it to Lambda. Plan the secret injection, network access, migrations, runtime roles and Cognito subject mapping before an advisor launch. |
-| Telemetry | JSON turn logs feed CloudWatch metrics for turn count, errors and estimated model cost. Configure `daily_agent_spend_alarm_usd`, `turn_error_rate_alarm_percent` and an optional `alarm_topic_arn`. Alarms notify operators. Usage counters are local to each Lambda instance. |
+| Advisor Postgres | Portfolio mode uses four SecureStrings. The [private advisor configuration](../../docs/deploy-checklist.md#hosted-advisor-configuration) uses five. Both require PostgreSQL, pgvector and migrations through 015. |
+| Telemetry | JSON turn logs feed CloudWatch metrics for turn count and errors. Only the private agent reports model spend. Portfolio billing notifications come from AWS Budgets. Advisor instances share quota reservations in PostgreSQL. |
 | Rollback | On a failed post-deploy smoke test, the workflow can restore the previous Lambda alias. The frontend requires an operator to restore its previous build and invalidate CloudFront. |
 
 ## Preparing the configuration

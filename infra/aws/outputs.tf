@@ -37,7 +37,7 @@ output "cognito_client_id" {
 }
 
 output "ssm_prefix" {
-  description = "SSM Parameter Store prefix for secret values (set anthropic-api-key and demo-password under this path)."
+  description = "SSM Parameter Store prefix. Portfolio mode needs the demo password and three database settings only."
   value       = "/${var.project_name}"
 }
 
