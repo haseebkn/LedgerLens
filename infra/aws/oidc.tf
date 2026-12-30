@@ -47,13 +47,23 @@ resource "aws_iam_role_policy" "github_deploy" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
-        Resource = ["${aws_s3_bucket.web.arn}/*", "${aws_s3_bucket.artifacts.arn}/*"]
+        Action   = ["freetier:GetAccountPlanState"]
+        Resource = "*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:GetObject"]
+        Resource = ["${aws_s3_bucket.web.arn}/index.html", "${aws_s3_bucket.web.arn}/releases/*", "${aws_s3_bucket.artifacts.arn}/releases/*"]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.web.arn}/index.html"
       },
       {
         Effect   = "Allow"
         Action   = ["s3:ListBucket"]
-        Resource = [aws_s3_bucket.web.arn, aws_s3_bucket.artifacts.arn]
+        Resource = aws_s3_bucket.web.arn
       },
       {
         Effect = "Allow"
@@ -61,16 +71,27 @@ resource "aws_iam_role_policy" "github_deploy" {
           "lambda:UpdateFunctionCode",
           "lambda:GetFunction",
           "lambda:GetFunctionConfiguration",
+          "lambda:GetFunctionConcurrency",
           "lambda:PublishVersion",
           "lambda:UpdateAlias",
           "lambda:GetAlias",
         ]
-        Resource = aws_lambda_function.agent.arn
+        Resource = [aws_lambda_function.agent.arn, aws_lambda_alias.live.arn]
       },
       {
         Effect   = "Allow"
-        Action   = ["cloudfront:CreateInvalidation"]
+        Action   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation", "cloudfront:GetDistribution"]
         Resource = aws_cloudfront_distribution.main.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["cloudwatch:DescribeAlarms"]
+        Resource = aws_cloudwatch_metric_alarm.agent_error_rate.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["budgets:ViewBudget"]
+        Resource = "arn:aws:budgets::${data.aws_caller_identity.current.account_id}:budget/${var.project_name}-portfolio"
       },
     ]
   })

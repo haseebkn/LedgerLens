@@ -20,6 +20,8 @@ describe("advisor reliability CLI, offline", () => {
     const development = planEvaluation(["--split", "development"]);
     expect(development.cases.slice(0, 32)).toEqual(original.cases);
     expect(development.cases).toHaveLength(45);
+  });
+  it.skipIf(process.env.LEDGERLENS_DEVELOPMENT_ONLY === "1")("plans the frozen set separately", () => {
     const heldout = planEvaluation(["--split", "heldout"]);
     expect(heldout.cases).toHaveLength(25);
     expect(heldout.repetitions).toBe(3);
@@ -105,4 +107,32 @@ it("saves an explicit incomplete summary on an early failed repetition",async()=
   expect(result).toMatchObject({complete:false,expected:3,recorded:1,overall:null});
   expect(JSON.parse(readFileSync(join(files("reliability"),"summary.json"),"utf8"))).toEqual(result);
   expect(execute).toHaveBeenCalledTimes(3);
+});
+
+it("stops a Phase 8 batch on an execution error without reporting a partial score", async () => {
+  const { plan, settings, files, execute, meter } = batch();
+  const result = await runBatch(plan, { ...settings, stopOnError: true }, async c =>
+    ({ ...await execute(c), errored: true, errorStage: "judge", errorMessage: "Private detail.", judgeSamples: [
+      { error: "Judge sample failed", attempts: 2, costUsd: 0.01, rejections: ["missing:unsupported_action markup:explanation", "stop:max_tokens"] },
+    ] }), meter);
+  expect(execute).toHaveBeenCalledOnce();
+  expect(result).toMatchObject({ complete: false, recorded: 0, overall: null });
+  // The stop can be diagnosed from the summary, without the private reply.
+  expect(result).toHaveProperty("stoppedAt", { repetition: 1, index: 1, stage: "judge",
+    judgeRejections: ["missing:unsupported_action markup:explanation", "stop:max_tokens"] });
+  expect(readFileSync(join(files("reliability"), "summary.json"), "utf8")).not.toContain("Private detail");
+  expect(readdirSync(join(files("private"), "checkpoints"))).toEqual(["1-1.json"]);
+  expect(readdirSync(files("reliability")).sort()).toEqual(["budget.json","summary.json"]);
+});
+
+it("saves a private checkpoint and incomplete summary on a Phase 8 meter stop", async () => {
+  const { plan, settings, files, execute, meter } = batch();
+  await expect(runBatch(plan, { ...settings, stopOnError: true }, execute, () => ({
+    ...meter(), stopped: meter().requests > 0, reason: "unconfirmed",
+  }))).rejects.toThrow("unconfirmed");
+  expect(execute).toHaveBeenCalledOnce();
+  const read = (file: string) => JSON.parse(readFileSync(join(files("reliability"), file), "utf8"));
+  expect(read("summary.json")).toMatchObject({ complete: false, recorded: 0, overall: null,
+    stoppedAt: { repetition: 1, index: 1, stage: "meter" }, budget: read("budget.json") });
+  expect(readdirSync(join(files("private"), "checkpoints"))).toEqual(["1-1.json"]);
 });

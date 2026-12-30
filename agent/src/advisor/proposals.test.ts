@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
 import type { Pool } from "pg";
-import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema } from "./proposals.js";
+import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema, mapProposalRow } from "./proposals.js";
 import * as queries from "./queries.js";
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
 
@@ -99,4 +99,72 @@ it("rejects unseen proposal sources before database access",async()=>{
     sources:["note_seen","note_unseen"],
   })).rejects.toThrow("visible in this conversation");
   expect(connect).not.toHaveBeenCalled();
+});
+
+describe("create_task saves only its title, priority and due date", () => {
+  const request = "Create a high-priority task for the Lee household to send their new address to Northstar Custody by 2026-12-18.";
+  const connect = vi.fn(async () => { throw new Error("database reached"); });
+  const task = makeAdvisorTools({pool:{connect} as unknown as Pool, tenant:{firmId:"firm",advisorId:"first"},
+    visibleSources:new Set(["note_seen"]), traceId:"task-details", model:"fake", request})[7];
+  const args = {client_id:"hh_1", priority:"high" as const, due_date:"2026-12-18", sources:["note_seen"],
+    title:"Send new address to Northstar Custody", summary:"Send the new address (40 Quidi Vidi Rd, St. John's, NL A1A 1C1) to Northstar Custody."};
+
+  it("refuses a proposal whose approval would lose a detail, before any database access", async () => {
+    connect.mockClear();
+    await expect(task.run(args)).rejects.toThrow("so the task would lose: 40 Quidi Vidi Rd. Call create_task again");
+    const {due_date: _, ...undated} = args;
+    await expect(task.run({...undated, title:args.title + ", 40 Quidi Vidi Rd", summary:args.summary.replace(".", " by 2026-12-18.")}))
+      .rejects.toThrow("would lose: 2026-12-18.");
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("continues once the title or due date holds every detail", async () => {
+    connect.mockClear();
+    await expect(task.run({...args, title:"Send new address, 40 Quidi Vidi Road, to Northstar Custody"})).rejects.toThrow("database reached");
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the model what approval keeps", () => {
+    const wire = task as unknown as {description:string; input_schema:{properties:Record<string,{description?:string}>}};
+    expect(wire.description).toContain("saves the title, priority and due date but not the summary");
+    expect(wire.input_schema.properties.title?.description).toContain("The complete task");
+    expect(wire.input_schema.properties.summary?.description).toContain("shown only on the approval card");
+  });
+});
+
+it("includes advisorId on mapped proposal receipts when present", () => {
+  const mapped = mapProposalRow({
+    proposal_id: "prop_abc",
+    advisor_id: "adv_marcus",
+    household_id: "hh_041",
+    household_name: "Victor Poirier",
+    kind: "create_task",
+    status: "pending",
+    summary: "Confirm agenda",
+    before_json: {},
+    after_json: { title: "Confirm agenda", priority: "medium" },
+    sources: ["hh_041"],
+    model: "claude-sonnet-5",
+    trace_id: "trace_1",
+    created_at: "2026-11-30T16:00:00.000Z",
+    decided_at: null,
+    decided_by: null,
+  });
+  expect(mapped.advisorId).toBe("adv_marcus");
+  const withoutOwner = mapProposalRow({
+    proposal_id: "prop_def",
+    household_id: "hh_041",
+    kind: "create_task",
+    status: "pending",
+    summary: "Confirm agenda",
+    before_json: {},
+    after_json: { title: "Confirm agenda", priority: "medium" },
+    sources: [],
+    model: "claude-sonnet-5",
+    trace_id: "trace_1",
+    created_at: "2026-11-30T16:00:00.000Z",
+    decided_at: null,
+    decided_by: null,
+  });
+  expect(withoutOwner).not.toHaveProperty("advisorId");
 });

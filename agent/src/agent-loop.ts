@@ -7,13 +7,14 @@ import { makeAdvisorTools } from "./tools/advisor-tools.js";
 import { SYSTEM_PROMPT } from "./lib/system-prompt.js";
 import { ReviewStream, TurnReviewTables } from "./lib/review-tables.js";
 import { ADVISOR_SYSTEM_PROMPT } from "./lib/advisor-prompt.js";
-import { buildRequestContext } from "./lib/request-context.js";
+import { buildRequestContext, localCalendarDate } from "./lib/request-context.js";
 import type { Pool } from "pg";
 import type { AdvisorSession } from "./advisor/tenant.js";
 import type { ProposalRecord } from "./advisor/proposals.js";
 import {
   extractRowIdsFromToolResult,
   stripUnsupportedCitations,
+  taskReceiptRowIds,
   validateCitations,
 } from "./lib/citations.js";
 import { addUsage, emptyUsage, type RawUsage } from "./lib/usage.js";
@@ -98,6 +99,7 @@ export async function* runAgentTurn(params: {
         tenant: params.advisorContext.tenant,
         traceId,
         model: toolModel,
+        request: params.userMessage,
         visibleSources: seenRowIds,
         onProposalCreated: (p) => {
           if (emittedProposalIds.has(p.proposalId)) return;
@@ -111,7 +113,8 @@ export async function* runAgentTurn(params: {
   let activeTools = toolsForModel(model);
   const schema = !signal.aborted && activeTools.some((tool) => tool.name === "query_warehouse")
     ? await warehouseSchema(params.advisorContext) : "";
-  const requestContext = buildRequestContext(params.now ?? new Date(), env.USER_TIME_ZONE);
+  const now = params.now ?? new Date();
+  const requestContext = buildRequestContext(now, env.USER_TIME_ZONE);
   const tenant = params.advisorContext?.tenant;
   const scope = tenant && JSON.stringify({ name: tenant.advisorName, id: tenant.advisorId });
   const makeRunner = (messages: BetaMessageParam[], maxIterations: number) => modelClient.beta.messages.toolRunner({
@@ -157,6 +160,7 @@ export async function* runAgentTurn(params: {
   let runner = makeRunner([...params.history, { role: "user", content: params.userMessage }], env.MAX_TOOL_ITERATIONS);
 
   let finalText = "";
+  let finalReply = "";
   const textSegments: string[] = [];
   let finalStopReason = "end_turn";
   let iterationCount = 0;
@@ -296,10 +300,13 @@ export async function* runAgentTurn(params: {
                 if (block.type !== "tool_result") continue;
                 const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content) ?? "";
                 if (!block.is_error) {
-                  for (const rowId of extractRowIdsFromToolResult(text)) seenRowIds.add(rowId);
-                  extractEvidence(text, evidence);
                   const call = toolUseBlocks.find(tool => tool.id === block.tool_use_id);
-                  if (call) tables?.observe(call.name,text);
+                  const ids = call?.name === "create_task"
+                    ? taskReceiptRowIds(text, tenant?.advisorId, pendingProposals)
+                    : extractRowIdsFromToolResult(text);
+                  for (const rowId of ids) seenRowIds.add(rowId);
+                  extractEvidence(text, evidence, call);
+                  if (call) tables?.observe(call.name,text,call.input);
                   if (call) params.onToolEvidence?.({ id: call.id, name: call.name, input: call.input, content: text });
                 }
                 if (block.is_error) {
@@ -343,8 +350,9 @@ export async function* runAgentTurn(params: {
           // segment, and a text_correction replaced the user's whole message
           // with just that segment, silently dropping earlier prose.
           const textBlocks = finalMessage.content.filter(isTextBlock);
+          finalReply = textBlocks.map(b => b.text).join("\n");
           if (textBlocks.length > 0) {
-            textSegments.push(textBlocks.map((b) => b.text).join("\n"));
+            textSegments.push(finalReply);
             finalText = textSegments.join("\n\n");
           }
 
@@ -435,7 +443,19 @@ export async function* runAgentTurn(params: {
   // answer containing control lines, even between two corrections.
   const validation = validateCitations(finalText, seenRowIds);
   params.onDraftCitations?.(validation.citedIds);
+  const asOf = localCalendarDate(now,env.USER_TIME_ZONE);
   let repaired = false;
+  // Only the final reply can use the last tool result. Keep earlier text and
+  // the original citation audit intact, including attempted fabrications.
+  const canRepair = validation.valid && finalReply.length > 0 && finalStopReason === "end_turn";
+  const prefix = finalText.slice(0, finalText.length - finalReply.length);
+  if (canRepair && tables) {
+    const corrected = tables.repairProfileCitations(finalReply);
+    if (corrected !== finalReply) {
+      finalText = prefix + corrected;
+      repaired = true;
+    }
+  }
   if (!validation.valid) {
     const spanId = randomUUID();
     const start = Date.now();
@@ -449,15 +469,26 @@ export async function* runAgentTurn(params: {
       durationMs: Date.now() - start, isError: !repaired };
   }
 
-  const expanded = tables?.expand(finalText, finalStopReason === "end_turn") ?? finalText;
+  let expanded = tables?.expand(finalText, finalStopReason === "end_turn", canRepair ? params.userMessage : "") ?? finalText;
   const rendered = expanded !== finalText;
+  // A repeated figure needs the resolved table or fact as its witness. If a
+  // directive changed the pre-tool text we cannot safely split off the reply.
+  if (canRepair && tables && !params.history.length && expanded.startsWith(prefix)) {
+    const reply = expanded.slice(prefix.length);
+    const corrected = tables.repairMissingCitations(reply, params.userMessage, asOf);
+    if (corrected !== reply) {
+      expanded = prefix + corrected;
+      repaired = true;
+    }
+  }
   if (rendered || repaired) {
     finalText = expanded;
     firstTokenMs ??= Date.now() - startedAt;
     yield {
       type: "text_correction", traceId, text: finalText,
       correctionType: repaired ? (rendered ? "repair_and_render" : "citation_repair") : "portfolio_render",
-      reason: repaired ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
+      reason: !validation.valid ? "Removed unsupported citation(s): " + validation.unsupportedIds.join(", ")
+        : repaired ? "Matched verified figures to their source records."
         : "Resolved the current portfolio evidence.",
     };
   }
@@ -474,7 +505,7 @@ export async function* runAgentTurn(params: {
   // Numeric grounding runs on the final (post-repair) text. Like citation
   // repair, it can only annotate what already streamed: the UI marks the
   // flagged figures "Unverified" rather than hiding them.
-  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage);
+  const financialClaims = verifyFinancialClaims(finalText, evidence, params.userMessage, asOf);
   params.onFinancialClaims?.(financialClaims);
   for (const warning of claimWarnings(financialClaims)) {
     yield { type: "citation_warning", traceId, ...warning };

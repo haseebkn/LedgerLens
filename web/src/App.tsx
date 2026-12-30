@@ -45,7 +45,21 @@ export default function App() {
       </button>
     </div>
   );
-  if (config.authRequired && !signedIn) return <SignIn demoAvailable={config.demoAvailable} />;
+  if (config.authRequired && !signedIn) return <SignIn demoAvailable={config.demoAvailable} portfolio={!!config.portfolioQuestions} />;
+  if (config.portfolioQuestions) return (
+    <ProposalDecisionsProvider>
+      <div className="app-shell">
+        <header className="app-header">
+          <div className="app-title">Ledger<span className="app-title-accent">Lens</span></div>
+          <span>Guided demo</span>
+          {config.authRequired && <button type="button" className="link-button" onClick={() => setSession(null)}>Sign out</button>}
+        </header>
+        <main className="app-main">
+          <div className="app-panel"><ChatView portfolioQuestions={config.portfolioQuestions} /></div>
+        </main>
+      </div>
+    </ProposalDecisionsProvider>
+  );
   return (
     <ProposalDecisionsProvider>
       <Workspace canSignOut={config.authRequired} advisorMode={config.advisorMode ?? false} />

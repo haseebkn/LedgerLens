@@ -4,8 +4,7 @@ import { createHash, createHmac } from "node:crypto";
  * Zero-dependency AWS SSM Parameter Store (Standard SecureString) loader for
  * AWS Lambda cold starts. Standard parameters are Always Free on AWS (unlike
  * Secrets Manager's per-secret monthly fee), and fetching them at cold start
- * keeps ANTHROPIC_API_KEY and DEMO_PASSWORD out of Terraform state and Lambda
- * environment variables.
+ * keeps secret values out of Terraform state and Lambda configuration.
  */
 
 export interface AwsCredentials {
@@ -17,6 +16,7 @@ export interface AwsCredentials {
 export interface SsmFetchOptions {
   region: string;
   names: string[];
+  requireSecure?: boolean;
   credentials: AwsCredentials;
   now?: Date;
   fetchImpl?: typeof fetch;
@@ -102,19 +102,20 @@ export async function fetchSsmParameters(options: SsmFetchOptions): Promise<Map<
   });
 
   const json = (await response.json().catch(() => null)) as {
-    Parameters?: { Name?: string; Value?: string }[];
+    Parameters?: { Name?: string; Value?: string; Type?: string }[];
     InvalidParameters?: string[];
-    message?: string;
-    __type?: string;
   } | null;
 
   if (!response.ok || !json) {
-    throw new Error(`SSM GetParameters failed (${response.status} ${json?.__type ?? json?.message ?? "unknown"})`);
+    throw new Error("SSM GetParameters failed (HTTP " + response.status + ")");
   }
 
   const values = new Map<string, string>();
   for (const param of json.Parameters ?? []) {
-    if (param.Name && typeof param.Value === "string") {
+    if (param.Name && options.names.includes(param.Name) && typeof param.Value === "string") {
+      if (options.requireSecure && param.Type !== "SecureString") {
+        throw new Error("Expected a SecureString for " + param.Name);
+      }
       values.set(param.Name, param.Value);
     }
   }
@@ -122,8 +123,13 @@ export async function fetchSsmParameters(options: SsmFetchOptions): Promise<Map<
 }
 
 const SECRET_SPECS: readonly { suffix: string; envKey: string; required: (env: NodeJS.ProcessEnv) => boolean }[] = [
-  { suffix: "anthropic-api-key", envKey: "ANTHROPIC_API_KEY", required: () => true },
+  { suffix: "anthropic-api-key", envKey: "ANTHROPIC_API_KEY", required: e => e.PORTFOLIO_DEMO !== "true" },
   { suffix: "demo-password", envKey: "DEMO_PASSWORD", required: (e) => Boolean(e.DEMO_USERNAME) },
+];
+
+const PRIVATE_ROLE_SPECS = [
+  { suffix: "db-app-role", envKey: "DB_APP_ROLE" },
+  { suffix: "db-ro-role", envKey: "DB_RO_ROLE" },
 ];
 
 /**
@@ -138,10 +144,19 @@ export async function hydrateEnvFromSsm(options?: {
 }): Promise<void> {
   const targetEnv = options?.targetEnv ?? process.env;
   const rawPrefix = targetEnv.SSM_PREFIX?.trim();
+  const hosted = targetEnv.HOSTED_ADVISOR === "true";
+  if (targetEnv.PORTFOLIO_DEMO === "true" && !hosted) throw new Error("Portfolio Lambda requires HOSTED_ADVISOR");
+  if (hosted && !rawPrefix) throw new Error("HOSTED_ADVISOR requires SSM_PREFIX");
   if (!rawPrefix) return;
 
   const prefix = rawPrefix.replace(/\/+$/, "");
-  const needed = SECRET_SPECS.filter((spec) => !targetEnv[spec.envKey] && spec.required(targetEnv));
+  // Always load hosted database settings as a set. A stale shell override
+  // must never select a different database or a more privileged role.
+  const needed = [
+    ...SECRET_SPECS.filter((spec) => !targetEnv[spec.envKey] && spec.required(targetEnv)),
+    ...(hosted ? [{ suffix: "database-url", envKey: "DATABASE_URL" }] : []),
+    ...(hosted && targetEnv.PORTFOLIO_DEMO !== "true" ? PRIVATE_ROLE_SPECS : []),
+  ];
   if (needed.length === 0) return;
 
   const region = targetEnv.AWS_REGION ?? targetEnv.AWS_DEFAULT_REGION;
@@ -155,6 +170,7 @@ export async function hydrateEnvFromSsm(options?: {
   const fetched = await fetchSsmParameters({
     region,
     names,
+    requireSecure: hosted,
     credentials: {
       accessKeyId,
       secretAccessKey,
@@ -168,10 +184,8 @@ export async function hydrateEnvFromSsm(options?: {
   for (const spec of needed) {
     const fullName = `${prefix}/${spec.suffix}`;
     const value = fetched.get(fullName);
-    if (!value) {
+    if (!value?.trim()) {
       missing.push(fullName);
-    } else {
-      targetEnv[spec.envKey] = value;
     }
   }
 
@@ -180,4 +194,5 @@ export async function hydrateEnvFromSsm(options?: {
       `Missing SSM parameter(s): ${missing.join(", ")}. Set them with: aws ssm put-parameter --name <name> --type SecureString --value <value> --overwrite`,
     );
   }
+  for (const spec of needed) targetEnv[spec.envKey] = fetched.get(prefix + "/" + spec.suffix)!;
 }

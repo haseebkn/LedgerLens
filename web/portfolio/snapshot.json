@@ -1,0 +1,186 @@
+{
+  "asOf": "2026-11-30",
+  "lookup": {
+    "question": "Which clients hold MSFT?",
+    "id": "computed_clients_644f54846680fa41",
+    "rows": [
+      {
+        "name": "Emma & Owen Okafor",
+        "value": 73897.5,
+        "shares": 167,
+        "assets": 569399.79
+      },
+      {
+        "name": "Caleb & Benjamin Nakamura",
+        "value": 91597.5,
+        "shares": 207,
+        "assets": 492293.97
+      },
+      {
+        "name": "Lucas Campbell",
+        "value": 41152.5,
+        "shares": 93,
+        "assets": 479910.51
+      },
+      {
+        "name": "Julian Gagnon",
+        "value": 76995,
+        "shares": 174,
+        "assets": 465229.69
+      },
+      {
+        "name": "Priya Nair",
+        "value": 110625,
+        "shares": 250,
+        "assets": 457821
+      },
+      {
+        "name": "David & Lin Chen",
+        "value": 72570,
+        "shares": 164,
+        "assets": 437076.43
+      },
+      {
+        "name": "Ethan Bergeron",
+        "value": 36727.5,
+        "shares": 83,
+        "assets": 418030.42
+      },
+      {
+        "name": "Leo & Colin Reyes",
+        "value": 67702.5,
+        "shares": 153,
+        "assets": 402897.97
+      },
+      {
+        "name": "Henry Power",
+        "value": 38940,
+        "shares": 88,
+        "assets": 359861.02
+      },
+      {
+        "name": "Sam Olsen",
+        "value": 31417.5,
+        "shares": 71,
+        "assets": 359073.42
+      },
+      {
+        "name": "Daniel & Elena Vance",
+        "value": 47790,
+        "shares": 108,
+        "assets": 354888.14
+      },
+      {
+        "name": "Claire & Martin Brooks",
+        "value": 53985,
+        "shares": 122,
+        "assets": 350207.21
+      }
+    ]
+  },
+  "review": {
+    "question": "Prepare a portfolio review for Priya Nair.",
+    "id": "computed_review_bbc631581a830f1d",
+    "name": "Priya Nair",
+    "assets": 457821,
+    "accounts": [
+      {
+        "type": "RRSP",
+        "custodian": "Harbour Clearing",
+        "value": 232244,
+        "cash": 18400
+      },
+      {
+        "type": "TFSA",
+        "custodian": "Northstar Custody",
+        "value": 118590,
+        "cash": 9600
+      },
+      {
+        "type": "Taxable",
+        "custodian": "Northstar Custody",
+        "value": 106987,
+        "cash": 22000
+      }
+    ],
+    "allocation": [
+      {
+        "group": "equity",
+        "value": 264611,
+        "actual": 57.8,
+        "target": 60,
+        "drift": -2.2
+      },
+      {
+        "group": "fixed_income",
+        "value": 131168,
+        "actual": 28.65,
+        "target": 30,
+        "drift": -1.35
+      },
+      {
+        "group": "cash",
+        "value": 62042,
+        "actual": 13.55,
+        "target": 10,
+        "drift": 3.55
+      }
+    ],
+    "rows": [
+      {
+        "symbol": "VTI",
+        "group": "equity",
+        "shares": 410,
+        "value": 121114,
+        "basis": 106580.32,
+        "weight": 26.45,
+        "gain": 14533.68
+      },
+      {
+        "symbol": "MSFT",
+        "group": "equity",
+        "shares": 250,
+        "value": 110625,
+        "basis": 97350,
+        "weight": 24.16,
+        "gain": 13275
+      },
+      {
+        "symbol": "BND",
+        "group": "fixed_income",
+        "shares": 1350,
+        "value": 99360,
+        "basis": 87436.8,
+        "weight": 21.7,
+        "gain": 11923.2
+      },
+      {
+        "symbol": "AAPL",
+        "group": "equity",
+        "shares": 140,
+        "value": 32872,
+        "basis": 28927.36,
+        "weight": 7.18,
+        "gain": 3944.64
+      },
+      {
+        "symbol": "AGG",
+        "group": "fixed_income",
+        "shares": 320,
+        "value": 31808,
+        "basis": 27991.04,
+        "weight": 6.95,
+        "gain": 3816.96
+      },
+      {
+        "symbol": "SGOV",
+        "group": "cash",
+        "shares": 120,
+        "value": 12042,
+        "basis": 10596.96,
+        "weight": 2.63,
+        "gain": 1445.04
+      }
+    ]
+  }
+}

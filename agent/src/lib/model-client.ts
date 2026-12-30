@@ -2,7 +2,12 @@ import Anthropic from "@anthropic-ai/sdk";
 import { env } from "../config.js";
 
 export const modelClient = new Anthropic({
-  apiKey: env.ANTHROPIC_API_KEY,
+  // The guided portfolio has no credentials. Deny network access even if
+  // a future caller accidentally enters an SDK path in this mode.
+  apiKey: env.PORTFOLIO_DEMO ? "disabled" : env.ANTHROPIC_API_KEY,
+  ...(env.PORTFOLIO_DEMO ? {
+    fetch: async () => { throw new Error("Model calls are disabled in portfolio mode"); },
+  } : {}),
   baseURL: env.ANTHROPIC_BASE_URL,
   timeout: env.ANTHROPIC_TIMEOUT_MS,
   maxRetries: env.ANTHROPIC_MAX_RETRIES,

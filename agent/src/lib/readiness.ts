@@ -1,6 +1,7 @@
 import { env } from "../config.js";
 import type { Pool } from "pg";
 import { queryRows } from "./duckdb.js";
+import { checkPortfolioDatabase } from "../db/portfolio-readiness.js";
 
 /**
  * Deep readiness: can this task actually answer a question? Used by the
@@ -54,13 +55,16 @@ export async function checkRetrieval(fetchImpl: typeof fetch = fetch): Promise<C
   }
 }
 
-export async function checkReadiness(advisorPool?: Pool): Promise<Readiness> {
+export async function checkReadiness(advisorPool?: Pool, guidedLogin = false): Promise<Readiness> {
   if (advisorPool) {
     try {
-      const result = await withTimeout(advisorPool.query<{ warehouse: boolean; retrieval: boolean }>(`
+      const result = await withTimeout(guidedLogin ? checkPortfolioDatabase(advisorPool) :
+        advisorPool.query<{ warehouse: boolean; retrieval: boolean }>(`
         SELECT to_regclass('v_positions') IS NOT NULL
           AND to_regclass('threads') IS NOT NULL
           AND to_regclass('advisor_computed_results') IS NOT NULL
+          AND to_regclass('advisor_model_usage') IS NOT NULL
+          AND EXISTS (SELECT 1 FROM model_usage_global WHERE singleton)
           AND EXISTS (SELECT 1 FROM firms JOIN advisors USING (firm_id))
           AND to_regclass('proposals') IS NOT NULL AS warehouse,
           EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector') AS retrieval`), TIMEOUT_MS);

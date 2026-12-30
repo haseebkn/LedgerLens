@@ -2,7 +2,7 @@
 # private S3 bucket and a DynamoDB lock table. This small stack keeps its
 # own (local) state; it holds no secrets.
 #
-#   cd infra/aws/bootstrap && terraform init && terraform apply
+#   Follow ../README.md to check the account and review the bootstrap plan.
 #
 # Then copy ../backend.hcl.example to ../backend.hcl with the outputs.
 
@@ -10,6 +10,10 @@ terraform {
   required_version = ">= 1.7"
 
   required_providers {
+    external = {
+      source  = "hashicorp/external"
+      version = "~> 2.3"
+    }
     aws = {
       source  = "hashicorp/aws"
       version = "~> 5.0"
@@ -26,6 +30,12 @@ variable "aws_region" {
   default = "us-east-1"
 }
 
+variable "portfolio" {
+  description = "Check the account before creating portfolio state resources."
+  type        = bool
+  default     = true
+}
+
 variable "project_name" {
   type    = string
   default = "financial-context"
@@ -33,8 +43,15 @@ variable "project_name" {
 
 data "aws_caller_identity" "current" {}
 
+data "external" "account_plan" {
+  count   = var.portfolio ? 1 : 0
+  program = ["node", "${path.module}/../check-account.mjs", "--bootstrap"]
+  query   = { account = data.aws_caller_identity.current.account_id }
+}
+
 resource "aws_s3_bucket" "state" {
-  bucket = "${var.project_name}-tfstate-${data.aws_caller_identity.current.account_id}"
+  depends_on = [data.external.account_plan]
+  bucket     = "${var.project_name}-tfstate-${data.aws_caller_identity.current.account_id}"
 
   lifecycle {
     prevent_destroy = true
@@ -68,6 +85,7 @@ resource "aws_s3_bucket_public_access_block" "state" {
 }
 
 resource "aws_dynamodb_table" "lock" {
+  depends_on   = [data.external.account_plan]
   name         = "${var.project_name}-tflock"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "LockID"

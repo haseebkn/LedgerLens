@@ -54,7 +54,7 @@ describe("checkNumericGrounding", () => {
     const question = "Check for two accounts with CAD 500.";
     expect(checkNumericGrounding("I searched for 2 accounts and CAD 500.", new Map(), question)).toEqual([]);
     expect(checkNumericGrounding("I searched for 2 households and USD 500.", new Map(), question))
-      .toMatchObject([{ figure: "USD 500" }, { figure: "2 households" }]);
+      .toMatchObject([{ figure: "2 households" }, { figure: "USD 500" }]);
   });
 
   it("passes figures that appear in the cited evidence", () => {
@@ -179,7 +179,7 @@ describe("advisor counts", () => {
   });
 
   it("never lets a list length support a dollar amount", () => {
-    expect(checkNumericGrounding("The Nairs hold $3 [hh_nair].", profile())).toMatchObject([{ figure: "$3", reason: "not_in_source" }]);
+    expect(checkNumericGrounding("The Nairs hold $3 [hh_nair].", profile())).toMatchObject([{ figure: "$3", reason: "unconfirmed_context" }]);
   });
 });
 
@@ -194,7 +194,7 @@ describe("grounding with units and record types", () => {
   it("uses the matching list or count and never considers dollars a count", () => {
     expect(checkNumericGrounding("2 accounts and 3 members [hh_sample].", mixed)).toEqual([]);
     for (const figure of ["3 accounts", "2 members", "45 accounts", "1 account"]) {
-      expect(checkNumericGrounding(figure + " [hh_sample].", mixed)).toMatchObject([{ figure, reason: "not_in_source" }]);
+      expect(checkNumericGrounding(figure + " [hh_sample].", mixed)).toMatchObject([{ figure, reason: ["45 accounts", "1 account"].includes(figure) ? "not_in_source" : "unconfirmed_context" }]);
     }
   });
 
@@ -211,7 +211,7 @@ describe("grounding with units and record types", () => {
     const e = extractEvidence(JSON.stringify({ result_id: "computed_lookup", rows: [{ account_count: "4" }] }));
     expect(checkNumericGrounding("4 accounts [computed_lookup].", e)).toEqual([]);
     for (const figure of ["4 households", "$4"]) {
-      expect(checkNumericGrounding(figure + " [computed_lookup].", e)).toMatchObject([{ figure, reason: "not_in_source" }]);
+      expect(checkNumericGrounding(figure + " [computed_lookup].", e)).toMatchObject([{ figure, reason: "unconfirmed_context" }]);
     }
   });
 
@@ -231,7 +231,7 @@ describe("grounding with units and record types", () => {
       expect(checkNumericGrounding("The figure was " + amount + " [note_fixture].", e)).toEqual([]);
     }
     for (const figure of ["$2,026", "$2", "$3", "$25", "$17", "$60", "$9,182", "USD 25", "17 CAD"]) {
-      expect(checkNumericGrounding("The figure was " + figure + " [note_fixture].", e)).toMatchObject([{ figure, reason: "not_in_source" }]);
+      expect(checkNumericGrounding("The figure was " + figure + " [note_fixture].", e)).toMatchObject([{ figure, reason: ["$17", "$60", "17 CAD"].includes(figure) ? "unconfirmed_context" : "not_in_source" }]);
     }
   });
 
@@ -293,9 +293,9 @@ describe("count phrases from PR #30 review", () => {
   it("uses the SQL tool's count_unit for bare COUNT(*) aliases", () => {
     const evidence = extractEvidence(JSON.stringify({ result_id: "computed_pgquery_n", rows: [{ n: 36 }], count_unit: "household" }));
     expect(checkNumericGrounding("You have 36 households [computed_pgquery_n].", evidence)).toEqual([]);
-    expect(checkNumericGrounding("You have 36 accounts [computed_pgquery_n].", evidence)).toMatchObject([{ reason: "not_in_source" }]);
+    expect(checkNumericGrounding("You have 36 accounts [computed_pgquery_n].", evidence)).toMatchObject([{ reason: "unconfirmed_context" }]);
     const unlabelled = extractEvidence(JSON.stringify({ result_id: "computed_pgquery_u", rows: [{ n: 36 }] }));
-    expect(checkNumericGrounding("You have 36 households [computed_pgquery_u].", unlabelled)).toMatchObject([{ reason: "not_in_source" }]);
+    expect(checkNumericGrounding("You have 36 households [computed_pgquery_u].", unlabelled)).toMatchObject([{ reason: "unconfirmed_context" }]);
   });
 
   it("matches client counts to household claims and back", () => {
@@ -327,7 +327,7 @@ describe("claims from the first live advisor evaluation", () => {
     expect(checkNumericGrounding(table + "\n\n" + source + "\n\n" + list + "\n" + source, review)).toEqual([]);
     expect(checkNumericGrounding(table.replace("$205,499.70", "$205,499.71") + "\n" + source, review))
       .toMatchObject([{ figure: "$205,499.71", reason: "not_in_source" }]);
-    expect(checkNumericGrounding("- $32.98 in cash\n" + source, review)).toMatchObject([{ reason: "not_in_source" }]);
+    expect(checkNumericGrounding("- $32.98 in cash\n" + source, review)).toMatchObject([{ reason: "unconfirmed_context" }]);
   });
   it("keeps explicit row sources and never carries a block source across prose", () => {
     expect(checkNumericGrounding("| $278,735 [acct_missing] |\n" + source, review)).toMatchObject([{ citedIds: ["acct_missing"] }]);
@@ -340,7 +340,8 @@ describe("claims from the first live advisor evaluation", () => {
   });
   it("preserves the magnitude of shorthand money in task evidence and answer text", () => {
     const e = extractEvidence(JSON.stringify({row_id:"task_chen_tuition", title:"Draft Maya's 2027 university tuition drawdown schedule ($28k/yr)"}));
-    expect(checkNumericGrounding("Tuition was $28,000 [task_chen_tuition].", e)).toEqual([]);
-    expect(checkNumericGrounding("Tuition was $28 [task_chen_tuition].", e)).toHaveLength(1);
+    expect(checkNumericGrounding("Tuition was $28,000 [task_chen_tuition].", e)).toHaveLength(1);
+    expect(checkNumericGrounding("Tuition was $28,000 a year [task_chen_tuition].", e)).toEqual([]);
+    expect(checkNumericGrounding("Tuition was $28 a year [task_chen_tuition].", e)).toHaveLength(1);
   });
 });

@@ -17,12 +17,16 @@ import {
   type ProposalRecord,
 } from "../advisor/proposals.js";
 import { ALLOWED_ADVISOR_VIEWS } from "../advisor/sql-guard-pg.js";
+import { detailsMissingFromTitle } from "../advisor/task-details.js";
+import { NO_HOUSEHOLD_MATCH, NO_NOTE_MATCH } from "../lib/citations.js";
 
 export interface AdvisorToolContext {
   pool: Pool;
   tenant: TenantContext;
   traceId: string;
   model: string;
+  /** The advisor's current message. */
+  request?: string;
   visibleSources?: ReadonlySet<string>;
   onProposalCreated?: (proposal: ProposalRecord) => void;
 }
@@ -65,7 +69,7 @@ const findClientsTool = advisorTool({
       lastReviewBefore: args.last_review_before,
       name: args.name,
     });
-    return JSON.stringify(result, null, 2);
+    return JSON.stringify(result);
   },
 });
 
@@ -73,7 +77,9 @@ const getClientProfileTool = advisorTool({
   name: "get_client_profile",
   description:
     "Returns a household's full profile: CRM details (address, risk profile, targets, review dates), members, " +
-    "accounts across custodians, recent meeting notes, and open tasks.",
+    "accounts across custodians, recent meeting notes, and open tasks. " +
+    "Cite each account's figures with its own accounts[].row_id in brackets. Reserve the top-level row_id for household facts. " +
+    "Verify any contribution or withdrawal amount mentioned in recent_meetings with get_client_activity before quoting it, or omit the amount.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID (e.g. 'hh_priya_nair') or client name (e.g. 'Priya Nair')."),
@@ -82,8 +88,8 @@ const getClientProfileTool = advisorTool({
   async run(args) {
     try {
       const profile = await getClientProfile(this.pool, this.tenant, args.client_id);
-      if (!profile) return `No client household matching "${args.client_id}" was found in your book.`;
-      return JSON.stringify(profile, null, 2);
+      if (!profile) return NO_HOUSEHOLD_MATCH;
+      return JSON.stringify(profile);
     } catch (error) {
       if (!(error instanceof AmbiguousHousehold)) throw error;
       return JSON.stringify({
@@ -112,8 +118,8 @@ const getClientActivityTool = advisorTool({
       start: args.start,
       end: args.end,
     });
-    if (!activity) return `No client household matching "${args.client_id}" was found in your book.`;
-    return JSON.stringify(activity, null, 2);
+    if (!activity) return NO_HOUSEHOLD_MATCH;
+    return JSON.stringify(activity);
   },
 });
 
@@ -121,7 +127,11 @@ const searchNotesTool = advisorTool({
   name: "search_notes",
   description:
     "Hybrid semantic (pgvector) + full-text search across meeting transcripts and client emails in the advisor's book. " +
-    "Use for questions like 'What did the Chens say about their daughter's tuition?'.",
+    "Use for questions like 'What did the Chens say about their daughter's tuition?'. " +
+    "Copy the citation field from each relevant hit. There is no search-wide result ID. " +
+    "Results are ranked and limited. If none are relevant, state that this search found no match and omit unrelated hits. " +
+    "Use this for anything a client said about a subject or event, with client_id when the client is named. " +
+    "Only a request to read a household's notes in general, with no subject, needs get_client_profile instead.",
   inputSchema: z
     .object({
       query: z.string().trim().min(1).max(400).describe("Natural-language search query."),
@@ -138,12 +148,13 @@ const searchNotesTool = advisorTool({
       limit: args.limit,
     });
     if (hits.length === 0) {
-      return `No meeting notes or emails matching "${args.query}" were found in your book.`;
+      return NO_NOTE_MATCH;
     }
     return JSON.stringify(
       hits.map((h) => ({
         row_id: h.docId,
         doc_id: h.docId,
+        citation: /^(?:note|email)_[\w-]+$/.test(h.docId) ? `[${h.docId}]` : undefined,
         kind: h.kind,
         household_id: h.householdId,
         household_name: h.householdName,
@@ -152,8 +163,6 @@ const searchNotesTool = advisorTool({
         snippet: h.snippet,
         score: Math.round(h.rrfScore * 10000) / 10000,
       })),
-      null,
-      2,
     );
   },
 });
@@ -161,8 +170,10 @@ const searchNotesTool = advisorTool({
 const preparePortfolioReviewTool = advisorTool({
   name: "prepare_portfolio_review",
   description:
-    "Computes deterministic portfolio-review metrics for a household: total AUM across custodians, actual vs. target " +
-    "allocation and drift, weighted YTD return, top holdings with unrealized gains, 12-month cash flows, recent notes, and open tasks.",
+    "Use first to compare or reconcile one household's current active accounts, including individual market values " +
+    "and cash balances. Returns account IDs, types, custodians, valuation dates, total AUM (cash already included), actual vs. target " +
+    "allocation and drift, weighted YTD return, top holdings with unrealized gains, 12-month cash flows, recent notes, and open tasks. " +
+    "Verify any contribution or withdrawal amount mentioned in recent_meetings with get_client_activity before quoting it, or omit the amount.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
@@ -170,8 +181,8 @@ const preparePortfolioReviewTool = advisorTool({
     .strict(),
   async run(args) {
     const review = await preparePortfolioReview(this.pool, this.tenant, args.client_id);
-    if (!review) return `No client household matching "${args.client_id}" was found in your book.`;
-    return JSON.stringify(review, null, 2);
+    if (!review) return NO_HOUSEHOLD_MATCH;
+    return JSON.stringify(review);
   },
 });
 
@@ -185,7 +196,7 @@ const proposeCrmUpdateTool = advisorTool({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
       summary: z.string().trim().min(1).max(300).describe("Short explanation of the proposed CRM update."),
       changes: CrmUpdateFieldsSchema.describe("CRM fields and new values to propose."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs (e.g. ['note_priya_move'])."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['note_priya_move', 'hh_priya_nair']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {
@@ -202,7 +213,7 @@ const proposeCrmUpdateTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
@@ -217,7 +228,7 @@ const draftFollowUpTool = advisorTool({
       recipient: z.string().trim().email().describe("Client email address."),
       subject: z.string().trim().min(1).max(200).describe("Email subject line."),
       body: z.string().trim().min(1).max(4000).describe("Email body text."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {
@@ -234,27 +245,34 @@ const draftFollowUpTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
 const createTaskTool = advisorTool({
   name: "create_task",
   description:
-    "Creates a PENDING proposal to add a follow-up task for a client household. Nothing is created until the advisor approves.",
+    "Creates a PENDING proposal to add a follow-up task for a client household. Nothing is created until the advisor approves. " +
+    "Approval saves the title, priority and due date but not the summary, so the title must hold every specific the advisor gave.",
   inputSchema: z
     .object({
       client_id: z.string().trim().min(1).max(120).describe("Household ID or client name."),
-      summary: z.string().trim().min(1).max(300).describe("Short description of the proposed task."),
-      title: z.string().trim().min(1).max(300).describe("Task title."),
+      summary: z.string().trim().min(1).max(300).describe("Why the task is proposed, shown only on the approval card."),
+      title: z.string().trim().min(1).max(300).describe(
+        "The complete task, including each address, amount, ticker, custodian and person requested by the advisor. Omit portfolio figures unless the advisor requested them in the task."),
       priority: z.enum(["low", "medium", "high"]).default("medium"),
       due_date: z.string().regex(DATE_RE, "must be YYYY-MM-DD").optional().describe("Optional due date (YYYY-MM-DD)."),
-      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting citation IDs."),
+      sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
   async run(args) {
     if (args.sources.some(id => !this.visibleSources?.has(id))) {
       throw new Error("Proposal sources must be visible in this conversation.");
+    }
+    const lost = detailsMissingFromTitle(args, this.request);
+    if (lost.length) {
+      throw new Error("No proposal was created. Approval saves the title, priority and due date but not the summary, " +
+        "so the task would lose: " + lost.join(", ") + ". Call create_task again with these in the title or due_date.");
     }
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
@@ -266,7 +284,7 @@ const createTaskTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
@@ -274,7 +292,15 @@ const queryAdvisorWarehouseTool = advisorTool({
   name: "query_warehouse",
   description:
     "Runs a read-only Postgres SELECT query against allowlisted advisor views under Row-Level Security and a 5-second timeout. " +
-    `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. Prefer the structured advisor tools first. ` +
+    "Use only for questions outside the structured tools, such as historical position comparisons. " +
+    "For current account values in one household use prepare_portfolio_review. " +
+    `Available views: ${[...ALLOWED_ADVISOR_VIEWS].join(", ")}. ` +
+    "In v_accounts, market_value is the whole account and already includes cash_balance and positions. Never add them together. " +
+    "AUM is SUM(market_value) over accounts with status = 'active'. If cash is asked for, add a separate SUM(cash_balance) column. " +
+    "For the household count and AUM of the whole book select (SELECT COUNT(*) FROM v_households) AS household_count and " +
+    "(SELECT SUM(market_value) FROM v_accounts WHERE status = 'active') AS total_aum. " +
+    "For AUM by custodian select custodian, COUNT(*) AS account_count and SUM(market_value) AS total_aum " +
+    "from active accounts grouped by custodian. " +
     "Name count columns after what they count (household_count, account_count) so cited counts can be verified.",
   inputSchema: z
     .object({
@@ -283,7 +309,7 @@ const queryAdvisorWarehouseTool = advisorTool({
     .strict(),
   async run(args) {
     const result = await queryAdvisorWarehouse(this.pool, this.tenant, args.sql);
-    return JSON.stringify(result, null, 2);
+    return JSON.stringify(result);
   },
 });
 

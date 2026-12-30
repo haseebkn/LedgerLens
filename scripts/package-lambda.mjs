@@ -31,6 +31,10 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const profile = args.profile ?? "personal";
+if (!["personal", "portfolio"].includes(profile)) throw new Error("Unknown Lambda deployment profile");
+const portfolio = profile === "portfolio";
+if (portfolio && args.warehouse) throw new Error("A portfolio build cannot include a personal warehouse");
 const repoRoot = resolve(import.meta.dirname, "..");
 const warehousePath = resolve(args.warehouse ?? join(repoRoot, "financial_engine.db"));
 const nodeModulesPath = resolve(args["node-modules"] ?? join(repoRoot, "node_modules"));
@@ -44,7 +48,7 @@ const reportsSrc = join(agentDir, "evals", "reports");
 for (const [label, path] of [
   ["agent dist (run npm run build -w agent first)", distDir],
   ["agent package.json", pkgJson],
-  ["warehouse database", warehousePath],
+  ...(!portfolio ? [["warehouse database", warehousePath]] : []),
   ["node_modules", nodeModulesPath],
 ]) {
   if (!existsSync(path)) {
@@ -59,11 +63,11 @@ mkdirSync(join(outDir, "evals", "reports"), { recursive: true });
 
 cpSync(pkgJson, join(outDir, "package.json"));
 cpSync(distDir, join(outDir, "dist"), { recursive: true });
-cpSync(warehousePath, join(outDir, "data", "financial_engine.db"));
+if (!portfolio) cpSync(warehousePath, join(outDir, "data", "financial_engine.db"));
 cpSync(nodeModulesPath, join(outDir, "node_modules"), { recursive: true });
 
 // Copy only top-level public eval report files; exclude private/ and partial/.
-if (existsSync(reportsSrc)) {
+if (!portfolio && existsSync(reportsSrc)) {
   for (const entry of readdirSync(reportsSrc, { withFileTypes: true })) {
     if (entry.isFile() && (entry.name.endsWith(".json") || entry.name.endsWith(".md"))) {
       cpSync(join(reportsSrc, entry.name), join(outDir, "evals", "reports", entry.name));
@@ -73,7 +77,7 @@ if (existsSync(reportsSrc)) {
 
 for (const required of [
   join(outDir, "dist", "lambda.js"),
-  join(outDir, "data", "financial_engine.db"),
+  portfolio ? join(outDir, "dist", "advisor", "portfolio.js") : join(outDir, "data", "financial_engine.db"),
   join(outDir, "node_modules", "@duckdb", "node-api"),
 ]) {
   if (!existsSync(required)) {
@@ -82,5 +86,5 @@ for (const required of [
   }
 }
 
-const dbMb = (statSync(join(outDir, "data", "financial_engine.db")).size / (1024 * 1024)).toFixed(2);
+const dbMb = portfolio ? "0" : (statSync(join(outDir, "data", "financial_engine.db")).size / (1024 * 1024)).toFixed(2);
 console.log(`Staged Lambda bundle at ${outDir} (warehouse ${dbMb} MiB)`);

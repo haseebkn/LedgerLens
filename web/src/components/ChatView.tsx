@@ -16,12 +16,13 @@ const ADVISOR_SUGGESTIONS = [
   "What did Priya discuss in her recent meetings?",
 ];
 
-export function ChatView({ threadId, initialMessages, onCompleted }: {
+export function ChatView({ threadId, initialMessages, onCompleted, portfolioQuestions }: {
+  portfolioQuestions?: string[];
   threadId?: string;
   initialMessages?: ChatMessage[];
   onCompleted?: () => void;
 } = {}) {
-  const stream = useMemo(() => chatStream(threadId), [threadId]);
+  const stream = useMemo(() => chatStream(threadId, !!portfolioQuestions), [threadId, portfolioQuestions]);
   const { messages, isStreaming, send, stop, updateProposal } = useAgentChat(stream, initialMessages, onCompleted);
   const [input, setInput] = useState("");
   const composer = useRef<HTMLInputElement>(null);
@@ -50,7 +51,8 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
     <SourceDrawerProvider>
     <div className="chat-view">
       <div className="chat-scroll" role="log" aria-label="Conversation" aria-live="polite" aria-busy={isStreaming}>
-        {messages.length === 0 && (
+        {portfolioQuestions && <p className="muted">Synthetic advisor records · Predefined queries · No live AI</p>}
+        {messages.length === 0 && !portfolioQuestions && (
           <div className="chat-empty">
             <p>{threadId ? "Ask about client activity, holdings, or portfolio reviews." : "Ask about your transactions, calendar events, or account balance."}</p>
             <div className="suggestion-row">
@@ -68,7 +70,14 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
         <div ref={bottomRef} />
       </div>
 
-      <form
+      {portfolioQuestions ? (
+        <div className="chat-input-row suggestion-row">
+          {portfolioQuestions.map(question => (
+            <button key={question} className="suggestion-chip" disabled={isStreaming}
+              onClick={() => submit(question)}>{question}</button>
+          ))}
+        </div>
+      ) : <form
         className="chat-input-row"
         onSubmit={(e) => {
           e.preventDefault();
@@ -90,7 +99,7 @@ export function ChatView({ threadId, initialMessages, onCompleted }: {
         ) : (
           <button type="submit" className="chat-send" disabled={!input.trim()}>Send</button>
         )}
-      </form>
+      </form>}
     </div>
     </SourceDrawerProvider>
   );

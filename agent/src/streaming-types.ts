@@ -74,6 +74,7 @@ export interface CitationEvent extends TraceMeta {
 
 export interface ProposalPayload {
   proposalId: string;
+  advisorId?: string;
   householdId: string;
   householdName: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";
@@ -103,9 +104,9 @@ export interface ProposalCreatedEvent extends TraceMeta {
 export interface CitationWarningEvent extends TraceMeta {
   type: "citation_warning";
   figure: string;
-  kind: "amount" | "count" | "percentage" | "percentage_point";
+  kind: "amount" | "count" | "percentage" | "percentage_point" | "score";
   sentence: string;
-  reason: "uncited" | "not_in_source";
+  reason: "uncited" | "not_in_source" | "unconfirmed_context";
   citedIds: string[];
 }
 

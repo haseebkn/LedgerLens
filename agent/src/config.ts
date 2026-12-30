@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { hasModelPricing } from "./lib/usage.js";
+import { verifiedDatabaseUrl, portfolioDatabaseUrl } from "./db/connection-url.js";
 
 /**
  * Fail-fast environment schema. The process refuses to boot rather than
@@ -9,7 +10,8 @@ import { hasModelPricing } from "./lib/usage.js";
 const EnvSchema = z.object({
   HOST: z.string().min(1).default("127.0.0.1"),
   PORT: z.coerce.number().int().positive().max(65535).default(8787),
-  ANTHROPIC_API_KEY: z.string().min(1, "ANTHROPIC_API_KEY is required to run the agent loop"),
+  PORTFOLIO_DEMO: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  ANTHROPIC_API_KEY: z.string().optional(),
   AGENT_MODEL: z.string().refine(hasModelPricing, "AGENT_MODEL has no token pricing configured").default("claude-sonnet-5"),
   AGENT_FALLBACK_MODEL: z.string().default("claude-haiku-5-5")
     .refine((value) => value === "" || hasModelPricing(value), "AGENT_FALLBACK_MODEL has no token pricing configured")
@@ -45,6 +47,9 @@ const EnvSchema = z.object({
   // When set, /api/chat runs the advisor toolset under Postgres RLS and
   // exposes /api/proposals and /api/audit-log.
   DATABASE_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(1).optional()),
+  HOSTED_ADVISOR: z.enum(["true", "false"]).default("false").transform(value => value === "true"),
+  DB_APP_ROLE: z.string().optional(),
+  DB_RO_ROLE: z.string().optional(),
   DEFAULT_ADVISOR_ID: z.string().min(1).default("adv_sarah"),
 
   // Retrieval backend: "http" calls the Python ChromaDB/sentence-transformers
@@ -80,6 +85,35 @@ const EnvSchema = z.object({
   USER_TOKENS_PER_DAY: z.coerce.number().int().positive().default(300_000),
   GLOBAL_TOKENS_PER_DAY: z.coerce.number().int().positive().default(3_000_000),
 }).superRefine((value, ctx) => {
+  if (value.PORTFOLIO_DEMO) {
+    if (!value.DATABASE_URL || value.RETRIEVAL_MODE !== "local" ||
+        value.ANTHROPIC_API_KEY || value.ANTHROPIC_BASE_URL) {
+      ctx.addIssue({ code: "custom", path: ["PORTFOLIO_DEMO"], message: "Use a synthetic advisor database, local retrieval and no model credentials or endpoint" });
+    }
+    if (value.HOSTED_ADVISOR) {
+      if (!portfolioDatabaseUrl(value.DATABASE_URL) || !value.ORIGIN_VERIFY_SECRET || !value.DEMO_USERNAME) {
+        ctx.addIssue({ code: "custom", path: ["PORTFOLIO_DEMO"], message: "Use a direct Neon runtime login, protected origin and Cognito demo account" });
+      }
+    } else if (value.HOST !== "127.0.0.1") {
+      ctx.addIssue({ code: "custom", path: ["PORTFOLIO_DEMO"], message: "Local portfolio runs require loopback" });
+    }
+  } else if (!value.ANTHROPIC_API_KEY) {
+    ctx.addIssue({ code: "custom", path: ["ANTHROPIC_API_KEY"], message: "Required to run the agent loop" });
+  }
+  if (value.HOSTED_ADVISOR) {
+    if (value.AUTH_MODE !== "cognito") {
+      ctx.addIssue({ code: "custom", path: ["AUTH_MODE"], message: "Hosted advisor mode requires Cognito" });
+    }
+    if (!value.DATABASE_URL || !verifiedDatabaseUrl(value.DATABASE_URL)) {
+      ctx.addIssue({ code: "custom", path: ["DATABASE_URL"], message: "Expected a Postgres URL with sslmode=verify-full" });
+    }
+    // The guided login has direct grants and never switches into a private role.
+    if (value.PORTFOLIO_DEMO && (value.DB_APP_ROLE || value.DB_RO_ROLE)) {
+      ctx.addIssue({ code: "custom", path: ["DB_APP_ROLE", "DB_RO_ROLE"], message: "Remove role overrides for the guided login" });
+    } else if (!value.PORTFOLIO_DEMO && (value.DB_APP_ROLE !== "ledgerlens_app" || value.DB_RO_ROLE !== "ledgerlens_ro")) {
+      ctx.addIssue({ code: "custom", path: ["DB_APP_ROLE", "DB_RO_ROLE"], message: "Expected the advisor application and read-only roles" });
+    }
+  }
   if (value.RETRIEVAL_MODE === "http" && !value.RETRIEVAL_SERVICE_TOKEN) {
     ctx.addIssue({
       code: "custom",

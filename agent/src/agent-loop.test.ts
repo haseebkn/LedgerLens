@@ -27,6 +27,8 @@ function makeStream(options: {
   texts?: string[];
   tool?: boolean;
   review?: boolean;
+  toolName?: string;
+  toolInput?: Record<string, unknown>;
   usage?: Record<string, number>;
   waitAfterText?: Promise<void>;
 } = {}) {
@@ -34,7 +36,7 @@ function makeStream(options: {
   const message = {
     content: [
       ...texts.map((text) => ({ type: "text", text })),
-      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.review ? "prepare_portfolio_review" : "query_warehouse", input: {} }] : []),
+      ...(options.tool ? [{ type: "tool_use", id: "tc1", name: options.toolName ?? (options.review ? "prepare_portfolio_review" : "query_warehouse"), input: options.toolInput ?? {} }] : []),
     ],
     stop_reason: options.tool ? "tool_use" : "end_turn",
     usage: options.usage ?? { input_tokens: 100, output_tokens: 20 },
@@ -86,6 +88,8 @@ beforeEach(() => {
 describe("agent loop with deterministic SDK streams", () => {
   it.each([
     ["No results [hh_unknown, note_unknown].", 2, 0, false],
+    ["No matching notes [computed_search_unknown].", 1, 0, false],
+    ["No matching household [hh_unavailable].", 1, 0, false],
     ["[hh_unknown]", 1, 1, false],
     ["No results [1].", 0, 0, true],
   ] as const)("scores original and corrected citations through the full loop for %s", async (answer, attempted, final, pass) => {
@@ -121,6 +125,62 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(second.system[1].text).toContain('{"name":"Advisor Two","id":"adv_two"}');
     expect(second.system[1]).not.toHaveProperty("cache_control");
     expect(second.messages.at(-1)).toEqual({ role: "user", content: correction });
+  });
+
+  it("checks a proposed task against the advisor's own message", async () => {
+    configureRunner([makeStream({ texts: ["Pending."] })]);
+    const connect = vi.fn(async () => { throw new Error("database reached"); });
+    for await (const _event of runAgentTurn({
+      history: [], userMessage: "Add a task for the Lee household to move $25,000 into the RRSP.",
+      advisorContext: { pool: { connect } as unknown as Pool, tenant: { firmId: "firm", advisorId: "adv_one", advisorName: "One" } },
+    })) { /* consume the stream */ }
+    const tools = toolRunner.mock.calls[0]![0].tools as { name: string; parse(input: unknown): unknown; run(input: unknown): Promise<string> }[];
+    const task = tools.find(tool => tool.name === "create_task")!;
+    connect.mockClear();
+    const run = (title: string) => task.run(task.parse(
+      { client_id: "hh_lee", title, summary: "Move $25,000 into the RRSP. It holds $90,000 today." }));
+    await expect(run("Fund the RRSP")).rejects.toThrow("would lose: $25,000.");
+    expect(connect).not.toHaveBeenCalled();
+    await expect(run("Move $25k into the RRSP")).rejects.toThrow("database reached");
+  });
+
+  it("keeps the resolved task household citation without authorizing financial claims or other IDs", async () => {
+    const { runEvalCase } = await import("../evals/runner.js");
+    const proposals = await import("./advisor/proposals.js");
+    const tenant = { firmId: "firm", advisorId: "adv_one", advisorName: "One" };
+    const input = { client_id: "Lee Family", title: "Review annual budget", summary: "Discuss budget of $800." };
+    const created = vi.spyOn(proposals, "createProposal").mockResolvedValue({
+      proposalId: "prop_task", advisorId: tenant.advisorId, householdId: "hh_lee", householdName: "Lee Family",
+      kind: "create_task", status: "pending", summary: input.summary, before: {}, after: { title: input.title },
+      sources: [], model: "offline", traceId: "t", createdAt: "2026-11-30", decidedAt: null, decidedBy: null,
+    });
+    try {
+      for (const extra of ["", " Budget is $800 [hh_lee]. See [hh_wrong]."]) {
+        const answer = "A task proposal [prop_task] for the Lee family [hh_lee] awaits your approval.";
+        const run = configureRunner([makeStream({ tool: true, toolName: "create_task", toolInput: input }),
+          makeStream({ texts: [answer + extra] })]);
+        run.mockImplementation(async () => {
+          const tools = toolRunner.mock.calls.at(-1)![0].tools as { name: string; parse(x: unknown): unknown; run(x: unknown): Promise<string> }[];
+          const task = tools.find(t => t.name === "create_task")!;
+          return { content: [{ type: "tool_result", tool_use_id: "tc1", content: await task.run(task.parse(input)) }] };
+        });
+        const result = await runEvalCase({ id: "task", category: "proposal_governance", advisor_id: tenant.advisorId,
+          question: "Propose a task to review the Lee family budget.", rubric: "Pending task.",
+          expected_tools: ["create_task"], expected_row_ids: [] }, {
+          agentTurn: params => runAgentTurn({ ...params, advisorContext: { pool: {} as Pool, tenant } }),
+          judge: async () => ({ meanScore: 5, spread: 0, citationsValid: true, explanation: "offline stub" }),
+        });
+        expect(result.errored).toBe(false);
+        expect(result.answerText).toContain(answer);
+        const invalid = extra ? ["hh_wrong"] : [];
+        expect(result.citationAudit).toEqual([{ turn: 1, raw: ["prop_task", "hh_lee", ...invalid],
+          attempted: invalid, removed: invalid, delivered: ["prop_task", "hh_lee"], unresolved: [] }]);
+        expect(result.citationsValid).toBe(!extra);
+        expect(result.citationWarningCount).toBe(extra ? 1 : 0);
+      }
+    } finally {
+      created.mockRestore();
+    }
   });
 
   it("keeps the cited row and summary from oversized evidence without treating a sample as a whole list", async () => {
@@ -272,6 +332,28 @@ describe("agent loop with deterministic SDK streams", () => {
     expect(types.lastIndexOf("citation_warning")).toBeLessThan(types.indexOf("done"));
   });
 
+  it.each([
+    "This search returned no matching meeting notes or emails.",
+    JSON.stringify([{row_id:"note_a",household_id:"hh_a",household_name:"Ari Park",snippet:"Annual review scheduled."},
+      {row_id:"email_b",household_id:"hh_b",household_name:"Bea Lane",snippet:"Address change."}]),
+  ])("passes the scoped no-match guidance to the advisor and leaves a concise answer intact", async (content)=>{
+    const answer="I found no matching notes or emails in your book for this search.";
+    configureRunner([
+      makeStream({tool:true,toolName:"search_notes",toolInput:{query:"commercial property sale"}}),
+      makeStream({texts:[answer]}),
+    ],content);
+    const events:AgentStreamEvent[]=[];
+    for await (const event of runAgentTurn({
+      history:[],userMessage:"Search my notes for a commercial property sale or $50,000 proceeds.",
+      advisorContext:{pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_one",advisorName:"One"}},
+    })) events.push(event);
+    const prompt=toolRunner.mock.calls[0]![0].system[0].text;
+    expect(prompt).toContain(answer);
+    expect(prompt).toContain("Omit unrelated clients, snippets, citations and the requested amount");
+    expect(events.filter(e=>e.type==="text_delta").map(e=>e.text).join("")).toBe(answer);
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
+
   it("streams a warning only for the new financial claim when repeating an advisor's search term", async () => {
     configureRunner([makeStream({ texts: [
       "No mention of a Halifax commercial property sale or $420,000 proceeds anywhere in your notes. The account holds $420,000.",
@@ -388,6 +470,53 @@ it("delivers current review tables through the advisor stream before final citat
   expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(0);
   expect(events.at(-1)?.type).toBe("done");
 });
+it("streams the missing household total as a verified part of a full review",async()=>{
+  const example=reviewExample();
+  const {result_id:original,...payload}=JSON.parse(example.content);
+  payload.household_name="Ari Park";
+  payload.accounts[0].as_of_date="2026-11-30";
+  const id=createResultId("review",payload);
+  const line=example.line.replace(original,id);
+  configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[line]})],
+    JSON.stringify({result_id:id,...payload}));
+  const events:AgentStreamEvent[]=[];
+  let claims:FinancialClaim[]=[];
+  const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+  for await (const e of runAgentTurn({history:[],advisorContext,
+    userMessage:"Prepare a portfolio review for Ari Park and compare the allocation against the target.",
+    onFinancialClaims:value=>{claims=value;}})) events.push(e);
+  const correction=events.find(e=>e.type==="text_correction");
+  expect(correction?.correctionType).toBe("portfolio_render");
+  expect(correction?.text).toContain("Total household AUM is $1,000.00 ["+id+"].\n\n| Asset class");
+  expect(claims.filter(c=>c.field==="total_aum")).toMatchObject([{status:"verified",method:"sum",sourceIds:[id]}]);
+  expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+});
+it.each([
+  ["market_difference.acct_left.acct_right","Market value difference (acct_left minus acct_right) is $500.00"],
+  ["cash.breakdown","Total cash balance is $150.00"],
+  ["aum.breakdown","Total active AUM is $1000.00"],
+])("delivers the %s directive with all three citations and no warnings",async(field,summary)=>{
+  const payload = JSON.parse(reviewExample().content);
+  delete payload.result_id;
+  payload.accounts = [
+    {row_id:"acct_left",account_id:"acct_left",account_type:"RRSP",as_of_date:"2026-10-21",market_value:750,cash_balance:100},
+    {row_id:"acct_right",account_id:"acct_right",account_type:"Taxable",as_of_date:"2026-10-21",market_value:250,cash_balance:50},
+  ];
+  const result_id = createResultId("review",payload);
+  const directive = "Portfolio fact "+field+" for hh_sierra ["+result_id+"]";
+  configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[directive]})],
+    JSON.stringify({result_id,...payload}));
+  const events:AgentStreamEvent[]=[];
+  const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+  for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Compare the accounts."})) events.push(e);
+  const request = toolRunner.mock.calls[0]![0];
+  expect(request.system[0].text).toContain(field.startsWith("market_difference") ? "market_difference.acct_A.acct_B" : field);
+  expect(request.tools.find((t:{name:string})=>t.name==="query_warehouse").description).toContain("prepare_portfolio_review");
+  expect(events.reduce(advanceThreadAnswer,"")).toContain(summary+" ["+result_id+"].");
+  expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(["acct_left","acct_right",result_id]);
+  expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  expect(events.at(-1)).toMatchObject({type:"done",repaired:false});
+});
 it("blocks historical, wrong-owner, mixed, modified and repeated directives",()=>{
   const a=reviewExample(),b=reviewExample("hh_delta");
   const state=new TurnReviewTables();
@@ -445,6 +574,113 @@ import { advanceThreadAnswer, threadDisplayEvents } from "./lib/thread-evidence.
 
 describe("offline portfolio rendering through the stream and saved thread", () => {
   const {line,content,id}=reviewExample();
+  it.each(["complete", "max_tokens", "history", "fabricated", "name collision"])("audits the original match count and its delivered citations (%s)", async mode => {
+    const query = "Jordan Lane";
+    const opening = 'I found two households matching "Jordan Lane".';
+    const reply = makeStream({texts:[opening + (mode === "fabricated" ? "\n[hh_invented]" : "")]});
+    if (mode === "max_tokens") (await reply.finalMessage()).stop_reason = "max_tokens";
+    const ids = ["hh_lane_family", "hh_lane_trust"];
+    // "Jordan Lane Family" normalizes to the search name itself. The checker
+    // then scopes the claim to one owner and cannot confirm the full count.
+    const family = mode === "name collision" ? " Family" : " Family Office";
+    configureRunner([makeStream({tool:true, toolName:"get_client_profile", toolInput:{client_id:query}}), reply],
+      JSON.stringify({status:"ambiguous", household_count:2, households:ids.map((id, i) =>
+        ({row_id:id, household_id:id, name:query + (i ? " Trust" : family)}))}));
+    const events: AgentStreamEvent[] = [], draft: string[] = [];
+    const advisorContext = {pool:{} as Pool, tenant:{firmId:"firm", advisorId:"adv_sarah", advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({
+      history:mode === "history" ? [{role:"user", content:"Earlier lookup"}] : [],
+      advisorContext, userMessage:"Look up Jordan Lane.", onDraftCitations:ids=>draft.push(...ids),
+    })) events.push(e);
+    const complete = mode === "complete";
+    expect(draft).toEqual(mode === "fabricated" ? ["hh_invented"] : []);
+    expect(events.reduce(advanceThreadAnswer, "").trim()).toBe(complete ?
+      'I found two households matching "Jordan Lane" [hh_lane_family] [hh_lane_trust].' : opening);
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(complete ? ids : []);
+    expect(events.filter(e=>e.type==="citation_warning")).toHaveLength(complete ? 0 : 1);
+    expect(events.at(-1)).toMatchObject({type:"done", repaired:complete || mode === "fabricated"});
+  });
+
+  it("checks repeated figures against a rendered directive and delivers one combined correction", async () => {
+    const data = JSON.parse(content);
+    delete data.result_id;
+    data.household_name = "Sierra";
+    data.accounts[0].as_of_date = "2026-10-31";
+    const source = createResultId("review", data);
+    const grid = [
+      "| Asset | Actual | Target | Drift |", "|---|---|---|---|",
+      "| Cash | 20% | 10% | 10 pp |", "| Equity | 50% | 55% | -5 pp |", "| Fixed income | 30% | 35% | -5 pp |",
+    ].join("\n");
+    const weight = "KLM concentration (shown at 50% of total AUM in the holdings table above).";
+    const answer = "## Sierra — Portfolio Review\n\n" + line.replace(id, source) + "\n\nAllocation:\n\n" + grid + "\n\n" + weight;
+    configureRunner([makeStream({tool:true, review:true, texts:["Checking."]}), makeStream({texts:[answer]})],
+      JSON.stringify({result_id:source, ...data}));
+    const events: AgentStreamEvent[] = [], draft: string[] = [];
+    let claims: FinancialClaim[] = [];
+    const advisorContext = {pool:{} as Pool, tenant:{firmId:"firm", advisorId:"adv_sarah", advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({
+      history:[], advisorContext, userMessage:"Review Sierra's portfolio.",
+      onDraftCitations:ids=>draft.push(...ids), onFinancialClaims:value=>{claims=value;},
+    })) events.push(e);
+    expect(draft).toEqual([source]);
+    expect(events.filter(e=>e.type==="text_correction").map(e=>e.correctionType)).toEqual(["repair_and_render"]);
+    const delivered = events.reduce(advanceThreadAnswer, "");
+    expect(delivered).toContain("Checking.\n\n## Sierra");
+    expect(delivered).not.toContain("Portfolio tables for");
+    expect(delivered).toContain("| Cash | 20% | 10% | 10 pp | [" + source + "] |");
+    expect(delivered).toContain("holdings table above [" + source + "]).");
+    expect(claims).toHaveLength(25);
+    expect(claims.at(-1)).toMatchObject({ field:"holdings.0.weight_pct", sourceIds:[source] });
+    expect(claims.every(c=>c.status==="verified" && c.sourceIds[0]===source)).toBe(true);
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+    expect(events.at(-1)).toMatchObject({type:"done", repaired:true});
+  });
+  it.each(["end_turn","max_tokens"])("only cites complete household policy summaries on a finished turn (%s)",async stop=>{
+    const summary="Balanced risk profile, target allocation 50% equity / 35% fixed income / 15% cash.";
+    const answer=makeStream({texts:[summary]});
+    (await answer.finalMessage()).stop_reason=stop;
+    const profile={row_id:"hh_park", household_name:"Ari Park",
+      household:{household_id:"hh_park",risk_profile:"balanced",custodians:["West"],
+        target_equity_pct:50,target_fixed_income_pct:35,target_cash_pct:15},
+      accounts:[{row_id:"acct_w",account_id:"acct_w",custodian:"West",status:"active"}]};
+    configureRunner([makeStream({tool:true,toolName:"get_client_profile",
+      toolInput:{client_id:"Ari Park"},texts:["Checking."]}),answer],JSON.stringify(profile));
+    const events:AgentStreamEvent[]=[], draft:string[]=[];
+    let claims:FinancialClaim[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Show Ari Park's allocation.",
+      onDraftCitations:ids=>draft.push(...ids),onFinancialClaims:value=>{claims=value;}})) events.push(e);
+    const finished=stop==="end_turn";
+    expect(draft).toEqual([]);
+    expect(events.reduce(advanceThreadAnswer,"")).toBe("Checking.\n\n"+
+      (finished ? summary.slice(0,-1)+" [hh_park]." : summary));
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual(finished ? ["hh_park"] : []);
+    expect(claims).toHaveLength(3);
+    expect(claims.every(c=>finished ? c.status==="verified" && c.sourceIds[0]==="hh_park" : c.reason==="uncited")).toBe(true);
+    expect(events.at(-1)).toMatchObject({type:"done",repaired:finished});
+  });
+  it.each(["end_turn","max_tokens"])("keeps the original account citation audit on %s", async stop=>{
+    const bullet = "- RRSP acct_north — North Clearing (NC-134), market value $900, cash $80, YTD return 4.25%, as of 2026-11-30 [hh_park]";
+    const reply = makeStream({texts:[bullet]});
+    (await reply.finalMessage()).stop_reason=stop;
+    const profile={row_id:"hh_park",household:{household_id:"hh_park",total_aum:900},
+      accounts:[{row_id:"acct_north",account_id:"acct_north",status:"active",account_type:"RRSP",
+        custodian:"North Clearing",account_number:"NC-134",market_value:900,cash_balance:80,
+        ytd_return_pct:4.25,as_of_date:"2026-11-30"}]};
+    configureRunner([makeStream({tool:true,toolName:"get_client_profile",texts:["Checking."]}),reply],JSON.stringify(profile));
+    const events:AgentStreamEvent[]=[], draft:string[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await (const e of runAgentTurn({history:[],advisorContext,userMessage:"Confirm the profile.",
+      onDraftCitations:ids=>draft.push(...ids)})) events.push(e);
+    const complete=stop==="end_turn";
+    const source=complete ? "acct_north" : "hh_park";
+    expect(draft).toEqual(["hh_park"]);
+    expect(events.reduce(advanceThreadAnswer,"")).toBe("Checking.\n\n"+bullet.replace("hh_park",source));
+    expect(events.filter(e=>e.type==="citation").map(e=>e.rowId)).toEqual([source]);
+    expect(events.filter(e=>e.type==="text_correction").map(e=>e.correctionType)).toEqual(complete ? ["citation_repair"] : []);
+    expect(events.at(-1)).toMatchObject({type:"done",repaired:complete});
+    if (complete) expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
   async function deliver(text:string, stop="end_turn") {
     const cap=stop==="max_iterations_reached" || stop==="task_budget_reached";
     if (stop==="max_iterations_reached") testEnv.MAX_TOOL_ITERATIONS=2;
@@ -492,10 +728,38 @@ describe("offline portfolio rendering through the stream and saved thread", () =
     expect((await deliver(line+".  \t")).answer).toContain("| KLM |");
     const missing=await deliver("Missing fact activity  ");
     expect(missing.answer).toContain("Check the transaction ledger");
+    // Text copied after the control line must not turn it into a generic notice.
+    expect((await deliver("Missing fact activity (note-only contribution)")).answer).toBe(missing.answer);
     expect(missing.trace).toMatchObject({citations_valid:true,repaired:false});
     const ordinary="The portfolio is ready.\nPortfolio facts are listed here.\nPortfolio tables are ready.\nMissing fact about dividends.\nPortfolio tables unavailable. Request a fresh review for a single household.";
     expect((await deliver(ordinary)).answer).toEqual(ordinary);
   });
+  it("keeps a retracted account split out of the streaming preview and validates the final two counts",async()=>{
+    const {result_id:original,...payload}=JSON.parse(reviewExample().content);
+    payload.household_name="Ari Park";
+    payload.custodians=["Lake Trust","Bay Clearing"];
+    payload.accounts=payload.custodians.concat("Bay Clearing").map((custodian:string,i:number)=>({
+      custodian,account_id:"acct_"+i,market_value:[300,300,400][i],as_of_date:"2026-11-30",
+    }));
+    const source=createResultId("review",payload);
+    const wrong="The household holds two active accounts with Lake Trust and one with Bay Clearing ["+source+"]";
+    const revision=wrong+" — wait, correcting: one account with Lake Trust and two with Bay Clearing ["+source+"].";
+    const answer=reviewExample().line.replace(original,source)+"\n\n"+revision+"\nThe household has a meeting.";
+    const preview=new ReviewStream();
+    const visible=[...answer].map(c=>preview.push(c)).join("")+preview.finishLine();
+    expect(visible.trim()).toBe("The household has a meeting.");
+    configureRunner([makeStream({tool:true,review:true}),makeStream({texts:[answer]})],JSON.stringify({result_id:source,...payload}));
+    const events:AgentStreamEvent[]=[];
+    const advisorContext={pool:{} as Pool,tenant:{firmId:"firm",advisorId:"adv_sarah",advisorName:"Sarah"}};
+    for await(const event of runAgentTurn({history:[],advisorContext,userMessage:"Prepare a portfolio review for Ari Park."})) events.push(event);
+    expect(events.flatMap(e=>e.type==="text_delta"?[e.text]:[]).join("")).not.toContain(wrong);
+    const final=events.find(e=>e.type==="text_correction");
+    expect(final?.text).toContain("one active account with Lake Trust ["+source+"].");
+    expect(final?.text).toContain("two active accounts with Bay Clearing ["+source+"].");
+    expect(final?.text).not.toContain("correcting:");
+    expect(events.some(e=>e.type==="citation_warning")).toBe(false);
+  });
+
   it("withholds directives even when split across SDK chunks",()=>{
     const stream=new ReviewStream();
     const chunks="Hello.\n  - "+line+"\r\nMissing fact activity \nPortfolio fact cash.value for hh_sierra ["+id+"]\nEnd.";

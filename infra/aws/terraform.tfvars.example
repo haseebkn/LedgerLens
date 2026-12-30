@@ -1,16 +1,21 @@
 aws_region   = "us-east-1"
-project_name = "financial-context"
-environment  = "prod"
+project_name = "ledgerlens-portfolio"
+environment  = "portfolio"
 
-# Optional custom domain. Leave empty to use CloudFront's built-in free
-# https://<id>.cloudfront.net URL (no domain purchase or ACM cert needed).
+# Pass TF_VAR_budget_email separately. The AWS CLI must see the same active
+# Free account plan as Terraform. Keep traffic off until release checks pass.
+portfolio      = true
+portfolio_open = false
+
+# Keep empty for the built-in CloudFront URL in portfolio mode.
 domain_name     = ""
 route53_zone_id = ""
 
-# Optional: set to your GitHub repo to auto-create the least-privilege OIDC
-# deploy role for .github/workflows/deploy.yml.
+# Verify the repository before enabling the deploy role. Set
+# create_github_oidc_provider only if there is no provider in the account.
 github_repo                 = "haseebkn/LedgerLens"
 create_github_oidc_provider = false
 
-# No secrets here: store ANTHROPIC_API_KEY and DEMO_PASSWORD in SSM Parameter
-# Store (Always Free Standard SecureStrings) via AWS CLI after `terraform apply`.
+# Portfolio mode already enables the hosted database and disables paid AI.
+# This separate flag is for the private Claude-backed configuration.
+hosted_advisor = false

@@ -14,6 +14,25 @@ import { activeAccounts, recalculatePortfolio, currencyOf } from "./portfolio-ar
 const READ_TOOLS = new Set(["find_clients", "get_client_profile", "get_client_activity",
   "prepare_portfolio_review", "search_notes", "query_warehouse"]);
 
+// Save a minimal receipt from successful server-owned write results. This
+// lets later turns cite a proposal without replaying the write, retaining
+// draft text, or treating a past pending state as its current status.
+const WRITE_KINDS = new Map([
+  ["propose_crm_update", "crm_update"], ["create_task", "create_task"], ["draft_follow_up", "draft_follow_up"],
+]);
+
+function creationReceipt(result: SavedToolResult): SavedToolResult | undefined {
+  const kind = WRITE_KINDS.get(result.name);
+  if (!kind) return;
+  try {
+    const {proposal_id, status, proposal} = JSON.parse(result.content);
+    if (typeof proposal_id !== "string" || !/^prop_[\w-]+$/.test(proposal_id) ||
+        proposal?.proposalId !== proposal_id || proposal.kind !== kind ||
+        status !== "pending" || proposal.status !== status) return;
+    return {...result, input:{}, content:JSON.stringify({proposal_id, status_at_creation:status,kind})};
+  } catch { return; }
+}
+
 const MAX_SAVED_CHARS = 24_000;
 const MAX_BUFFERED_CHARS = 512_000;
 
@@ -93,7 +112,11 @@ export function collectThreadEvidence() {
   let buffered = 0;
   return {
     add(result: SavedToolResult) {
-      if (!READ_TOOLS.has(result.name)) return;
+      if (!READ_TOOLS.has(result.name)) {
+        const receipt = creationReceipt(result);
+        if (!receipt) return;
+        result = receipt;
+      }
       const available = MAX_BUFFERED_CHARS - buffered;
       const saved = JSON.stringify(result).length <= available ? result : projectResult(result, new Set(), Math.min(MAX_SAVED_CHARS, available));
       if (!saved) return;

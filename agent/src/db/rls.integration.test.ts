@@ -6,6 +6,8 @@ import { resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activityMonth, recalculatePortfolio } from "../lib/portfolio-arithmetic.js";
 import { extractEvidence, verifyFinancialClaims } from "../lib/grounding.js";
+import { renderProfileSummary, TurnReviewTables } from "../lib/review-tables.js";
+import { canonicalWarehouseRows } from "../lib/warehouse-evidence.js";
 import type { Pool } from "pg";
 import { toolSignal } from "../lib/tool-signal.js";
 import { closePool, createPool, type TenantContext, withTenantContext } from "./client.js";
@@ -32,8 +34,10 @@ import {
   ProposalNotFoundError,
 } from "../advisor/proposals.js";
 import { ingestDocument, type IngestDocumentResult } from "../advisor/ingest.js";
+import { makeAdvisorTools } from "../tools/advisor-tools.js";
 import { createApp } from "../index.js";
 import { UsageLimiter } from "../lib/usage-limits.js";
+import { PostgresUsageLimiter } from "./usage-limiter.js";
 import { getAdvisorMetrics, getAdvisorTrace, recordAgentTurn } from "./agent-turns.js";
 import { buildTraceRecord } from "../lib/trace-accumulator.js";
 import {
@@ -74,6 +78,176 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   afterAll(async () => {
     if (pool) await closePool(pool);
   });
+
+  describe("shared advisor usage", () => {
+    it("runs the guided portfolio with real cited queries and denies private advisor routes", async () => {
+      const app = createApp({ portfolio: true, authMode: "none", advisorPool: first,
+        limiter: quota(first, {turnsPerHour: 2}) });
+      const config = await (await app.request("/api/auth/config")).json() as { portfolioQuestions: string[] };
+      expect(config.portfolioQuestions).toEqual(["Which clients hold MSFT?", "Prepare a portfolio review for Priya Nair."]);
+      const post = (body: object) => app.request("/api/chat", { method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+        body: JSON.stringify(body) });
+      for (const path of ["/api/threads", "/api/traces/example", "/api/proposals", "/api/metrics",
+        "/api/rows/hh_priya_nair", "/api/audit-log", "/api/ingest", "/api/proposals/p1/approve"]) {
+        const method = path.endsWith("ingest") || path.endsWith("approve") ? "POST" : "GET";
+        expect((await app.request(path, { method })).status).toBe(403);
+      }
+      expect((await post({ message: "Please create a task" })).status).toBe(400);
+      expect((await post({ message: config.portfolioQuestions[0], thread_id: randomUUID() })).status).toBe(400);
+      for (const [index, message] of config.portfolioQuestions.entries()) {
+        const response = await post({ message });
+        expect(response.status).toBe(200);
+        const frames = (await response.text()).split("\n").filter(s => s.startsWith("data:"))
+          .map(s => JSON.parse(s.slice(5)));
+        expect(frames.at(-1)).toMatchObject({ type: "done", iterations: 0, usage: { estimatedCostUsd: 0 } });
+        const citation = frames.find(f => f.type === "citation");
+        const text = frames.filter(f => f.type === "text_delta").map(f => f.text).join("");
+        expect(text).toContain("[" + citation.rowId + "]");
+        const source = await app.request("/api/rows/" + citation.rowId);
+        expect(source.status).toBe(200);
+        const snapshot = await source.json() as { summary: { client_count: number; total_aum: number }; rows: unknown[] };
+        expect(snapshot.rows.length).toBeGreaterThan(0);
+        if (index === 0) expect(text).toContain(String(snapshot.summary.client_count));
+        else expect(text).toContain(snapshot.summary.total_aum.toLocaleString("en-US", { minimumFractionDigits: 2 }));
+      }
+      expect((await post({ message: config.portfolioQuestions[0] })).status).toBe(429);
+      expect(await total()).toBe(0);
+    });
+    // Give the independent workers a private copy of the quota tables so
+    // clock changes and interrupted calls cannot affect any existing usage.
+    const schema = "quota_" + randomUUID().replaceAll("-", "");
+    let first: Pool, second: Pool;
+    const worker = () => createPool(DATABASE_URL!, { max: 2, options: `-c search_path=${schema},public` });
+    const limits = { turnsPerHour: 5, userTokensPerDay: 150, globalTokensPerDay: 300 };
+    const quota = (db:Pool, overrides = {}) => new PostgresUsageLimiter(db, {...limits,...overrides},100);
+    const total = async () => Number((await first.query("SELECT tokens FROM model_usage_global")).rows[0].tokens);
+    beforeAll(async () => {
+      await pool.query(`CREATE SCHEMA ${schema}`);
+      await pool.query(`GRANT USAGE ON SCHEMA ${schema} TO ledgerlens_app, ledgerlens_ro`);
+      first = worker();
+      second = worker();
+      await first.query(readFileSync(new URL("./migrations/015_shared_usage.sql",import.meta.url),"utf8"));
+    });
+    beforeEach(async () => {
+      await first.query(`TRUNCATE ${schema}.advisor_model_usage`);
+      await first.query(`UPDATE ${schema}.model_usage_global SET tokens=0, usage_day=(now() AT TIME ZONE 'UTC')::date`);
+    });
+    afterAll(async () => {
+      await first?.end();
+      await second?.end();
+      await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+    });
+
+    it("serializes cross-instance usage reservations and reconciles exactly once", async () => {
+      const requests = await Promise.all([quota(first).reserve("demo",SARAH), quota(second).reserve("alias",SARAH)]);
+      const granted = requests.find(r=>r.allowed);
+      expect(requests.filter(r=>!r.allowed)).toMatchObject([{reason:"user_tokens_per_day"}]);
+      if (!granted) throw Error("No reservation");
+      expect(await total()).toBe(100);
+      await Promise.all([granted.record(25,true), granted.record(25,true)]);
+      await granted.cancelBeforeStart();
+      expect(await total()).toBe(25);
+      const retry = await quota(second).reserve("demo",SARAH);
+      if (!retry.allowed) throw Error("Unexpected denial");
+      await Promise.all([retry.cancelBeforeStart(), retry.cancelBeforeStart()]);
+      await retry.record(70,true);
+      expect(await total()).toBe(25);
+      const own = (ctx:TenantContext) => withTenantContext(first,ctx,c=>c.query("SELECT tokens FROM advisor_model_usage"));
+      expect((await own(SARAH)).rows).toEqual([{tokens:"25"}]);
+      expect((await own(MARCUS)).rows).toEqual([]);
+      for(const table of ["model_usage_global","advisor_model_usage"]) {
+        await expect(withTenantContext(first,SARAH,c=>c.query("SELECT * FROM "+table),
+          {readOnly:true,role:RO_ROLE})).rejects.toMatchObject({code:"42501"});
+      }
+    });
+
+    it("shares a daily budget across advisors and retains uncertain charges", async () => {
+      const config = {globalTokensPerDay:150};
+      const results = await Promise.all([quota(first,config).reserve("demo",SARAH),quota(second,config).reserve("other",MARCUS)]);
+      expect(results.filter(r=>!r.allowed)).toMatchObject([{reason:"global_tokens_per_day"}]);
+      const granted = results.find(r=>r.allowed);
+      if (!granted) throw Error("No reservation");
+      await granted.record(7,false);
+      expect(await total()).toBe(100);
+      await expect(quota(second,config).reserve("demo",SARAH)).resolves.toMatchObject({allowed:false,reason:"global_tokens_per_day"});
+      // Simulate a previous UTC day, retaining the last hour of requests.
+      await first.query(`UPDATE ${schema}.model_usage_global SET usage_day=usage_day-1`);
+      await first.query(`UPDATE ${schema}.advisor_model_usage SET started_at=now()-interval '25 hours'`);
+      const next = await quota(second,config).reserve("demo",SARAH);
+      if (!next.allowed) throw Error("Stale daily usage");
+      await next.record(165,true);
+      expect(await total()).toBe(165);
+      expect(await quota(first,config).reserve("other",MARCUS)).toMatchObject({reason:"global_tokens_per_day"});
+    });
+
+    it("shares the rolling hourly limit across uploads, chat and replacement workers", async () => {
+      const config = {turnsPerHour:1};
+      const extract = vi.fn(async () => ({ inputTokens: 7, outputTokens: 3, extraction: {
+        client_name_or_id: "hh_priya_nair", title: "Usage check", attendees: [], life_events: [],
+        action_items: [], injection_detected: false,
+      } }));
+      const app = createApp({ authMode:"none", advisorPool:first, limiter:quota(first,config), ingestExtractFn:extract });
+      const key = randomUUID();
+      const upload = () => app.request("/api/ingest", { method:"POST",
+        headers:{"Content-Type":"application/json","Idempotency-Key":key},
+        body:JSON.stringify({kind:"transcript",clientId:"hh_priya_nair",content:"Schedule the next review."}) });
+      expect((await upload()).status).toBe(201);
+      expect((await upload()).status).toBe(201);
+      expect(extract).toHaveBeenCalledTimes(1);
+      expect(await total()).toBe(10);
+      const other = createApp({authMode:"none",advisorPool:second,limiter:quota(second,config)});
+      const response = await other.request("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({message:"Check my tasks"})});
+      expect(response.status).toBe(429);
+      expect(Number(response.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(await response.json()).toMatchObject({reason:"turns_per_hour"});
+      await first.query(`UPDATE ${schema}.advisor_model_usage SET started_at=now()-interval '61 minutes'`);
+      expect(await quota(second,config).reserve("demo",SARAH)).toMatchObject({allowed:true});
+    });
+  });
+
+  it("renders all active account figures from the owning advisor's profile for every seeded household", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    for (const h of book.households) {
+      const id = h.household_id;
+      const ctx = { firmId: h.firm_id, advisorId: h.advisor_id };
+      const profile = await getClientProfile(pool, ctx, id);
+      const text = renderProfileSummary(profile, id);
+      const claims = verifyFinancialClaims(text, extractEvidence(JSON.stringify(profile)));
+      const accounts = book.accounts.filter(a => a.household_id === id && a.status === "active");
+      expect(claims.filter(c => c.sourceIds[0]?.startsWith("acct_")), id).toHaveLength(3 * accounts.length);
+      for (const a of accounts) {
+        const row = claims.filter(c => c.sourceIds[0] === a.account_id);
+        expect(row.map(c => c.value), a.account_id).toEqual([a.market_value, a.cash_balance, a.ytd_return_pct]);
+        expect(row.every(c => c.status === "verified")).toBe(true);
+      }
+    }
+  }, 30_000);
+
+  it("reconciles the trailing cash flows in every advisor's rendered reviews with the seeded ledger", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    for (const h of book.households) {
+      const id = h.household_id;
+      const review = await preparePortfolioReview(pool, { firmId: h.firm_id, advisorId: h.advisor_id }, id);
+      const data = JSON.stringify(review);
+      const evidence = extractEvidence(data);
+      const state = new TurnReviewTables(evidence);
+      state.observe("prepare_portfolio_review", data);
+      const text = state.expand("Portfolio tables for "+id+" ["+review!.result_id+"]", true, "Prepare a portfolio review for "+id);
+      const end = book.accounts.find(a => a.household_id === id && a.status === "active")!.as_of_date;
+      const start = (Number(end.slice(0,4))-1) + end.slice(4);
+      const transactions = book.transactions.filter(t => t.household_id === id && t.txn_date > start && t.txn_date <= end);
+      const cents = (type:string) => transactions.filter(t => t.txn_type === type)
+        .reduce((n,t) => n + Math.round(t.amount * 100), 0);
+      const incoming = cents("contribution"), outgoing = cents("withdrawal");
+      const amounts = [incoming, outgoing, incoming + outgoing, cents("dividend")];
+      expect(text, id).toContain("12 months ending "+end);
+      const claims = verifyFinancialClaims(text, evidence).filter(c => c.field?.startsWith("cash_flows_12m."));
+      expect(claims.map(c => c.value), id).toEqual(amounts.map(n => n/100));
+      expect(claims.every(c => c.status === "verified" && c.sourceIds[0] === review!.result_id), id).toBe(true);
+    }
+  }, 30_000);
 
   it("keeps Cognito subjects separate from local aliases and rejects ambiguous local mappings", async () => {
     const id = "collision_" + randomUUID();
@@ -386,6 +560,106 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       expect(await status("SELECT COUNT(*) AS n FROM v_positions p JOIN v_accounts a ON p.account_id=a.account_id WHERE p.household_id='"+id+"' AND a.status='active'","4 positions")).toBe("verified");
       expect(await status("SELECT COUNT(*) AS n FROM v_accounts"+scope+" AND status='active'","2 accounts")).toBe("verified");
     });
+    it("certifies grouped active AUM, never a repeated, averaged, largest or cash balance", async () => {
+      const query = (sql: string) => queryAdvisorWarehouse(pool, SARAH, sql);
+      const active = " WHERE a.household_id='" + id + "' AND a.status='active'";
+      const grouped = await query("SELECT a.custodian, COUNT(DISTINCT a.household_id) AS n, SUM(a.market_value) AS aum" +
+        " FROM v_accounts a" + active + " GROUP BY a.custodian");
+      const claims = (result: typeof grouped, answer: string) => verifyFinancialClaims(
+        answer + " [" + result.result_id + "]", extractEvidence(JSON.stringify(result)));
+      expect(claims(grouped, "North AUM is $100")[0]?.status).toBe("verified");
+      expect(claims(grouped, "Total book AUM is $100")[0]?.status).not.toBe("verified");
+      expect(claims(grouped, "North AUM is $60")[0]?.status).not.toBe("verified");
+      for (const expression of ["SUM(cash_balance)", "MAX(market_value)", "AVG(market_value)"]) {
+        const wrong = await query("SELECT " + expression + " AS aum FROM v_accounts a" + active);
+        const claim = claims(wrong, "AUM is $" + wrong.rows[0]!.aum);
+        expect(claim).toHaveLength(1);
+        expect(claim[0]?.status).not.toBe("verified");
+      }
+      const repeated = await query("SELECT SUM(a.market_value) AS aum FROM v_positions p " +
+        "JOIN v_accounts a ON a.account_id=p.account_id" + active);
+      expect(Number(repeated.rows[0]!.aum)).toBe(200);
+      expect(claims(repeated, "AUM is $200")[0]?.status).not.toBe("verified");
+    });
+
+    it("D9 matches every certified warehouse total and count to the underlying active accounts", async () => {
+      // This household has no account. The fixture above adds a closed and an inactive one.
+      await pool.query(
+        `INSERT INTO households (household_id,firm_id,advisor_id,name,primary_email,address,risk_profile,
+            target_equity_pct,target_fixed_income_pct,target_cash_pct,last_review_date)
+         VALUES ($1,$2,$3,'No Accounts Yet','none@example.com','Fixture','balanced',60,40,0,'2025-01-01')`,
+        [other,FIRM,SARAH.advisorId],
+      );
+      const accounts = (await pool.query("SELECT household_id, custodian, market_value, cash_balance FROM accounts " +
+        "WHERE advisor_id=$1 AND status='active'", [SARAH.advisorId])).rows as Record<string, string>[];
+      const everyone = (await pool.query("SELECT 1 FROM households WHERE advisor_id=$1", [SARAH.advisorId])).rows.length;
+      const invested = new Set(accounts.map(a => a.household_id)).size;
+      expect(invested).toBe(everyone - 1);
+      const cents = (rows: Record<string, unknown>[], key: string) => rows.reduce((n, r) => n + Math.round(Number(r[key]) * 100), 0);
+
+      const joined = " FROM v_households h LEFT JOIN v_accounts a ON a.household_id = h.household_id AND a.status = 'active'";
+      const sums = " AS n, SUM(a.market_value) AS total, SUM(a.cash_balance) AS cash";
+      const active = " WHERE a.status = 'active'";
+      for (const [sql, households] of [
+        ["SELECT (SELECT COUNT(*) FROM v_households) AS n, (SELECT COALESCE(SUM(market_value), 0) FROM v_accounts" + active.replace("a.", "") + ") AS total", everyone],
+        ["SELECT COUNT(DISTINCT h.household_id) AS n, COALESCE(SUM(a.market_value), 0) AS total" + joined, everyone],
+        ["SELECT COUNT(DISTINCT a.household_id), ROUND(SUM(a.market_value), 2)" + joined, invested],
+        ["SELECT COUNT(a.account_id)" + sums + joined],
+        ["SELECT COUNT(*)" + sums + joined + active],
+        ["SELECT COUNT(*)" + sums + " FROM v_accounts a LEFT JOIN v_households h ON h.household_id = a.household_id" + active],
+        ["SELECT COUNT(*)" + sums + " FROM v_accounts a JOIN v_households h ON h.household_id = a.household_id AND a.status = 'active'"],
+        ["SELECT a.custodian, COUNT(*)" + sums + " FROM v_accounts a" + active + " GROUP BY a.custodian"],
+        ["SELECT a.custodian, COUNT(*)" + sums + " FROM v_accounts a" + active + " AND a.custodian IN ('North', 'Harbour Clearing') GROUP BY a.custodian"],
+      ] as [string, number?][]) {
+        const result = await queryAdvisorWarehouse(pool, SARAH, sql);
+        expect(result.verified_columns, sql).toBeDefined();
+        const rows = canonicalWarehouseRows(result) as Record<string, unknown>[];
+        expect(rows.length, sql).toBeGreaterThan(0);
+        for (const row of rows) {
+          const group = accounts.filter(a => !row.custodian || a.custodian === row.custodian);
+          expect(cents([row], "total_aum"), sql).toBe(cents(group, "market_value"));
+          if ("total_cash_balance" in row) expect(cents([row], "total_cash_balance"), sql).toBe(cents(group, "cash_balance"));
+          expect(Number(row.household_count ?? row.account_count), sql).toBe(households ?? group.length);
+        }
+      }
+      // The household without an account is one more row here, so this count stays uncertified.
+      const padded = await queryAdvisorWarehouse(pool, SARAH, "SELECT COUNT(*)" + sums + joined);
+      expect(Number(padded.rows[0]!.n)).toBe(accounts.length + 1);
+      expect(padded.restricted_population).toBe(true);
+      // The status in ON does not limit the first table, so this total includes closed accounts.
+      const kept = await queryAdvisorWarehouse(pool, SARAH, "SELECT SUM(a.market_value) AS total FROM v_accounts a " +
+        "LEFT JOIN v_households h ON h.household_id = a.household_id AND a.status = 'active'");
+      expect(cents(kept.rows, "total")).toBeGreaterThan(cents(accounts, "market_value"));
+      expect(kept.restricted_population).toBe(true);
+    });
+
+    it("certifies the dated position value only for the stated snapshot", async () => {
+      const positions = await queryAdvisorWarehouse(pool, SARAH,
+        "SELECT as_of_date, account_id, market_value FROM v_position_history " +
+        "WHERE household_id='" + id + "' AND symbol='ABC' AND as_of_date IN ('2026-02-28','2026-03-31')");
+      const values = extractEvidence(JSON.stringify(positions));
+      const value = (date:string) => verifyFinancialClaims("Asterbridge's ABC market value was $40 on "+
+        date+" ["+positions.result_id+"]",values)[0]?.status;
+      expect(value("2026-03-31")).toBe("verified");
+      expect(value("2026-02-28")).not.toBe("verified");
+      const grouped = await queryAdvisorWarehouse(pool, SARAH,
+        "SELECT as_of_date AS snapshot, SUM(market_value) AS amount FROM v_position_history " +
+        "WHERE household_id='" + id + "' AND symbol='ABC' GROUP BY as_of_date");
+      expect(grouped.rows).toEqual([{snapshot:"2026-03-31", amount:"40.00"}]);
+      const evidence = extractEvidence(JSON.stringify(grouped));
+      const status = (answer: string) => {
+        const claims = verifyFinancialClaims(answer + " [" + grouped.result_id + "]", evidence);
+        expect(claims).toHaveLength(1);
+        return claims[0]!.status;
+      };
+      expect(status("ABC market value was $40 on 2026-03-31")).toBe("verified");
+      expect(status("Asterbridge's ABC market value was $40 on 2026-03-31")).toBe("verified");
+      expect(status("Elsewhere's ABC market value was $40 on 2026-03-31")).not.toBe("verified");
+      expect(status("ABC market value was $40 on 2026-02-28")).not.toBe("verified");
+      expect(status("ABC market value was $12.34 on 2026-03-31")).not.toBe("verified");
+      expect(status("Current ABC market value is $40")).not.toBe("verified");
+    });
+
     it("V3 tests real grouped count metadata without granting population credit", async () => {
       const r = await queryAdvisorWarehouse(pool,SARAH,
         "SELECT custodian, COUNT(*) AS account_count FROM v_accounts WHERE household_id='"+id+"' AND status='active' GROUP BY custodian ORDER BY custodian");
@@ -440,6 +714,10 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       await expect(lookup(name)).rejects.toThrow("Ambiguous client");
       await expect(lookup("Asterbridge")).rejects.toThrow("Ambiguous client");
       expect(await lookup(id)).toMatchObject({ householdId: id });
+      await pool.query("UPDATE households SET name=CASE WHEN household_id=$1 THEN 'Alex & Sam Doe' ELSE 'Alex and Sam Doe' END WHERE household_id IN ($1,$2)",[id,other]);
+      for (const joint of ["Alex and Sam Doe","Alex & Sam Doe"]) {
+        await expect(lookup(joint)).rejects.toThrow("Ambiguous client");
+      }
     });
 
     it("D5 preserves genuine zeros and invalidates dependent claims for absent inputs", async () => {
@@ -509,9 +787,15 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   it("matches full name tokens without treating user input as wildcard patterns", async () => {
     await withTenantContext(pool, SARAH, async client => {
       expect(await resolveHousehold(client, "Chen")).toMatchObject({householdId:"hh_chen_family"});
+      expect(await resolveHousehold(client, "David AND Lin Chen")).toMatchObject({householdId:"hh_chen_family"});
+      expect(await resolveHousehold(client, "David and Anyone Chen")).toBeNull();
       expect(await resolveHousehold(client, "Che%")).toBeNull();
       expect(await resolveHousehold(client, "hen")).toBeNull();
     });
+    const name = "David and Lin Chen";
+    expect((await findClients(pool,SARAH,{name})).clients.map(c=>c.household_id)).toEqual(["hh_chen_family"]);
+    expect(await getClientProfile(pool,MARCUS,name)).toBeNull();
+    expect((await findClients(pool,MARCUS,{name})).clients).toEqual([]);
   });
 
   it("cancels an executing Postgres tool statement with a fully occupied pool", async () => {
@@ -1043,6 +1327,75 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     ]);
   });
 
+  it("binds account comparisons, cash and active AUM to complete authorized portfolio reviews", async () => {
+    const { TurnReviewTables } = await import("../lib/review-tables.js");
+    const { extractRowIdsFromToolResult, validateCitations } = await import("../lib/citations.js");
+    for (const [household, field, accounts, expected] of [
+      ["hh_001", "market_difference.acct_0011.acct_0012", ["acct_0011", "acct_0012"], [350184.84, 100976.73, 249208.11]],
+      ["hh_002", "cash.breakdown", ["acct_0013", "acct_0014"], [11767.14, 8988.98, 20756.12]],
+      ["hh_005", "aum.breakdown", ["acct_0019", "acct_0020"], [212535.83, 189010.31, 401546.14]],
+    ] as const) {
+      const review = await preparePortfolioReview(pool, SARAH, household);
+      expect(review?.household_id).toBe(household);
+      expect(await preparePortfolioReview(pool, MARCUS, household)).toBeNull();
+      const json = JSON.stringify(review);
+      const available = new Set(extractRowIdsFromToolResult(json));
+      const tables = new TurnReviewTables();
+      tables.observe("prepare_portfolio_review", json);
+      const command = "Portfolio fact " + field + " for " + household + " [" + review!.result_id + "]";
+      const answer = tables.expand(command);
+      expect(validateCitations(answer, available).valid).toBe(true);
+      const evidence = extractEvidence(json);
+      const claims = verifyFinancialClaims(answer, evidence);
+      expect(claims).toHaveLength(3);
+      for (const [i, id] of accounts.entries()) {
+        expect(available.has(id)).toBe(true);
+        expect(claims.find(c => c.citedIds[0] === id)).toMatchObject({ status: "verified", value: expected[i] });
+      }
+      expect(claims[2]).toMatchObject({ status: "verified", value: expected[2],
+        method: field.startsWith("market_difference") ? "difference" : "sum", citedIds: [review!.result_id] });
+      const wrong = answer.replace("$" + expected[2].toFixed(2), "$" + expected[0].toFixed(2));
+      expect(verifyFinancialClaims(wrong, evidence)[2]?.status).toBe("unsupported");
+      expect(tables.expand(command.replace(household, "hh_other"))).toContain("unavailable");
+    }
+  });
+
+  it("D8 reconciles book and custodian AUM to the fixture and refuses to add cash again", async () => {
+    const book = JSON.parse(readFileSync(BOOK_PATH, "utf-8")) as AdvisorBookData;
+    const mine = book.accounts.filter(a => a.advisor_id === SARAH.advisorId && a.status === "active");
+    const total = (rows: typeof mine, ...keys: ("market_value" | "cash_balance")[]) =>
+      (rows.reduce((n, r) => n + keys.reduce((m, key) => m + Math.round(r[key] * 100), 0), 0) / 100).toFixed(2);
+    const custodians = ["Harbour Clearing", "Northstar Custody"].map(name => ({name, rows:mine.filter(a => a.custodian === name)}));
+    const aum = total(mine, "market_value");
+    expect([aum, ...custodians.map(c => total(c.rows, "market_value"))]).toEqual(["13956140.29", "7385505.89", "6570634.40"]);
+
+    const read = (sql: string) => queryAdvisorWarehouse(pool, SARAH, sql);
+    const status = (result: Awaited<ReturnType<typeof read>>, claim: string) => {
+      const claims = verifyFinancialClaims(claim + " [" + result.result_id + "]", extractEvidence(JSON.stringify(result)));
+      expect(claims, claim).toHaveLength(1);
+      return claims[0]!.status;
+    };
+    const whole = await read("SELECT (SELECT COUNT(*) FROM v_households) AS household_count, " +
+      "(SELECT SUM(market_value) FROM v_accounts WHERE status = 'active') AS total_aum");
+    expect(whole.rows).toEqual([{household_count:"36", total_aum:aum}]);
+    expect(status(whole, "Total book AUM is $" + aum)).toBe("verified");
+    expect(status(whole, "The book has 36 households")).toBe("verified");
+    expect(status(whole, "Total book AUM is $" + total(mine, "market_value", "cash_balance"))).not.toBe("verified");
+
+    const split = await read("SELECT custodian, COUNT(*) AS account_count, SUM(market_value) AS total_aum FROM v_accounts " +
+      "WHERE status = 'active' GROUP BY custodian ORDER BY custodian");
+    expect(split.rows).toEqual(custodians.map(c => (
+      {custodian:c.name, account_count:String(c.rows.length), total_aum:total(c.rows, "market_value")})));
+    for (const c of custodians) {
+      expect(status(split, c.name + " AUM is $" + total(c.rows, "market_value"))).toBe("verified");
+      expect(status(split, c.name + " AUM is $" + total(c.rows, "market_value", "cash_balance"))).not.toBe("verified");
+    }
+    for (const sql of [
+      "SELECT SUM(market_value + cash_balance) AS total_aum FROM v_accounts WHERE status = 'active'",
+      "SELECT custodian, SUM(market_value) + SUM(cash_balance) AS total_aum FROM v_accounts WHERE status = 'active' GROUP BY custodian",
+    ]) await expect(read(sql)).rejects.toThrow("market_value already includes its cash_balance");
+  });
+
   it("executes all Phase 3.2 advisor tools deterministically under RLS", async () => {
     // 1. find_clients: MSFT holders without a review in 6 months (Sarah only; never Marcus's Owen Gallagher)
     const msftOverdue = await findClients(pool, SARAH, { holding: "MSFT", lastReviewBefore: "2026-05-30" });
@@ -1080,7 +1433,6 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     // 4. prepare_portfolio_review: deterministic allocation vs target, drift, AUM & YTD
     const review = await preparePortfolioReview(pool, SARAH, "Priya Nair");
     expect(review?.result_id).toMatch(/^computed_review_/);
-    const {TurnReviewTables}=await import("../lib/review-tables.js");
     const monthly=new TurnReviewTables();
     monthly.observe("get_client_activity",JSON.stringify(oct));
     const octLine="Portfolio fact contributions for hh_priya_nair ["+oct!.result_id+"]";
@@ -1396,10 +1748,40 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     } finally { embed.mockRestore(); }
   });
 
+  it("saves a task's details on approval and refuses a title that would lose them", async () => {
+    const traceId = randomUUID();
+    const created: string[] = [];
+    const task = makeAdvisorTools({pool, tenant:SARAH, traceId, model:"fixture", visibleSources:new Set(["note_priya_move"]),
+      request:"Add a high-priority task for Priya Nair to send her new address to Harbour Clearing by December 10.",
+      onProposalCreated:p => created.push(p.proposalId)})[7];
+    const args = {client_id:"Priya Nair", priority:"high" as const, due_date:"2026-12-10", sources:["note_priya_move"],
+      title:"Send new address to Harbour Clearing", summary:"Send Priya Nair's new address (12 Water St, St. John's, NL A1C 1A1) to Harbour Clearing."};
+    const stored = async () => (await pool.query("SELECT kind, status, after_json FROM proposals WHERE trace_id = $1", [traceId])).rows;
+
+    await expect(task.run(args)).rejects.toThrow("would lose: 12 Water St.");
+    expect(await stored()).toEqual([]);
+
+    const title = "Send Harbour Clearing the new address, 12 Water St, St. John's, NL A1C 1A1";
+    await task.run({...args, title});
+    // A repeated call in the same turn returns the first proposal instead of adding another.
+    await task.run({...args, title});
+    const saved = {title, priority:"high", due_date:"2026-12-10"};
+    expect(await stored()).toEqual([{kind:"create_task", status:"pending", after_json:saved}]);
+    expect(new Set(created).size).toBe(1);
+
+    const {auditEntry} = await decideProposal(pool, SARAH, {proposalId:created[0]!, actorId:SARAH.advisorId, decision:"approve"});
+    try {
+      const rows = (await pool.query("SELECT title, priority, due_date::text AS due_date, status FROM tasks WHERE task_id = $1", [auditEntry.targetId])).rows;
+      expect(rows).toEqual([{...saved, status:"open"}]);
+    } finally {
+      await pool.query("DELETE FROM tasks WHERE task_id = $1", [auditEntry.targetId]);
+    }
+  });
+
   it("creates one task and one audit entry when the owner approves the same proposal concurrently and retries", async () => {
     const title = `Schedule review ${randomUUID()}`;
     const { proposalId } = await createProposal(pool, SARAH, {
-      clientId: "hh_chen_family", kind: "create_task", summary: title, after: { title },
+      clientId: "David and Lin Chen", kind: "create_task", summary: title, after: { title },
       sources: ["hh_chen_family"], model: "fixture", traceId: randomUUID(),
     });
     const approve = (ctx: TenantContext) =>

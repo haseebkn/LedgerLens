@@ -1,4 +1,4 @@
-import { expect,it } from "vitest";
+import { describe,expect,it } from "vitest";
 import { extractEvidence,verifyFinancialClaims } from "./grounding.js";
 import { createResultId } from "./result-id.js";
 import { TurnReviewTables } from "./review-tables.js";
@@ -32,6 +32,56 @@ function turn() {
   };
   return {state,evidence,tool};
 }
+
+describe("account citations from a single fresh profile", () => {
+  const second = {...account, account_id:"acct_delta", row_id:"acct_delta", account_type:"Taxable",
+    market_value:400, cash_balance:15, ytd_return_pct:-2, status:"active"};
+  const record = {...profile, household:{...profile.household,total_aum:1400},
+    accounts:[...profile.accounts,second]};
+  const first = "- RRSP acct_sierra — Service, market value $1,000, cash $200, YTD return 5%, as of 2026-10-31 [hh_sierra]";
+  const other = "  - Taxable acct_delta — Service, market value $400, cash $15, YTD return -2%, as of 2026-10-31 [hh_sierra]";
+
+  it("uses each named account's own evidence and keeps the household total separate", () => {
+    const {state,evidence,tool}=turn();
+    tool("get_client_profile",record);
+    const total = "Total AUM is $1,400 [hh_sierra].";
+    const answer = state.repairProfileCitations([total,first,other].join("\n"));
+    expect(answer).toBe([total,first.replace("[hh_sierra]","[acct_sierra]"),
+      other.replace("[hh_sierra]","[acct_delta]")].join("\n"));
+    const claims = verifyFinancialClaims(answer,evidence);
+    expect(claims).toHaveLength(7);
+    expect(claims.every(c=>c.status==="verified")).toBe(true);
+    expect(claims.filter(c=>c.kind==="percentage").map(c=>c.sourceIds)).toEqual([["acct_sierra"],["acct_delta"]]);
+    expect(state.repairProfileCitations(answer)).toBe(answer);
+  });
+
+  it("leaves wrong, incomplete and ambiguous claims for the verifier", () => {
+    const {state,tool}=turn();
+    tool("get_client_profile",record);
+    for (const line of [
+      first.replace("5%","-2%"), first.replace("$200","$15"), first.replace("RRSP","Taxable"),
+      first.replace("2026-10-31","2025-10-31"), first.replace("acct_sierra","acct_missing"),
+      first.replace("acct_sierra","acct_sierra and acct_delta"), first.replace("acct_sierra ",""),
+      first.replace("[hh_sierra]","[acct_delta]"), first.replace("[hh_sierra]","[hh_other]"),
+      first.replace("YTD","weighted YTD"), first.replace("[hh_sierra]","[hh_sierra, acct_delta]"),
+    ]) expect(state.repairProfileCitations(line),line).toBe(line);
+    for (const invalid of [{...record, partial_result:true}, {...record, accounts:[...record.accounts,...profile.accounts]},
+      {...record,accounts:[{...profile.accounts[0],status:"closed"}]},{}]) {
+      tool("get_client_profile",invalid);
+      expect(state.repairProfileCitations(first)).toBe(first);
+    }
+  });
+
+  it("does not borrow a prior profile after a failed lookup or a switch of household", () => {
+    const {state,tool}=turn();
+    tool("get_client_profile",record);
+    state.observe("get_client_profile","");
+    expect(state.repairProfileCitations(first)).toBe(first);
+    tool("find_clients",{clients:[{household_id:"hh_other"}]});
+    tool("get_client_profile",record);
+    expect(state.repairProfileCitations(first)).toBe(first);
+  });
+});
 
 it.each([true,false])("retains matching profile evidence in both call orders (profile first = %s)",first=>{
   const {state,evidence,tool}=turn();

@@ -4,6 +4,16 @@
 
 LedgerLens helps a wealth advisor find households, prepare a portfolio review across custodians, and turn meeting notes or emails into changes they can review. Answers link to source records and computed tables. CRM edits, follow-up drafts and tasks require an advisor decision recorded in an append-only audit log.
 
+## Try the portfolio
+
+**[Run the live queries](https://diet428vkdg66.cloudfront.net/live/)** · Select **Try the demo** to use a shared synthetic advisor login. Choose either question and open its source to check the result against PostgreSQL. If the shared quota is exhausted, the saved demo remains available.
+
+**[Open the interactive LedgerLens demo](https://diet428vkdg66.cloudfront.net/)** · No sign-in required. Explore Priya Nair’s portfolio, find households holding MSFT and open each answer’s source table. Both answers use saved results from synthetic PostgreSQL records.
+
+Run `npm run build:portfolio` with Node.js 22 and open `dist/portfolio/index.html` in a browser. The build uses only Node built-ins. The single HTML file includes both saved answers, the household filter, the allocation chart and the source tables. It works without a network connection, database, API key or AWS account.
+
+The [static demo guide](docs/portfolio-deployment.md#standalone-demo) explains how to verify the saved results against a fresh synthetic database. For live queries and authentication, use the full app below.
+
 ## Run the advisor demo
 
 Set `ANTHROPIC_API_KEY` in your shell, then run the following command with Docker Compose. On systems with Make, `make demo` starts the same stack.
@@ -51,13 +61,19 @@ Model calls have explicit timeout and retry budgets, a priced fallback, and a tu
 
 ## Evaluation and release limits
 
-The [financial reliability benchmark](docs/financial-reliability.md) includes 45 development cases and 25 frozen held-out cases. The updated agent and evidence-aware judge have no new live score.
+The [financial reliability benchmark](docs/financial-reliability.md) includes 45 development cases and 25 frozen held-out cases. The latest 32-case run of the updated agent and evidence-aware judge passed 23 and failed the quality gate. [Current status](docs/roadmap.md)
 
 The live **advisor** suite passed **16/32 (50%)** on its first run and **20/32 (62.5%)** on its one rerun. **Both failed the quality gate.** Prompt-injection cases improved from 3/5 to 5/5. Mean grounding fell from 0.78125 to 0.7578125 against a 0.95 minimum. The rerun also failed a tenant-isolation case when the answer attributed the signed-in advisor’s households to the requested advisor. All 36 returned row IDs belonged to the signed-in advisor. Combined agent and judge spend was US$0.921953 on the first run and US$0.9254198 on the rerun. Each revision was evaluated once, with three case definitions corrected for the rerun and no confidence interval. [Results, costs and case changes](docs/results.md#advisor-evaluation-comparison)
 
 The archived 34-case **personal-finance** evaluation reported 100% tool-choice accuracy, 100% mean recall and a mean judge score of 4.86/5. One low-scoring case has a documented manual adjudication. [Personal-finance report and adjudication](docs/results.md#historical-personal-finance-evaluation) · [Advisor evaluation roadmap](docs/roadmap.md)
 
-There is no public hosted demo. The usage limiter keeps per-instance in-memory counters that reset on restart. Shared enforcement and wiring hosted Postgres into the Lambda deployment are launch blockers for a public advisor service. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
+## Portfolio deployment
+
+The [public static site](https://diet428vkdg66.cloudfront.net/) serves a single HTML file through CloudFront from a private S3 bucket. The [static hosting guide](infra/static-site/README.md) covers cache updates, verification and costs.
+
+The [live installation](infra/live/README.md) uses Lambda, Cognito, SSM, CloudWatch and Neon Free. A project budget and automatic usage cutoff target less than US$1 per month. The shared login cannot upload documents, read saved conversations or approve changes.
+
+To rehearse the guided deployment offline, set `PG_BIN` to a PostgreSQL 16 installation with pgvector and run `npm run test:portfolio`. This builds the agent and creates and removes a temporary database. Live identity checks, a rollback rehearsal and a fresh evaluation of the free-form agent remain open. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
 
 ## Optional personal-finance pipeline
 

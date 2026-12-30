@@ -259,7 +259,7 @@ describe("R5 evidence boundaries",()=>{
   const status=(text:string,data:object)=>verifyFinancialClaims(text+" [computed_r]", evidence({result_id:"computed_r",...data})).map(c=>c.status);
   it("does not generalize a household count to the book",()=>{
     expect(status("The book has 3 accounts",{count_unit:"account",rows:[{household_id:"hh_a",n:3},{household_id:"hh_b",n:2}]})).not.toContain("verified");
-    expect(status("The book has 5 accounts",{count_unit:"account",rows:[{n:5}]})).toEqual(["verified"]);
+    expect(verifyFinancialClaims("The book has 5 accounts [computed_pgquery_book]",evidence({result_id:"computed_pgquery_book",truncated:false,count_unit:"account",rows:[{n:5}]}))[0]?.status).toBe("verified");
   });
   it("resolves lower-case symbols and rejects unknown tickers",()=>{
     const data={holdings:[{symbol:"ABC",market_value:200},{symbol:"DEF",market_value:750}]};
@@ -340,8 +340,9 @@ describe("R7 claim attribution",()=>{
     expect(check("AUM is $1,0000",data).some(c=>c.status==="verified")).toBe(false);
     expect(check("AUM is $1,000. $1,000 is available",data)[0]!.status).not.toBe("verified");
   });
-  it("rejects ambiguous half steps on either side",()=>{
-    for(const value of ["2.5%","2.6%"])expect(check("YTD return is "+value,{ytd_return_pct:2.55})[0]!.status).not.toBe("verified");
+  it("accepts only the upper neighbour at a positive midpoint",()=>{
+    expect(check("YTD return is 2.5%",{ytd_return_pct:2.55})[0]!.status).not.toBe("verified");
+    expect(check("YTD return is 2.6%",{ytd_return_pct:2.55})[0]!.status).toBe("verified");
   });
   it("does not count years, windows or fee transactions as general totals",()=>{
     expect(check("2026 portfolio review and 12 months contributions",{})).toHaveLength(0);

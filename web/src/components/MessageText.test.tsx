@@ -25,6 +25,14 @@ describe("MessageText", () => {
 });
 
 describe("unverified figures", () => {
+  it.each([
+    ["unconfirmed_context", "this figure is in the cited source, but we couldn't confirm it's described correctly"],
+    ["not_in_source", "we couldn't find this figure in the cited source or work it out from it"],
+  ] as const)("explains %s without claiming all figures are missing", (reason, explanation) => {
+    const text = "Total $345 [hh_client].";
+    render(<MessageText text={text} warnings={[{figure:"$345",kind:"amount",sentence:text,citedIds:["hh_client"],reason}]} />);
+    expect(screen.getByText("Unverified").title).toBe("$345: "+explanation);
+  });
   it("marks only the paragraph that holds a flagged figure", () => {
     render(
       <MessageText

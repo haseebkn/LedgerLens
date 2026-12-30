@@ -40,6 +40,57 @@ beforeEach(() => {
 });
 
 describe("HTTP routes (no network or private warehouse required)", () => {
+  it("releases the conversation and blocks chat and extraction if the shared budget is unavailable", async () => {
+    const reserve = vi.fn().mockRejectedValue(new Error("private database error"));
+    const extract = vi.fn();
+    const app = createApp({
+      authMode:"none", limiter:{reserve}, ingestExtractFn:extract,
+      advisorPool:{query:async()=>({rows:[{advisor_id:"adv_sarah",firm_id:"firm_demo"}]})} as unknown as Pool,
+    });
+    const begin = vi.spyOn(threadStore,"beginThreadTurn").mockResolvedValue([]);
+    const end = vi.spyOn(threadStore,"finishThreadTurn").mockResolvedValue();
+    const post = (path:string,body:object)=>app.request(path,{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    try {
+      const chat = await post("/api/chat",{message:"Review my book",thread_id:"986e3288-25c2-4fb6-b24a-050f9ce60c31"});
+      const upload = await post("/api/ingest",{kind:"transcript",content:"Schedule our next review.",clientId:"hh_example"});
+      for (const response of [chat,upload]) {
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({error:"Usage tracking unavailable."});
+      }
+      expect(end).toHaveBeenCalledTimes(1);
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect(mocks.runAgentTurn).not.toHaveBeenCalled();
+      expect(extract).not.toHaveBeenCalled();
+    } finally {
+      begin.mockRestore();
+      end.mockRestore();
+    }
+  });
+
+  it("settles all four token categories and preserves the reply if settlement fails", async () => {
+    const record = vi.fn().mockRejectedValue(new Error("private database error"));
+    const cancelBeforeStart = vi.fn();
+    const limiter = { reserve:async()=>({allowed:true as const,record,cancelBeforeStart}) };
+    const target = createApp({authMode:"none",limiter});
+    mocks.runAgentTurn.mockImplementationOnce(async function* () {
+      yield {...done,usage:{...done.usage,cacheReadInputTokens:20,cacheCreationInputTokens:30}};
+    });
+    const send=async()=> (await target.request("/api/chat",{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({message:"Hello"})})).text();
+    const reply = await send();
+    expect(reply).toContain('"type":"done"');
+    expect(reply).not.toContain("private database error");
+    expect(record).toHaveBeenCalledWith(65,true);
+    mocks.runAgentTurn.mockImplementationOnce(async function* () {
+      yield {type:"error",traceId:"route-test",fatal:true, message:"Interrupted"};
+    });
+    await send();
+    expect(record).toHaveBeenLastCalledWith(0,false);
+    expect(record).toHaveBeenCalledTimes(2);
+    expect(cancelBeforeStart).not.toHaveBeenCalled();
+  });
+
   it("refuses unmapped advisor chat and does not use personal tools or consume a turn when the lookup fails", async () => {
     const query = vi.fn().mockResolvedValueOnce({ rows: [] }).mockRejectedValueOnce(new Error("private DB detail"));
     const limiter = new UsageLimiter({ turnsPerHour: 1, userTokensPerDay: 100, globalTokensPerDay: 100 });

@@ -6,6 +6,9 @@
  */
 
 export const CITATION_PATTERN = /\[\s*([\w-]+(?:\s*[,;]\s*[\w-]+)*)\s*\](?!\()/g;
+// A lookup miss must never echo the caller's identifier as if it were evidence.
+export const NO_HOUSEHOLD_MATCH = "No matching client household was found in your book.";
+export const NO_NOTE_MATCH = "This search returned no matching meeting notes or emails.";
 const isReference = (id: string) => id.includes("_") ||
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id);
 const ROW_ID_PATTERN =
@@ -29,6 +32,31 @@ const PROVENANCE_KEYS = new Set([
 export function extractCitations(text: string): string[] {
   const matches = [...text.matchAll(CITATION_PATTERN)].flatMap(m => m[1]!.split(/\s*[,;]\s*/)).filter(isReference);
   return [...new Set(matches)];
+}
+
+/** A task receipt identifies the household resolved by the server. Require a
+ * matching creation in this turn and never walk the draft or its sources. */
+export function taskReceiptRowIds(
+  content: string,
+  advisorId: string | undefined,
+  created: readonly { proposalId: string; kind: string; status?: string; advisorId?: string; householdId: string }[],
+): string[] {
+  if (!advisorId) return [];
+  try {
+    const receipt = JSON.parse(content);
+    const { proposal_id, status, proposal } = receipt;
+    if (receipt.error || receipt.truncated || receipt.partial_result || receipt.has_more ||
+        typeof proposal_id !== "string" || !/^prop_[\w-]+$/.test(proposal_id) ||
+        status !== "pending" || proposal?.status !== status || proposal.kind !== "create_task" ||
+        proposal.proposalId !== proposal_id || proposal.advisorId !== advisorId ||
+        (receipt.household_id !== undefined && receipt.household_id !== proposal.householdId) ||
+        typeof proposal.householdId !== "string" || !/^hh_[\w-]+$/.test(proposal.householdId)) return [];
+    const confirmed = created.some(p => p.proposalId === proposal_id && p.kind === proposal.kind &&
+      p.status === status && p.advisorId === advisorId && p.householdId === proposal.householdId);
+    return confirmed ? [proposal_id, proposal.householdId] : [];
+  } catch {
+    return [];
+  }
 }
 
 /** Trust structured provenance fields, never IDs merely mentioned in retrieved prose or an error. */

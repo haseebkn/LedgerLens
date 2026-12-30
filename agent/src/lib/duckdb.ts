@@ -1,4 +1,4 @@
-import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import type { DuckDBInstance, DuckDBConnection } from "@duckdb/node-api";
 import { toolSignal } from "./tool-signal.js";
 import { env } from "../config.js";
 
@@ -35,7 +35,9 @@ export const SANDBOX_CONFIG = {
 /** Lazily creates the sandboxed, read-only DuckDBInstance. */
 function getInstance(): Promise<DuckDBInstance> {
   if (!instancePromise) {
-    instancePromise = DuckDBInstance.create(env.DUCKDB_PATH, { ...SANDBOX_CONFIG });
+    // Advisor-only processes use Postgres and need no native DuckDB binding.
+    instancePromise = import("@duckdb/node-api").then(({ DuckDBInstance }) =>
+      DuckDBInstance.create(env.DUCKDB_PATH, { ...SANDBOX_CONFIG }));
   }
   return instancePromise;
 }

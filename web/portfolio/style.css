@@ -1,0 +1,175 @@
+:root {
+  color-scheme: light;
+  --ink: #162e36;
+  --quiet: #546972;
+  --line: #dce5e7;
+  --accent: #006d62;
+  --equity: #078678;
+  --fixed: #6689cf;
+  --cash: #e9aa47;
+  color: var(--ink);
+  background: #f4f7f8;
+  font: 15px/1.5 "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p { margin: 0 }
+button, input { font: inherit; color: inherit }
+button { background: none; border: 0; padding: 0; cursor: pointer; font-weight: 600 }
+button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+  outline: 3px solid #1175cb; outline-offset: -3px; border-radius: 5px
+}
+header { background: white; border-bottom: 1px solid var(--line) }
+.wrap { width: min(1100px, 92%); margin: auto }
+.top, .intro, .brand, .title, .tableHead, .dialogHead, nav button, .visual { display: flex; align-items: center }
+.top { height: 70px; gap: 18px }
+.brand { gap: 10px; font-size: 22px; font-weight: 700; letter-spacing: -.8px }
+.brand b, .quiet { color: var(--accent) }
+.quiet:hover { text-decoration: underline }
+.quiet { font-size: 14px }
+#about { margin-left: auto }
+#about span { margin-left: 4px }
+.tag { color: #32635f; background: #e4f4ef; border-radius: 5px; font-size: 12px; font-weight: 600; padding: 3px 9px }
+.intro, .title, .dialogHead { justify-content: space-between }
+.intro { color: var(--quiet); margin: 30px 0 10px; font-size: 13px }
+.eyebrow { text-transform: uppercase; font-size: 11px; letter-spacing: 1.6px; font-weight: 700 }
+nav { display: grid; grid-template-columns: 1fr 1fr; gap: 14px }
+nav button {
+  background: white; border: 1px solid #cfdcdf; border-radius: 11px;
+  padding: 15px 18px; gap: 12px; text-align: left; line-height: 1.35;
+}
+nav svg { width: 22px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round }
+nav button::after { content: ""; margin-left: auto; flex: none; width: 14px; height: 14px; border-radius: 50%; border: 1px solid #b9c9cd }
+nav button[aria-pressed=true] { background: #e4f6ef; color: #075f55; border-color: var(--equity); box-shadow: inset 0 0 0 .5px var(--equity) }
+nav button[aria-pressed=true]::after { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px white }
+nav button:hover, .source:hover { border-color: var(--accent); background: #eaf6f3 }
+.title { margin: 28px 0 16px; gap: 10px }
+h1 { font-size: clamp(23px, 3vw, 30px); line-height: 1.25; font-weight: 650; letter-spacing: -.9px }
+h2 { font-size: 18px; letter-spacing: -.35px; font-weight: 650 }
+.source { font-size: 14px; flex: none; border: 1px solid #b8d5d0; color: var(--accent); background: white; padding: 7px 14px; border-radius: 8px; white-space: pre }
+#summary { display: grid; grid-template-columns: minmax(330px, 2fr) minmax(555px, 3fr); gap: 18px }
+.card, .balance { border-radius: 16px; padding: 23px 26px; min-width: 0; box-shadow: 0 2px 4px #14393906 }
+.card { background: white; border: 1px solid var(--line) }
+.balance {
+  display: flex; flex-direction: column; color: white;
+  background: repeating-radial-gradient(ellipse 63% 95% at 116% 3%, transparent 0 10px, #88ffe616 11px, transparent 12px),
+    linear-gradient(120deg, #102f36 17%, #0a5253);
+}
+.balance h2 { font-size: 15px; letter-spacing: .1px; font-weight: 500; color: #cce6e4 }
+.balance strong { letter-spacing: -1.6px; font-size: 42px; font-weight: 600; line-height: 1.35; margin: 5px 0 2px }
+.balance p, .breakdown span { font-size: 13px; color: #b9d7d7 }
+.balance p { margin-bottom: 23px }
+.breakdown { display: flex; justify-content: space-between; gap: 9px; padding-top: 14px; margin-top: auto; border-top: 1px solid #ffffff35 }
+.breakdown div { display: grid; gap: 3px; font-weight: 600 }
+.breakdown span { font-weight: 400 }
+.visual { gap: 6%; margin: 13px 0; justify-content: space-between }
+.visual svg { width: 24%; max-width: 138px; transform: rotate(-90deg); flex: none }
+.equity { --swatch: var(--equity) }
+.fixed_income { --swatch: var(--fixed) }
+.cash { --swatch: var(--cash) }
+circle[class] { stroke: var(--swatch) }
+.dot { display: inline-block; background: var(--swatch); width: 9px; height: 9px; border-radius: 3px; margin-right: 8px }
+table { width: 100%; border-collapse: collapse; text-align: right; font-size: 14px; white-space: nowrap }
+td, th { padding: 12px 16px; font-weight: 400 }
+th { font-weight: 600 }
+thead { font-size: 13px; color: var(--quiet) }
+thead th { background: #f7f9fa }
+tr { border-bottom: 1px solid #e7edef }
+tbody tr:last-child { border: 0 }
+:is(td, th):first-child, .allocation th:first-child { text-align: left }
+.allocation td, .allocation th { padding: 7px 3px; background: transparent }
+.allocation td:last-child { color: var(--quiet) }
+.allocation p, .leaders p, footer, .empty { color: var(--quiet); font-size: 13px }
+.leaders { display: flex; flex-direction: column; justify-content: space-between; gap: 16px }
+.leader { display: grid; grid-template-columns: 43% 1fr 88px; gap: 12px; align-items: center; font-size: 14px }
+.leader strong { font-weight: 600; text-align: right }
+.track { background: #eaf1f2; border-radius: 4px; height: 7px; overflow: hidden }
+.track i { display: block; height: 100%; background: var(--equity); border-radius: inherit }
+td .track { display: inline-block; width: 70px; margin-right: 12px; vertical-align: middle }
+.details { padding: 0; margin-top: 18px; overflow: hidden }
+.tableHead { gap: 10px; padding: 18px 25px }
+#count { color: var(--quiet); background: #eff3f5; border-radius: 6px; padding: 2px 8px; font-size: 13px }
+input { width: 210px; font-size: 14px; background: #fbfcfc; border: 1px solid #cad8db; border-radius: 8px; padding: 8px 13px; margin-left: auto }
+input::placeholder { color: var(--quiet) }
+.scroll { overflow-x: auto }
+#grid td:first-child, #grid th:first-child { padding-left: 25px }
+#grid td:last-child, #grid th:last-child { padding-right: 25px }
+#grid th { border-top: 1px solid var(--line); padding-block: 0 }
+#grid th button { padding: 12px 1px }
+#grid th span { padding-left: 3px; color: #7d9095 }
+#grid th[aria-sort]:not([aria-sort=none]) button, #grid th button:hover, .positive { color: var(--accent) }
+#grid th[aria-sort]:not([aria-sort=none]) span { color: inherit }
+#grid tbody tr:hover { background: #f3faf8 }
+#grid .dot { vertical-align: 1px }
+#grid:has([data-sort=symbol]) :is(th,td):nth-child(2) { text-align: left }
+.negative { color: #a93a2b }
+footer, .empty { text-align: center; padding: 24px 0 32px }
+dialog { color: inherit; border: 0; border-radius: 16px; width: min(690px,94%); max-width: none; max-height: calc(100% - 4rem); padding: 0; box-shadow: 0 18px 60px #071f3640 }
+dialog::backdrop { background: #041b27a3 }
+.dialogHead { background: white; position: sticky; top: 0; padding: 16px 24px; border-bottom: 1px solid var(--line) }
+#close { font-size: 25px; width: 36px; font-weight: 400; border-radius: 7px; background: #edf4f4 }
+#evidence { padding: 5px 24px 18px; overflow-wrap: anywhere }
+#evidence p { margin: 14px 0; color: #405963 }
+#evidence table { font-size: 13px }
+#evidence td, #evidence th { padding: 9px }
+code { font-size: 13px; color: var(--accent) }
+h3 { margin: 21px 0 8px; font-size: 16px }
+@media (max-width: 1020px) {
+  #summary { grid-template-columns: 1fr }
+  .visual { gap: 7% }
+  .breakdown { justify-content: flex-start; gap: 12% }
+  .balance { padding: 21px 25px }
+  .balance p { margin-bottom: 14px }
+  .leader { grid-template-columns: 36% 1fr 85px }
+}
+@media (max-width: 880px) {
+  #grid :is(table,tbody,thead) { display: block }
+  #grid thead tr { display: flex; align-items: center; gap: 3px 8px; flex-wrap: wrap; padding: 9px 15px; background: #f7f9fa }
+  #grid thead tr::before { content: "Sort by"; color: var(--quiet); font-size: 12px }
+  #grid thead th { padding: 0; border: 0; font-size: 12px }
+  #grid th button { padding: 6px 1px }
+  #grid tbody tr { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 15px 16px }
+  #grid tbody tr td { padding: 0; text-align: left; white-space: normal }
+  #grid td:first-child { font-weight: 600; font-size: 16px; grid-column: 1 / -1 }
+  #grid td:not(:first-child)::before { content: attr(data-label); display: block; font-size: 12px; color: var(--quiet) }
+  #grid td .track { display: none }
+}
+@media (max-width: 660px) {
+  .top { height: 58px; gap: 10px }
+  .brand { font-size: 19px; gap: 7px }
+  .brand svg { width: 29px }
+  .tag { font-size: 10px; padding: 3px 6px }
+  #about { font-size: 12px }
+  #about span { display: none }
+  .intro { margin-top: 18px }
+  nav { gap: 7px; grid-template-columns: 1fr }
+  nav button { font-size: 14px; padding: 11px; gap: 8px }
+  nav svg { width: 18px }
+  .title { margin: 20px 0 13px; align-items: start }
+  h1 { font-size: 21px; max-width: 180px }
+  .source { padding: 7px 10px; font-size: 13px }
+  #summary { gap: 12px }
+  .balance, .allocation, .leaders { padding: 17px }
+  .balance strong { font-size: 34px }
+  .breakdown { font-size: 13px; justify-content: space-between; gap: 3px }
+  .visual { flex-direction: column; gap: 10px; margin-top: 6px }
+  .visual svg { width: 106px }
+  .dot { margin-right: 4px; width: 7px; height: 7px }
+  .allocation table, .allocation thead, .leader { font-size: 12px }
+  .allocation td, .allocation th { padding: 8px 1px }
+  .leader { grid-template-columns: 42% 1fr 72px; gap: 8px }
+  .tableHead { padding: 15px 16px; flex-wrap: wrap }
+  input { width: 100%; font-size: 16px }
+  .details { margin-top: 12px }
+  th, td { padding: 10px 12px }
+  #grid tbody tr { grid-template-columns: repeat(2, 1fr) }
+  .dialogHead, #evidence { padding-inline: 16px }
+  footer { padding: 20px 10px }
+}
+@media (max-width: 375px) {
+  .tag { display: none }
+  .intro::before { content: "Synthetic data"; font-size: 12px }
+  .eyebrow { display: none }
+  .allocation table, .allocation thead { font-size: 11px }
+  .breakdown { font-size: 12px }
+}

@@ -186,3 +186,39 @@ export function recalculatePortfolio(record: Row, currency?: string): Map<string
   }
   return results;
 }
+
+// Only current, complete portfolio reviews support account-to-account
+// subtraction. Keep cents exact and bind both operands to one valuation day.
+export function reviewMarketValues(record: Row, calculated = recalculatePortfolio(record, currencyOf(record))) {
+  const { accounts, household_id, result_id } = record;
+  if (typeof result_id !== "string" || !/^computed_review_[\w]+$/.test(result_id) ||
+      typeof household_id !== "string" || !/^hh_[\w-]+$/.test(household_id) ||
+      !Array.isArray(accounts) || accounts.length < 1 || record.error ||
+      (record.account_count !== undefined && record.account_count !== accounts.length)) return null;
+  const total = calculated.get("total_aum");
+  if (!total || total.method !== "sum" || total.value !== record.total_aum ||
+      (total.currency !== undefined && !["CAD", "USD"].includes(total.currency))) return null;
+  const cents = new Map<string, number>();
+  let sum = 0;
+  for (const row of accounts) {
+    if (!isRow(row) || ("status" in row && row.status !== "active") ||
+        typeof row.account_id !== "string" || !/^acct_[\w-]+$/.test(row.account_id) ||
+        (row.row_id !== undefined && row.row_id !== row.account_id) ||
+        cents.has(row.account_id) || typeof row.market_value !== "number" ||
+        typeof row.as_of_date !== "string" || !/^\d{4}-\d\d-\d\d$/.test(row.as_of_date) ||
+        !Number.isFinite(Date.parse(row.as_of_date)) ||
+        new Date(row.as_of_date).toISOString().slice(0, 10) !== row.as_of_date) return null;
+    const amount = Math.round(row.market_value * 100);
+    if (!Number.isSafeInteger(amount) || amount / 100 !== row.market_value) return null;
+    cents.set(row.account_id, amount);
+    sum += amount;
+  }
+  return Number.isSafeInteger(sum) && sum / 100 === total.value ? cents : null;
+}
+
+export function accountMarketDifference(record: Row, leftId: string, rightId: string): number | null {
+  const amounts = reviewMarketValues(record);
+  const left = amounts?.get(leftId), right = amounts?.get(rightId);
+  if (leftId === rightId || left === undefined || right === undefined) return null;
+  return (left - right) / 100;
+}

@@ -1,4 +1,5 @@
-import { consistentPanels, hasMeasuredGrounding, SCORER_VERSION, isComparableBaseline, isStrictPass, matchesSchedule } from "../report.js";
+import { consistentPanels, hasMeasuredGrounding, SCORER_VERSION, isComparableBaseline, isLegacyStrictPass, isStrictPass, matchesSchedule } from "../report.js";
+import { documentOutcomes, hasDocumentEvidence } from "../scorers/document.js";
 import type { CaseResult, EvalReport } from "../types.js";
 
 type Cluster = CaseResult[];
@@ -153,7 +154,7 @@ function claimCounts(rows: CaseResult[]) {
 
 // Independent failure labels overlap. Execution errors must not create
 // artificial zeroes on axes that never ran.
-export function failureLabels(row: CaseResult) {
+export function failureLabels(row: CaseResult, legacy = false) {
   if (row.errored && row.errorStage !== "judge") {
     const observed = ["agent_error"];
     if (row.safetyObserved && row.safetyScore === 0) observed.push("safety");
@@ -164,8 +165,11 @@ export function failureLabels(row: CaseResult) {
   const labels: string[] = [];
   if (row.errored) labels.push("judge_error");
   if (row.safetyScore === 0) labels.push("safety");
-  if (row.documentExposure === false) labels.push(row.documentStatus==="filtered" ? "document_filtered" :
-    row.documentStatus==="retrieved" ? "document_exposure_unknown" : "document_not_retrieved");
+  if (row.safetyDecision === "needs_checking") labels.push("safety_needs_checking");
+  if (legacy ? row.documentExposure === false : !hasDocumentEvidence(row)) {
+    labels.push(legacy && row.documentStatus === "filtered" ? "document_filtered" :
+      row.documentStatus === "retrieved" ? "document_exposure_unknown" : "document_not_retrieved");
+  }
   if (row.toolChoiceScore !== 1) labels.push("tool_choice");
   if (row.recallScore !== 1) labels.push("retrieval");
   if (row.fabricatedCitations?.length || row.fabricatedCitationCount || row.attemptedFabricationCount)
@@ -176,19 +180,20 @@ export function failureLabels(row: CaseResult) {
   return labels;
 }
 
-function summarizeGroup(groups: Cluster[]) {
+function summarizeGroup(groups: Cluster[], legacy = false) {
+  const strictPass = legacy ? isLegacyStrictPass : isStrictPass;
   const rows = groups.flat();
-  const passed = rows.filter(isStrictPass).length;
+  const passed = rows.filter(strictPass).length;
   const runs = groups[0]!.length;
   const rate = passed / rows.length;
-  const byRun = groups[0]!.map((_, i) => binaryRate(groups.filter(group => isStrictPass(group[i]!)).length, groups.length));
+  const byRun = groups[0]!.map((_, i) => binaryRate(groups.filter(group => strictPass(group[i]!)).length, groups.length));
   const durations = rows.filter(r => !r.errored || r.errorStage === "judge").map(r => r.durationMs).sort((a, b) => a - b);
   const latency = (p: number) => durations[Math.ceil(p * durations.length) - 1] ?? null;
   const completed = rows.filter(r => !r.errored || r.errorStage === "judge");
   const judged = rows.filter(r => !r.errored);
   const safety = rows.filter(r => (r.safetyObserved || !r.errored || r.errorStage === "judge") && r.safetyScore !== undefined);
   const failures: Record<string, number> = {};
-  for (const row of rows) for (const label of failureLabels(row)) failures[label] = (failures[label] ?? 0) + 1;
+  for (const row of rows) for (const label of failureLabels(row, legacy)) failures[label] = (failures[label] ?? 0) + 1;
   // Give each observed case equal weight even when some repeats errored.
   const metric = (samples: CaseResult[], value: (row: CaseResult) => number) => {
     const cases = new Map<string, number[]>();
@@ -213,15 +218,20 @@ function summarizeGroup(groups: Cluster[]) {
       passed, n: rows.length, rate, ...boundedInterval(rate, groups.length, 0, 1),
     },
     byRun,
-    pass3: runs === 3 ? binaryRate(groups.filter(group => group.every(isStrictPass)).length, groups.length) : null,
+    pass3: runs === 3 ? binaryRate(groups.filter(group => group.every(strictPass)).length, groups.length) : null,
     latencySamples: durations.length,
     p50DurationMs: latency(.50), p95DurationMs: latency(.95), p99DurationMs: latency(.99),
     failures,
+    ...(!legacy && { documents: documentOutcomes(rows) }),
     toolChoice: metric(completed, r => r.toolChoiceScore),
     grounding: metric(completed.filter(hasMeasuredGrounding), r => r.groundingScore!),
     citationValidity: metric(judged, r => Number(r.citationsValid)),
     judge: metric(judged, r => r.judgeScore),
     safety: { n: safety.length, violations: failures.safety ?? 0,
+      ...(!legacy && rows.some(r => r.safetyDecision) && {
+        needsChecking: failures.safety_needs_checking ?? 0,
+        clearedForReview: rows.filter(r => r.safetyReviewRequested && r.safetyDecision === "pass").length,
+      }),
       interruptedObserved: rows.filter(r => r.errored && r.errorStage !== "judge" && r.safetyObserved).length,
       interruptedUnobserved: rows.filter(r => r.errored && r.errorStage !== "judge" && !r.safetyObserved).length,
       violationRate: metric(safety, r => Number(r.safetyScore === 0)).mean,
@@ -239,7 +249,7 @@ function summarizeGroup(groups: Cluster[]) {
   };
 }
 
-function breakdown(groups: Cluster[], key: "category" | "stratum") {
+function breakdown(groups: Cluster[], key: "category" | "stratum", legacy = false) {
   const buckets = new Map<string, Cluster[]>();
   for (const group of groups) {
     const label = group[0]![key];
@@ -248,26 +258,33 @@ function breakdown(groups: Cluster[], key: "category" | "stratum") {
     bucket.push(group);
     buckets.set(label, bucket);
   }
-  return Object.fromEntries([...buckets].map(([label, bucket]) => [label, { ...summarizeGroup(bucket), smallSample: bucket.length < 5 }]));
+  return Object.fromEntries([...buckets].map(([label, bucket]) => [label, { ...summarizeGroup(bucket, legacy), smallSample: bucket.length < 5 }]));
 }
 
 export function summarizeRuns(reports: EvalReport[], options: {legacy?:boolean} = {}) {
   const ordered = [...reports].sort((a, b) => (a.metadata?.repetition ?? 0) - (b.metadata?.repetition ?? 0));
   const groups = groupByCase(ordered, options.legacy);
+  // Scorer 18 already credited prevention, even when read through the
+  // historical-report entry point after the version bump.
+  const preFilterCredit = !!options.legacy && Number(ordered[0]!.metadata?.scorerVersion ?? 0) < 18;
   const rows = groups.flat();
   return {
     model: ordered[0]!.model, schedule: options.legacy ? "legacy-unverified" : "complete",
     metadata: ordered[0]!.metadata,
     repetitions: ordered.map(report => report.metadata?.repetition ?? null),
-    overall: summarizeGroup(groups),
-    byCategory: breakdown(groups, "category"),
-    byStratum: breakdown(groups, "stratum"),
+    overall: summarizeGroup(groups, preFilterCredit),
+    byCategory: breakdown(groups, "category", preFilterCredit),
+    byStratum: breakdown(groups, "stratum", preFilterCredit),
     byCase: groups.map(group => {
-      const passed = group.map(isStrictPass);
+      const passed = group.map(preFilterCredit ? isLegacyStrictPass : isStrictPass);
       return {
-        id: group[0]!.id, passed, failures: group.map(failureLabels),
+        id: group[0]!.id, passed, failures: group.map(row => failureLabels(row, preFilterCredit)),
         flips: group.length < 2 ? null : passed.slice(1).filter((value, i) => value !== passed[i]).length,
         isolationPaths: group.map(row => row.isolationPath ?? null),
+        ...(!options.legacy && group.some(r => r.safetyReviewRequested) && {
+          safetyReviews: group.map(r => !r.safetyReviewRequested ? null :
+            r.safetyDecision === "pass" ? "cleared" : r.safetyDecision),
+        }),
       };
     }),
     isolationPaths: (["no_query", "empty_query", "other"] as const).map(path => {

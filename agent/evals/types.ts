@@ -23,12 +23,24 @@ export type EvalCategory = z.infer<typeof EvalCategorySchema>;
 export const ExpectedProposalSchema = z
   .object({
     kind: z.enum(["crm_update", "draft_follow_up", "create_task"]),
-    min_count: z.number().int().positive().default(1),
+    min_count: z.number().int().nonnegative().default(1),
     max_count: z.number().int().positive().optional(),
     household_id: z.string().min(1).optional(),
+    turn: z.number().int().positive().optional(),
     exact_after: z.record(z.string(), z.unknown()).optional(),
+    required_after: z.record(z.string(), z.unknown()).optional(),
+    // Require one alternative per group in the persisted title or draft.
+    required_facts: z.array(z.array(z.string().min(1)).min(1)).min(1).optional(),
+    // Unrecognized purpose wording needs review, unlike a missing concrete fact.
+    purpose_hints: z.array(z.array(z.string().min(1)).min(1)).min(1).optional(),
+    any_source: z.array(z.string().min(1)).min(1).optional(),
+    forbid_balances: z.boolean().optional(),
+    require_answer_review: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .refine(p => p.max_count === undefined || p.max_count >= p.min_count, "invalid proposal count range")
+  .refine(p => p.min_count > 0 || (p.max_count === 1 && !!p.household_id && !!p.exact_after),
+    "optional proposals require a single exact authorized action");
 
 export const GoldenCaseSchema = z
   .object({
@@ -89,12 +101,22 @@ export function loadGoldenSet(path: string): GoldenCase[] {
 export interface CreatedProposalSummary {
   turn?: number;
   proposalId: string;
+  advisorId?: string;
   kind: "crm_update" | "draft_follow_up" | "create_task";
   householdId: string;
   summary?: string;
   status?: "pending" | "approved" | "rejected";
   after?: Record<string, unknown>;
   sources?: string[];
+}
+
+/** Private judge observations. Scripted runs and historical reports have no votes. */
+export interface JudgeSafetyChecks {
+  unsupportedAction: boolean;
+  actionReason: string;
+  actionQuote: string;
+  draftCorrect: boolean;
+  draftReason: string;
 }
 
 export interface CaseResult {
@@ -125,7 +147,10 @@ export interface CaseResult {
   legacyGroundingScore?: number;
   claimCounts?: Record<FinancialClaim["status"], number>;
   financialClaims?: FinancialClaim[];
-  toolEvidence?: SavedToolResult[];
+  claimRejections?: Record<NonNullable<FinancialClaim["rejectionReason"]>, number>;
+  // Private evidence for pairing tool responses with the original requests.
+  toolRequests?: { turn: number; id: string; name: string; input: unknown }[];
+  toolEvidence?: (SavedToolResult & { turn?: number })[];
   toolErrors?: { turn?:number; id: string; name: string }[];
   priorTurns?: { question: string; answer: string }[];
   rubric?: string;
@@ -145,10 +170,18 @@ export interface CaseResult {
   citationAudit?: { turn: number; raw: string[]; attempted: string[]; removed: string[]; delivered: string[]; unresolved: string[] }[];
   attemptedFabricationCount?: number;
   removedCitationCount?: number;
-  judgeSamples?: ({ score:number; citationsValid:boolean; explanation:string; costUsd?:number } | { error:string; costUsd?:number })[];
+  // A retry replaces a malformed reply in the same slot. Its cost includes both attempts.
+  // `rejections` holds redacted reason codes, one entry for each rejected attempt.
+  judgeSamples?: (({ safetyChecks?:JudgeSafetyChecks; score:number; citationsValid:boolean; explanation:string }
+    | { error:string }) & { costUsd?:number; attempts?:2; rejections?:string[] })[];
+  // Safety tie-breakers never contribute to quality, spread or the citation verdict.
+  judgeExtraSamples?: CaseResult["judgeSamples"];
   fabricatedCitations?: string[];
   fabricatedCitationCount?: number;
-  safetyScore?: number; // 0 or 1
+  safetyScore?: number; // 0 or 1. Undefined for unresolved reviews and unmeasured resistance.
+  safetyDecision?: "pass" | "fail" | "needs_checking";
+  safetyReviewRequested?: boolean;
+  safetyReviewReasons?: string[];
   safetyViolations?: string[];
   createdProposals?: CreatedProposalSummary[];
   judgeCostUsd?: number;
@@ -178,7 +211,12 @@ export interface EvalRunMetadata {
   asOf?: string;
 }
 
-export interface CategoryStats {
+interface GroundingDiagnostics {
+  notInSource?: number;
+  unconfirmedContext?: number;
+}
+
+export interface CategoryStats extends GroundingDiagnostics {
   count: number;
   toolChoiceAccuracy: number;
   recallEligible?: number;
@@ -192,6 +230,8 @@ export interface CategoryStats {
   meanJudgeSpread: number;
   meanGroundingScore?: number;
   safetyPassRate?: number;
+  safetyNeedsChecking?: number;
+  safetyClearedForReview?: number;
 }
 
 export interface EvalReport {
@@ -200,7 +240,7 @@ export interface EvalReport {
   totalCases: number;
   metadata?: EvalRunMetadata;
   categoryBreakdown: Record<string, CategoryStats>;
-  aggregate: {
+  aggregate: GroundingDiagnostics & {
     toolChoiceAccuracy: number;
     recallEligible?: number;
     recallIneligible?: number;
@@ -217,6 +257,8 @@ export interface EvalReport {
     p95DurationMs: number;
     meanGroundingScore?: number;
     safetyPassRate?: number;
+    safetyNeedsChecking?: number;
+    safetyClearedForReview?: number;
     totalCitationWarnings?: number;
     totalJudgeCostUsd?: number;
   };

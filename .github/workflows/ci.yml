@@ -93,6 +93,7 @@ jobs:
       - name: Check financial controls and reject incorrect prose mappings
         run: |
           node --test scripts/phase4d/prose-integrity.test.mjs
+          node --import tsx --test scripts/phase8/*.test.mjs
           node --import tsx scripts/check-claim-controls.mjs > "$RUNNER_TEMP/claim-controls.json"
 
       - name: Agent production build
@@ -105,6 +106,8 @@ jobs:
             --warehouse financial_engine.db \
             --node-modules node_modules \
             --out /tmp/ci-lambda-bundle
+          node scripts/package-lambda.mjs --profile portfolio --node-modules node_modules --out /tmp/ci-lambda-bundle
+          test ! -e /tmp/ci-lambda-bundle/data/financial_engine.db
           rm -rf /tmp/ci-lambda-bundle
 
       - name: Web typecheck
@@ -119,9 +122,11 @@ jobs:
         working-directory: web
         run: npm test
 
-      - name: Web production build
-        working-directory: web
-        run: npm run build
+      - name: Build the versioned frontend and rehearse deployment without AWS credentials
+        run: |
+          export REHEARSAL_ID="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          npm run build --workspace web -- --base="/releases/$REHEARSAL_ID/"
+          REHEARSAL_DIST=web/dist node --test scripts/release/*.test.mjs
 
   # Real Postgres 16 + pgvector + Row-Level Security verification for Phase 3:
   # generates the 60-household synthetic advisor book, runs SQL migrations,
@@ -196,6 +201,31 @@ jobs:
           node --import tsx ../scripts/check-owner-upgrade.mjs
           test -s "$UPGRADE_REPORT"
 
+      - name: Verify two portfolio identities on the isolated Postgres service
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: ci_postgres_password
+          PORTFOLIO_DEMO: "true"
+          RETRIEVAL_MODE: local
+          DB_APP_ROLE: ledgerlens_app
+          DB_RO_ROLE: ledgerlens_ro
+        run: |
+          set -euo pipefail
+          npm run build --workspace agent
+          createdb ledgerlens_portfolio_ci
+          DATABASE_URL="postgres://postgres:$PGPASSWORD@127.0.0.1:5432/ledgerlens_portfolio_ci" \
+            node agent/dist/db/seed.js .demo/advisor_book/book.json
+          export DEMO_SUBJECT="$(node -p 'crypto.randomUUID()')"
+          export SECOND_SUBJECT="$(node -p 'crypto.randomUUID()')"
+          psql -X -d ledgerlens_portfolio_ci -v demo_subject="$DEMO_SUBJECT" \
+            -v second_subject="$SECOND_SUBJECT" -f infra/aws/portfolio-login.sql
+          password="$(node -p 'crypto.randomUUID()')"
+          psql -X -d ledgerlens_portfolio_ci -c "ALTER ROLE ledgerlens_portfolio PASSWORD '$password'"
+          unset PGUSER PGPASSWORD DB_APP_ROLE DB_RO_ROLE
+          DATABASE_URL="postgres://ledgerlens_portfolio:$password@127.0.0.1:5432/ledgerlens_portfolio_ci" \
+            node scripts/smoke/local-portfolio.mjs
+
       - name: Retain verified PostgreSQL check summaries
         uses: actions/upload-artifact@v4
         with:
@@ -222,6 +252,17 @@ jobs:
       - run: npm ci
       - name: Install Chromium
         run: npm exec --workspace web -- playwright install --with-deps chromium
+      - name: Test both saved portfolio answers with networking disabled
+        run: |
+          node --test infra/static-site/viewer-request.test.mjs
+          npm run test:static
+      - name: Save the standalone static demo
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledgerlens-static-demo
+          path: dist/portfolio/index.html
+          if-no-files-found: error
+          retention-days: 14
       - name: Start the seeded advisor demo with the fake model
         run: $COMPOSE up --build -d --wait --wait-timeout 300 web
       - name: Exercise the advisor journeys through nginx
@@ -347,3 +388,9 @@ jobs:
       - name: Validate
         working-directory: infra/aws
         run: terraform validate
+
+      - name: Check the portfolio budget and traffic controls offline
+        working-directory: infra/aws
+        run: |
+          node --test check-account.test.mjs
+          terraform test
