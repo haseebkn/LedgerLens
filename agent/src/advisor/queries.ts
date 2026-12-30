@@ -33,6 +33,12 @@ export class AmbiguousHousehold extends Error {
   }
 }
 
+// Keep the entire joint name. Looking up only one member or a surname can
+// select a different household, especially before a proposal is created.
+function jointName(name: string) {
+  return name.replace(/\s+(?:and|&)\s+/gi, " & ");
+}
+
 /** Resolves either an exact household_id or a case-insensitive household/member name within RLS. */
 export async function resolveHousehold(
   client: PoolClient,
@@ -55,11 +61,11 @@ export async function resolveHousehold(
         `SELECT DISTINCT h.household_id, h.name
          FROM households h
          LEFT JOIN household_members m ON m.household_id = h.household_id
-         WHERE strpos(' ' || lower(h.name) || ' ', ' ' || lower($1::text) || ' ') > 0
+         WHERE strpos(' ' || replace(lower(h.name), ' and ', ' & ') || ' ', ' ' || lower($2::text) || ' ') > 0
             OR strpos(' ' || lower(m.full_name) || ' ', ' ' || lower($1::text) || ' ') > 0
          ORDER BY h.name ASC
          LIMIT 10`,
-        [pattern],
+        [pattern, jointName(pattern)],
       )
     ).rows;
 
@@ -76,7 +82,7 @@ export async function resolveHousehold(
     return { householdId: matches[0]!.household_id, name: matches[0]!.name };
   }
   // Prefer exact case-insensitive household name match before failing ambiguously.
-  const exactNames = matches.filter((r) => r.name.toLowerCase() === input.toLowerCase());
+  const exactNames = matches.filter((r) => jointName(r.name).toLowerCase() === jointName(input).toLowerCase());
   // A capped candidate page cannot prove that an exact name is unique.
   if (matches.length < 10 && exactNames.length === 1) {
     return { householdId: exactNames[0]!.household_id, name: exactNames[0]!.name };
@@ -99,7 +105,7 @@ export async function findClients(
   const holding = params.holding?.trim().toUpperCase() || null;
   const minAum = params.minAum ?? null;
   const lastReviewBefore = params.lastReviewBefore ?? null;
-  const namePattern = params.name?.trim() || null;
+  const namePattern = params.name?.trim() ? jointName(params.name.trim()) : null;
   const limit = Math.max(1, Math.min(100, params.limit ?? 50));
 
   const sql = `
@@ -144,7 +150,7 @@ export async function findClients(
     WHERE ($1::text IS NULL OR p.household_id IS NOT NULL)
       AND ($2::double precision IS NULL OR COALESCE(a.total_aum, 0) >= $2)
       AND ($3::date IS NULL OR h.last_review_date < $3)
-      AND ($4::text IS NULL OR strpos(lower(h.name), lower($4::text)) > 0)
+      AND ($4::text IS NULL OR strpos(replace(lower(h.name), ' and ', ' & '), lower($4::text)) > 0)
     ORDER BY COALESCE(a.total_aum, 0) DESC, h.name ASC
     LIMIT $5
   `;

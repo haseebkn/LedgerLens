@@ -15,6 +15,23 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 46
+
+This version has **offline checks only**. The [Phase 8 results](phase8-results.md), independent grades, judge prompt and release thresholds are unchanged.
+
+- Joint household searches understand both “and” and “&”. The resolver still checks the entire name within the advisor's book and rejects duplicate exact matches before a proposal can be created.
+- A current, complete review can render `cash.account_share` using account cash balances divided by total active AUM. This excludes cash-equivalent securities from the numerator. The `ASSET.comparison` table shows household market value, actual weight, policy weight and the signed gap. Both outputs must pass the financial checker before display.
+- A single cited household lookup can correct an explicitly labelled review date from its calendar. A return gap can receive both citations when the two quoted returns and the signed comparison verify against the same dated accounts.
+- The checker distinguishes account values from holding values, actual weights from targets, advisor-supplied benchmarks from portfolio facts, and gross movement from signed net flows. The historical query instructions require a resolved household ID and dated account rows. A name search alone cannot prove a historical total.
+
+### Offline replay
+
+The replay used the saved development answers and tool results across 285 conversations and 315 turns. It rebuilt thread evidence, applied eligible first-turn citation repairs and checked each financial claim. Of 101 originally flagged figures across 62 conversations, 57 remained flagged across 35 conversations and 21 distinct questions. There were no newly flagged previously verified figures. The replay left flags on two of 160 archived baseline answers from scorers 41 through 45, both from scorer 44. All 32 answers from scorer 45 cleared this financial check.
+
+The remaining flags include unproven historical query populations, uncited estimates, and statements that mix several account or transaction claims. The replay cannot distinguish all checker errors from answer errors. Direct checks of the new cash and allocation formats passed against all six corresponding development tool results. Those checks used explicit rendering requests. They do not measure the model's choice of tools or response format.
+
+Compact JSON reduced the recorded development tool payloads from 639,502 to 508,336 characters without removing fields. The advisor prompt was also shortened. Neither character count nor replay establishes token cost, latency, judge decisions or a passing live score. No final-set answers were replayed.
+
 ## Scorer 45
 
 The scorer 44 baseline failed on grounding. Six figures across four answers were flagged. A profile lookup by shared surname can now corroborate a draft when the search, profile and receipt identify the same household. If the draft recap gives a duration, the meeting and draft must support it. The financial checker also reads parenthesized target lists and task counts followed by an overlap remark. The prompt asks for concise monthly comparisons and cautions against treating a yearly aggregate as proof of an individual deposit.

@@ -1,11 +1,12 @@
 // Structured advisor review. Render only from authorized tool results.
-// Never change a model-supplied figure, copy a nearby citation or run SQL.
+// Never replace a supplied amount, copy a nearby citation or run SQL.
 import { NO_HOUSEHOLD_MATCH, NO_NOTE_MATCH } from "./citations.js";
 import { createResultId } from "./result-id.js";
+import { readCalendar, renderReviewDates } from "./review-dates.js";
 import { accountMarketDifference, currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { z } from "zod/v4";
 import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
-import { citeAllocation, citeHouseholdMatches, currentRequest } from "./answer-citations.js";
+import { citeAllocation, citeHouseholdMatches, citeReturnGap, currentRequest } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
 import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote, dropTaskAttribution, resolveCustodianCorrection } from "./prose-citations.js";
@@ -76,14 +77,29 @@ export function reviewFact(input:unknown, field:string) {
   if (new Set(data.accounts.map(a=>a.account_id)).size!==data.accounts.length)
     throw Error("Duplicate account");
   const difference = /^market_difference\.(acct_[\w-]+)\.(acct_[\w-]+)$/.exec(field);
-  if (difference || field === "cash.breakdown" || field === "aum.breakdown") {
-    return accountBreakdown(input as Record<string,unknown>, data.result_id, field === "cash.breakdown", difference);
+  if (difference || field === "cash.breakdown" || field === "cash.account_share" || field === "aum.breakdown") {
+    return accountBreakdown(input as Record<string,unknown>, data.result_id, field.startsWith("cash."), difference, field==="cash.account_share");
   }
   const {actual,target,drift_pct}=data.allocation;
   let body:string | undefined;
   for (const a of asset) {
     const key=(a+"_pct") as keyof typeof target;
     const name=a.replace("_"," ");
+    if (field===a+".comparison" && target[key]!==null && drift_pct[a]!==null) {
+      // The market value column is the denominator of the weight, never
+      // the value of just the asset class being compared.
+      if (!reviewMarketValues(input as ToolRow)) throw Error("Incomplete portfolio comparison");
+      const label=name[0]!.toUpperCase()+name.slice(1);
+      const table=["| Market value | "+label+" weight (% of total AUM) | Policy (target) weight | Gap | Source |",
+        "|---|---|---|---|---|",
+        "| "+money(data.total_aum)+" | "+actual[key].toFixed(2)+"% | "+target[key].toFixed(2)+"% | "+
+          drift_pct[a].toFixed(2)+" pp | ["+data.result_id+"] |"].join("\n");
+      const claims=verifyFinancialClaims(table,extractEvidence(JSON.stringify(input)));
+      const fields=["total_aum","allocation.actual."+key,"allocation.target."+key,"allocation.drift_pct."+a];
+      if (claims.length!==fields.length || claims.some((c,i)=>c.field!==fields[i] ||
+          c.status!=="verified" || c.sourceIds[0]!==data.result_id)) throw Error("Inconsistent portfolio comparison");
+      return table;
+    }
     if (field===a+".drift" && drift_pct[a]!==null) body=name+" drift is "+drift_pct[a].toFixed(2)+" pp";
     if (field===a+".actual") body=name+" actual allocation is "+actual[key].toFixed(2)+"%";
     if (field===a+".target" && target[key]!==null) body=name+" target is "+target[key].toFixed(2)+"%";
@@ -111,7 +127,7 @@ export function reviewFact(input:unknown, field:string) {
 
 // Only the ordered IDs come from the model. Render all inputs and the
 // result together or withhold the entire comparison on any evidence gap.
-function accountBreakdown(record:ToolRow, id:string, cash:boolean, difference:RegExpExecArray|null) {
+function accountBreakdown(record:ToolRow, id:string, cash:boolean, difference:RegExpExecArray|null, share=false) {
   const rows = z.array(z.object({
     account_id:z.string(), account_type:accountType.optional(), as_of_date:z.iso.date(),
     market_value:z.number(), cash_balance:cash ? z.number() : z.unknown(),
@@ -145,10 +161,22 @@ function accountBreakdown(record:ToolRow, id:string, cash:boolean, difference:Re
     return (row.account_type ? row.account_type+" account" : "Account")+(cash ? " cash balance" : " market value")+
       " as of "+row.as_of_date+" is "+money(cash ? Number(row.cash_balance) : row.market_value)+" ["+accountId+"].";
   });
+  if (difference) lines.push("Calculated from the cited market values:");
   lines.push(summary+" ["+id+"].");
+  const sources = [...ids,id];
+  if (share) {
+    const aum = Number(record.total_aum);
+    const balance = rows.reduce((sum,row)=>sum+Math.round(Number(row.cash_balance)*100),0);
+    const cents = Math.round(aum*100);
+    if (!Number.isSafeInteger(cents) || cents<=0 || balance<0 || balance>cents) throw Error("Invalid cash share");
+    // Divide in cents and round once, including exact half-basis-point ties.
+    const bps = (BigInt(balance)*10000n + BigInt(cents)/2n) / BigInt(cents);
+    lines.push("Total active AUM is "+money(aum)+" ["+id+"].",
+      "Account cash balances are "+(Number(bps)/100).toFixed(2)+"% of total active AUM ["+id+"].");
+    sources.push(id,id);
+  }
   const text = lines.join("\n\n");
   const claims = verifyFinancialClaims(text,extractEvidence(JSON.stringify(record)));
-  const sources = [...ids,id];
   if (claims.length !== sources.length || claims.some((claim,i)=>
       claim.status !== "verified" || claim.sourceIds[0] !== sources[i])) throw Error("Account figures failed evidence check");
   return text;
@@ -348,7 +376,28 @@ function jointSurname(record:ToolRow, name:unknown) {
     record.household_name.includes(" & ") && record.household_name.split(" ").at(-1)===name;
 }
 
+// Expand a single related directive into the requested breakdown. Do not
+// infer a household ratio from an account-specific or hypothetical question.
+function requestedBreakdown(field:string, question:string) {
+  if (/\b(?:historical|previous|projected|if|which account|each account|per account|RRSP|TFSA|RESP|FHSA|RRIF|LIRA|taxable|non-registered|acct_[\w-]+)\b/i.test(question)) return field;
+  if (/^cash\.(?:value|account_balance|breakdown|actual)$/.test(field) &&
+      /\baccount cash\b|\bcash balances?\b/i.test(question) &&
+      /\b(?:percent(?:age)?|share|proportion|weight|fraction)\b|%/i.test(question) &&
+      /\bAUM\b|assets under management/i.test(question) &&
+      !/\b(?:target|policy|drift|excluding cash)\b/i.test(question)) return "cash.account_share";
+  const metric = /^(equity|fixed_income|cash)\.(?:actual|target|drift)$/.exec(field);
+  if (metric && /\bone[- ]row\b/i.test(question) && /\bmarket value\b/i.test(question) &&
+      /\b(?:policy|target) weight\b/i.test(question) && /\b(?:gap|drift)\b/i.test(question) &&
+      !/\b(?:class|equity|fixed[ -]income|cash) (?:market )?value\b/i.test(question)) {
+    const requested = [...question.matchAll(/\b(equity|fixed[ -]income|cash) weight\b/gi)];
+    if (requested.length===1 && requested[0]![1]!.toLowerCase().replace(/[ -]/,"_")===metric[1])
+      return metric[1]+".comparison";
+  }
+  return field;
+}
+
 export class TurnReviewTables {
+  private calendar?: ReturnType<typeof readCalendar>;
   private current?: Current;
   private activity?: Current;
   private profile?: ToolRow;
@@ -413,6 +462,7 @@ export class TurnReviewTables {
     // Inspect structured identity fields only. Never infer identity from
     // snippets, titles, summaries, or account number substrings.
     this.noteOwner(record);
+    if (this.observations===1 && rowObject(record)) this.calendar=readCalendar(name,record);
     if (Array.isArray(record)) record.forEach(row=>this.noteOwner(row));
     if (rowObject(record)) {
       if (name==="find_clients" && typeof record.result_id==="string") this.clientSearch=record.result_id;
@@ -513,6 +563,8 @@ export class TurnReviewTables {
   // activity check for the same household preserves those repairs and can
   // substantiate a matching meeting-recap contribution or withdrawal.
   repairMissingCitations(text:string, question:string, asOf?:string) {
+    if (this.observations===1 && !this.ambiguous && !this.failedReads && this.households.size===1 &&
+        this.calendar && this.evidence?.has(this.calendar.source)) text=renderReviewDates(text,this.calendar);
     let out=this.repairKnownSources(text,question,asOf);
     if (this.evidence && this.current && this.currentCalls===1 && !this.ambiguous && !this.failedReads &&
         this.households.size===1 && this.observations===1+this.activityCalls && this.activityCalls<=1)
@@ -579,6 +631,7 @@ export class TurnReviewTables {
     if (this.profile) return citeWithheldNote(citeProfileFacts(out,this.profile,context),context);
     if (!this.current || this.households.size!==1) return out;
     const {record,id}=this.current;
+    out=citeReturnGap(out,context);
     const cited=citeReviewProse(citeAllocation(out,record,id,context),record,id,context);
     return citeReviewEvidence(cited,record,context);
   }
@@ -615,6 +668,7 @@ export class TurnReviewTables {
     const marker = /^Portfolio (tables|fact [\w.-]+) for (hh_[a-zA-Z0-9_-]+) \[(computed_(?:review|activity)_[a-zA-Z0-9_]+)\]$/;
     const commandOf=(line:string)=>line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
     const commands=text.split(/[\r\n\u2028\u2029]/).map(commandOf);
+    const singleFact=commands.filter(line=>/^Portfolio fact /.test(line)).length===1;
     const tables=commands.filter(line=>/^Portfolio tables for\b/.test(line));
     const profiles=commands.filter(line=>/^Portfolio profile for\b/.test(line)).length;
     const review=this.current;
@@ -664,7 +718,7 @@ export class TurnReviewTables {
         const field = what!.slice(5);
         if (activity) return field === "contributions" || /^txn_\w+$/.test(field)
           ? contributionFact(current.record,field) : unavailable;
-        return reviewFact(current.record,field);
+        return reviewFact(current.record,singleFact ? requestedBreakdown(field,question) : field);
       } catch { return unavailable; }
     });
     if (!rendered || !review) return expanded;

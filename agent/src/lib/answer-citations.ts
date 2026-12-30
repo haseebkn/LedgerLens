@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
-import { verifyFinancialClaims, type Evidence, type FinancialClaim } from "./grounding.js";
+import { splitClaims, verifyFinancialClaims, type Evidence, type FinancialClaim } from "./grounding.js";
 import { currencyOf, recalculatePortfolio, reviewMarketValues } from "./portfolio-arithmetic.js";
 import { completeMatchIds, matchOpening, subjectPattern } from "./lookup-evidence.js";
 
@@ -45,7 +45,8 @@ export function citeHouseholdMatches(
 
   // Bind the quoted name to the lookup itself. Never derive the count from
   // IDs in the model's list or from a subset of the returned candidates.
-  const line = text.split(/\r?\n/, 1)[0]!;
+  const line = splitClaims(text)[0];
+  if (!line || !text.startsWith(line)) return text;
   const opening = matchOpening.exec(line);
   if (!opening || /[\[\]]/.test(line) || opening[1]!.toLowerCase() !== query.toLowerCase() ||
       !query || !subjectPattern(query).test(context.question)) return text;
@@ -53,6 +54,28 @@ export function citeHouseholdMatches(
   const candidate = text.slice(0, end) + ids.map(id => " [" + id + "]").join("") + text.slice(end);
   return checkedInsertion(text, candidate, context, 1, claim =>
     claim.method === "count_rows" && claim.unit === "household" && isDeepStrictEqual(claim.sourceIds, ids));
+}
+
+// A comparison may put the result in the next sentence. Only cite the
+// accounts whose dated YTD returns were both independently verified.
+export function citeReturnGap(text: string, context: CitationContext) {
+  if (!/\bYTD\b/i.test(text) || !/\b(?:difference|gap) of\b/i.test(text) || /~~~|\x60\x60\x60/.test(text)) return text;
+  const claims=verifyFinancialClaims(text,context.evidence,context.question,context.asOf);
+  const i=claims.findIndex(c=>c.kind==="percentage_point" && c.reason==="uncited");
+  if (i<2) return text;
+  const gap=claims[i]!, a=claims[i-2]!, b=claims[i-1]!;
+  if (!/^(?:That['’]s|This is|That is) a (?:difference|gap) of \d+(?:\.\d+)? (?:pp|percentage points) in favou?r of the [\w-]+ account\.$/i.test(gap.sentence) ||
+      a.sentence!==b.sentence || a.value<=b.value ||
+      [a,b].some(c=>c.status!=="verified" || !c.field?.endsWith(".ytd_return_pct") ||
+        c.sourceIds.length!==1 || !c.sourceIds[0]?.startsWith("acct_"))) return text;
+  const ids=[a.sourceIds[0]!,b.sourceIds[0]!];
+  const at=text.indexOf(gap.sentence);
+  if (at<0 || at!==text.lastIndexOf(gap.sentence) || !text.slice(0,at).trimEnd().endsWith(a.sentence) ||
+      !/higher YTD return/i.test(a.sentence) || ids[0]===ids[1]) return text;
+  const end=at+gap.sentence.length-1;
+  const candidate=text.slice(0,end)+ids.map(id=>" ["+id+"]").join("")+text.slice(end);
+  return checkedInsertion(text,candidate,context,1,c=>c.field==="accounts.ytd_return_gap_pp" &&
+    c.method==="difference" && isDeepStrictEqual(c.sourceIds,ids),claims);
 }
 
 const assets = ["equity", "fixed_income", "cash"] as const;

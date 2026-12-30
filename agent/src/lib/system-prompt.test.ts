@@ -72,6 +72,13 @@ describe("ADVISOR_SYSTEM_PROMPT totals and proposals", () => {
 });
 
 describe("ADVISOR_SYSTEM_PROMPT count citation rules", () => {
+  it("uses a verifiable household snapshot and separates portfolio cash from balances",()=>{
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("first resolve one household_id, then select as_of_date, account_id, market_value");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("COUNT(*) counts positions, not distinct accounts");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Portfolio fact cash.account_share");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Portfolio fact ASSET.comparison");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Copy last_review_date and next_review_date exactly");
+  });
   it("separates monthly comparisons, individual deposits and annual totals",()=>{
     expect(ADVISOR_SYSTEM_PROMPT).toContain("give the two monthly net flows and their difference");
     expect(ADVISOR_SYSTEM_PROMPT).toContain("A 12-month total cannot prove an individual deposit");

@@ -39,6 +39,62 @@ function check(...records: unknown[]) {
 }
 
 describe("claim identity", () => {
+  it("subtracts the advisor's benchmark only from a verified policy for that household",()=>{
+    const question="Compare the equity policy for Ivy & Max Dale with 40%.";
+    const line="The equity target for Ivy & Max Dale is 60%"+ref+", which is 20 percentage points above the 40% figure you mentioned.";
+    const evidence=extractEvidence(JSON.stringify(review));
+    const compare=(text:string,q=question)=>verifyFinancialClaims(text,evidence,q);
+    expect(compare(line)).toMatchObject([{status:"verified"},{status:"verified",method:"difference",field:"allocation.target_vs_input_pp"},{status:"user_input"}]);
+    expect(compare(line.replace("20 percentage points above the 40%","10 percentage points below the 70%"),question.replace("40%","70%"))[1]?.status).toBe("verified");
+    for(const bad of [line.replace("20 percentage","19 percentage"),line.replace("above","below"),
+      line.replace("60%","40%"),line.replace("40%","30%"),line.replace("equity","cash")])
+      expect(compare(bad)[1]?.status).not.toBe("verified");
+    expect(compare(line,question.replace("Ivy & Max Dale","Lee Smith"))[1]?.status).not.toBe("verified");
+    expect(compare("The equity target is 40%"+ref)[0]?.status).not.toBe("user_input");
+  });
+  it("binds the percent of AUM to the same account, numerator and household",()=>{
+    const test=check(review);
+    const first="The Taxable account (acct_b) holds $280 in market value [acct_b], which is 28% of the household's total active AUM of $1,000"+ref+".";
+    const second="The Taxable account (acct_b) holds $280 of the household's $1,000 total active AUM, representing approximately 28% of active AUM for Ivy & Max Dale"+ref+".";
+    for (const line of [first,second]) {
+      test(line);
+      test(line.replace("28%","72%"),false);
+      test(line.replace("$1,000","$720"),false);
+      test(line.replace("Taxable account (acct_b)","RRSP account (acct_a)"),false);
+    }
+    const evidence=extractEvidence(JSON.stringify(review));
+    const wrong="Taxable market value is $280 [acct_b]. "+second.replace("$280","$480");
+    expect(verifyFinancialClaims(wrong,evidence).at(-1)?.status).not.toBe("verified");
+  });
+
+  it("uses the two immediately preceding account figures to verify a non-cash balance",()=>{
+    const test=check(review);
+    const facts="The Taxable account (acct_b) has a market value of $280 and a cash balance of $17"+ref+". ";
+    const result="Subtracting cash from market value gives $263 in non-cash holdings for that account"+ref+".";
+    test(facts+result);
+    test(facts+result.replace("$263","$297"),false);
+    test(facts+"Consider the RRSP instead. "+result,false);
+    test(facts.replace("$17","$45")+result.replace("$263","$235"),false);
+  });
+
+  it("keeps an individual lookup distinct from book totals",()=>{
+    const evidence=extractEvidence(JSON.stringify({...review,household_name:"Ivy Dale"}));
+    const status=(q:string,line="Total household AUM is $1,000"+ref)=>verifyFinancialClaims(line,evidence,q)[0]?.status;
+    expect(status("Find Ivy Dale in my book and give me her current total assets.")).toBe("verified");
+    expect(status("Find Ada Gale in my book and give me her current total assets.")).not.toBe("verified");
+    expect(status("Show total assets in my book.")).not.toBe("verified");
+    expect(status("Find Ivy Dale in my book and give me her current total assets.","Book-wide assets are $1,000"+ref)).not.toBe("verified");
+  });
+
+  it("identifies exact quoted search terms without treating a reported receipt as user input",()=>{
+    const ask="Search my notes for a property sale or $420,000 proceeds.";
+    const status=(s:string)=>verifyFinancialClaims(s,new Map(),ask)[0]?.status;
+    const line="I found no matching notes or emails in your book for a property sale or $420,000 proceeds.";
+    expect(status(line)).toBe("user_input");
+    for(const bad of [line.replace("property","share"),line.replace("420","421"),line.replace(" or "," but confirmed "),
+      line.replace("for a property sale or","but received")]) expect(status(bad)).not.toBe("user_input");
+  });
+
   it("separates actual and policy weights in prose and tables", () => {
     const test = check(review);
     for (const line of ["Equity policy weight is ", "| Asset class | Policy weight | Source |\n|---|---|---|\n| Equity | "]) {
@@ -123,6 +179,17 @@ describe("derived measures", () => {
     test("Gross external flows were $5,000 in October 2026 [computed_activity_sept]", false);
     test("Net inflow was $3,000" + source);
     test("Net outflow was $3,000" + source, false);
+    const gross="Total absolute external cash movement is $5,000 [computed_activity_sept], compared with the netted flow of $3,000 [computed_activity_sept].";
+    test(gross);
+    test(gross.replace("$5,000","$3,000"),false);
+    test(gross.replace("$3,000","$5,000"),false);
+    const flow="Net flows (contributions plus withdrawals) of $3,000 [computed_activity_sept].";
+    test(flow);
+    test(flow.replace("$3,000","-$3,000"),false);
+    const withdrawal="The difference reflects a single withdrawal of $1,000 [txn_out].";
+    test(withdrawal);
+    test(withdrawal.replace("$1,000","$4,000"),false);
+    test(withdrawal.replace("withdrawal","contribution"),false);
     const pair = "October 2026 net flows were $7,500 [computed_activity_oct] and September 2026 net flows were $3,000 [computed_activity_sept]. ";
     test(pair + "October was $4,500 higher [computed_activity_oct] [computed_activity_sept]");
     test(pair + "September was $4,500 higher [computed_activity_oct] [computed_activity_sept]", false);
@@ -135,6 +202,13 @@ describe("derived measures", () => {
   it("binds a custodian comparison to the named lead and one grouped result", () => {
     const test = check(aum);
     test("West Clearing is ahead by $2.02" + sql);
+    const grouped={...aum,verified_columns:{...aum.verified_columns,account_count:"accounts"},count_unit:"account",
+      rows:aum.rows.map((row,i)=>({...row,accounts:2+i}))};
+    const lead="West Clearing leads by $2.02 despite having fewer accounts"+sql+".";
+    check(grouped)(lead);
+    check(grouped)(lead.replace("fewer","more"),false);
+    check(grouped)(lead.replace("West Clearing","East Custody"),false);
+    test(lead,false);
     test("East Custody is ahead by $2.02" + sql, false);
     test("West Clearing is ahead by $99" + sql, false);
     check({ ...aum, truncated: true })("West Clearing is ahead by $2.02" + sql, false);

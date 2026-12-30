@@ -69,7 +69,7 @@ const findClientsTool = advisorTool({
       lastReviewBefore: args.last_review_before,
       name: args.name,
     });
-    return JSON.stringify(result, null, 2);
+    return JSON.stringify(result);
   },
 });
 
@@ -89,7 +89,7 @@ const getClientProfileTool = advisorTool({
     try {
       const profile = await getClientProfile(this.pool, this.tenant, args.client_id);
       if (!profile) return NO_HOUSEHOLD_MATCH;
-      return JSON.stringify(profile, null, 2);
+      return JSON.stringify(profile);
     } catch (error) {
       if (!(error instanceof AmbiguousHousehold)) throw error;
       return JSON.stringify({
@@ -119,7 +119,7 @@ const getClientActivityTool = advisorTool({
       end: args.end,
     });
     if (!activity) return NO_HOUSEHOLD_MATCH;
-    return JSON.stringify(activity, null, 2);
+    return JSON.stringify(activity);
   },
 });
 
@@ -163,8 +163,6 @@ const searchNotesTool = advisorTool({
         snippet: h.snippet,
         score: Math.round(h.rrfScore * 10000) / 10000,
       })),
-      null,
-      2,
     );
   },
 });
@@ -184,7 +182,7 @@ const preparePortfolioReviewTool = advisorTool({
   async run(args) {
     const review = await preparePortfolioReview(this.pool, this.tenant, args.client_id);
     if (!review) return NO_HOUSEHOLD_MATCH;
-    return JSON.stringify(review, null, 2);
+    return JSON.stringify(review);
   },
 });
 
@@ -215,7 +213,7 @@ const proposeCrmUpdateTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
@@ -247,7 +245,7 @@ const draftFollowUpTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
@@ -286,7 +284,7 @@ const createTaskTool = advisorTool({
       traceId: this.traceId,
     });
     this.onProposalCreated?.(proposal);
-    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal }, null, 2);
+    return JSON.stringify({ proposal_id: proposal.proposalId, status: proposal.status, proposal });
   },
 });
 
@@ -311,7 +309,7 @@ const queryAdvisorWarehouseTool = advisorTool({
     .strict(),
   async run(args) {
     const result = await queryAdvisorWarehouse(this.pool, this.tenant, args.sql);
-    return JSON.stringify(result, null, 2);
+    return JSON.stringify(result);
   },
 });
 

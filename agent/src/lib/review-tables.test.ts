@@ -114,6 +114,66 @@ it("uses active market values for AUM and only account balances for cash",()=>{
   expect(reviewFact(single,"cash.breakdown")).toContain("Total cash balance is -$10.00");
 });
 
+it("uses the full AUM denominator for account cash and for one-row policy comparisons",()=>{
+  const cash = reviewFact(funding,"cash.account_share");
+  expect(cash).toContain("Total active AUM is $1000.00");
+  expect(cash).toContain("Account cash balances are 15.00% of total active AUM");
+  const claims=(line:string)=>verifyFinancialClaims(line,extractEvidence(JSON.stringify(funding)));
+  expect(claims(cash).at(-1)).toMatchObject({status:"verified",method:"allocation"});
+  expect(claims(cash.replace("15.00%","20.00%")).at(-1)?.status).not.toBe("verified");
+  const table = reviewFact(funding,"equity.comparison");
+  expect(reviewFact(funding,"cash.comparison")).toContain("| $1000.00 | 20.00% | 10.00% | 10.00 pp |");
+  expect(reviewFact(funding,"fixed_income.comparison")).toContain("| $1000.00 | 30.00% | 35.00% | -5.00 pp |");
+  expect(table).toContain("| $1000.00 | 50.00% | 55.00% | -5.00 pp | [computed_review_4d] |");
+  expect(claims(table.replace("$1000.00","$500.00"))[0]?.status).not.toBe("verified");
+  expect(()=>reviewFact({...funding,accounts_truncated:true},"cash.account_share")).toThrow();
+  expect(()=>reviewFact({...funding,accounts_truncated:true},"cash.comparison")).toThrow();
+});
+
+function observedReview(accounts = funding.accounts) {
+  const {result_id: ignored,...payload} = funding;
+  const data = {...payload,accounts,partial_result:false};
+  const id = createResultId("review",data);
+  const content = JSON.stringify({result_id:id,...data});
+  const evidence = extractEvidence(content);
+  const turn = new TurnReviewTables(evidence);
+  turn.observe("prepare_portfolio_review",content);
+  return {id,turn,evidence};
+}
+
+it("uses account balances for explicit cash share requests only",()=>{
+  const {id,turn}=observedReview();
+  const command="Portfolio fact cash.value for hh_private ["+id+"]";
+  const ask="What percentage of AUM is in account cash, excluding securities?";
+  expect(turn.expand(command,true,ask)).toContain("Account cash balances are 15.00%");
+  expect(turn.expand(command,true,"What is the cash allocation?")).toContain("Portfolio cash is $200.00");
+  expect(turn.expand(command,true,ask+" Show each account.")).not.toContain("15.00%");
+  expect(turn.expand(command.replace(id,"computed_review_other"),true,ask)).toContain("unavailable");
+  const request="Give market value, equity weight, policy weight and gap in a one-row table.";
+  const equity=command.replace("cash.value","equity.actual");
+  expect(turn.expand(equity,true,request)).toContain("| $1000.00 | 50.00% | 55.00% | -5.00 pp |");
+  expect(turn.expand(equity,true,request.replace("equity","fixed income"))).not.toContain("|");
+  expect(turn.expand(command+"\n"+equity,true,ask)).not.toContain("15.00%");
+  const tie = {...funding, accounts:[{...funding.accounts[0],market_value:1000,cash_balance:10.05}]};
+  expect(reviewFact(tie,"cash.account_share")).toContain("1.01%");
+});
+
+it("adds both account citations only for the dated YTD gap in the stated direction",()=>{
+  const accounts=funding.accounts.map((a,i)=>({...a,row_id:a.account_id,ytd_return_pct:i?12:5,
+    custodian:i?"Bay Clearing":"Lake Trust"}));
+  const {turn,evidence}=observedReview(accounts);
+  const question="Which account has the higher YTD return, and by how much?";
+  const text="The Bay Clearing Taxable account has the higher YTD return at 12% [acct_beta], compared to 5% for the Lake Trust RRSP account [acct_alpha]. That's a difference of 7 percentage points in favor of the Taxable account.";
+  const fixed=turn.repairMissingCitations(text,question);
+  expect(fixed).toBe(text.slice(0,-1)+" [acct_beta] [acct_alpha].");
+  expect(verifyFinancialClaims(fixed,evidence,question).at(-1)).toMatchObject({status:"verified",method:"difference"});
+  for (const bad of [text.replace("of 7","of 8"),text.replace("favor of the Taxable","favor of the RRSP"),
+    text.replace("[acct_beta]","[acct_alpha]"),text.replace("12%","9%")])
+    expect(turn.repairMissingCitations(bad,question)).toBe(bad);
+  const stale=observedReview([{...accounts[0]!,as_of_date:"2026-08-16"},accounts[1]!]);
+  expect(stale.turn.repairMissingCitations(text,question)).toBe(text);
+});
+
 it("keeps the subtraction order and separately cites both dated accounts",()=>{
   for (const [a,b,amount] of [["alpha","beta","$500.50"],["beta","alpha","-$500.50"]]) {
     const text = reviewFact(funding,"market_difference.acct_"+a+".acct_"+b);
@@ -137,7 +197,7 @@ it("withholds the whole breakdown for inconsistent inputs and rejects missing ca
     changed({account_id:"acct_alpha"}), changed({household_id:"hh_someone_else"}), changed({currency:"CAD"}),
     changed({as_of_date:"2026-08-16"}), changed({row_id:"acct_wrong"}),
   ]) {
-    for (const field of ["market_difference.acct_alpha.acct_beta","cash.breakdown","aum.breakdown"])
+    for (const field of ["market_difference.acct_alpha.acct_beta","cash.breakdown","cash.account_share","aum.breakdown","equity.comparison"])
       expect(()=>reviewFact(record,field)).toThrow();
   }
   for (const cash_balance of [null,undefined,0.005]) {

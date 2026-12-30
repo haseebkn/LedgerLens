@@ -3,7 +3,7 @@
  * Field names supply units, while explicit record names restrict attribution.
  * A figure from the user's message only qualifies in a search or attribution.
  */
-import { calculateClaim, requestedSubtraction, type Operand } from "./claim-arithmetic.js";
+import { calculateClaim, requestedSubtraction, type Observation, type Operand } from "./claim-arithmetic.js";
 import { completeMovements, listedDeposits, rememberContribution, reportedContributions } from "./reported-contributions.js";
 import { canonicalWarehouseRows, historicalMarketTotals, WAREHOUSE_TOTAL_FIELD } from "./warehouse-evidence.js";
 import { CITATION_PATTERN, extractCitations } from "./citations.js";
@@ -478,7 +478,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
         (!row.result_id || String(row.result_id).startsWith("computed_review_"))) {
       const portfolio = {};
       for (const fact of valid) {
-        if (/^accounts\.\d+\.|^total_aum$/.test(fact.field)) fact.portfolio = portfolio;
+        if (/^accounts\.\d+\.|^total_(?:aum|cash_balance)$/.test(fact.field)) fact.portfolio = portfolio;
       }
     }
     if (incomplete) for (const fact of valid) fact.incomplete = true;
@@ -880,6 +880,10 @@ function quotedSearchInput(sentence:string, token:Token, question:string):boolea
   // Rejecting unrelated search hits can restate the advisor's exact
   // search term. Never extend this to proceeds reported as a result.
   const before=sentence.slice(0,token.index), after=sentence.slice(token.index+token.figure.length);
+  const noMatches = /^I found no matching (?:notes|emails|notes or emails) (?:in your book )?for /i.exec(before);
+  if (noMatches && /^(?:an? [\p{L}' -]{1,60} or )?$/iu.test(before.slice(noMatches[0].length)) &&
+      /^ proceeds[.!]?$/i.test(after) && /\bsearch\b/i.test(question) &&
+      subjectPattern(before.slice(noMatches[0].length)+token.figure+" proceeds").test(question)) return true;
   if (/^(?:the |these )?(?:hits|results|notes|emails)(?: returned)?(?: \([^()$%]*\))? (?:are|were) unrelated to (?:an? [\p{L}' -]{1,60} or )?$/iu.test(before) &&
       /^ proceeds(?:[.!]?| [—–-] (?:they['’]re|they are|these are) [^$%]*\bunrelated[.!]?)$/i.test(after) &&
       !/\b(?:posted|paid|credited|confirmed|verified|received|deposited|transferred|wired|sold|found)\b/i.test(after) &&
@@ -912,6 +916,9 @@ function refersToUserInput(sentence: string, index: number, length: number): boo
   // In an offer to search, "profile and activity" names the places to
   // check. Keep the usual clause boundary for actual findings.
   const before = sentence.slice(0,index);
+  if (/^ figure you (?:mentioned|cited|referenced|provided)(?:[.!]|,|$)/i.test(after) &&
+      (/^Compared (?:to|with) the $/i.test(before) ||
+       /,\s*which is \d+(?:\.\d+)? (?:pp|percentage points?) (?:above|below) the $/i.test(before))) return true;
   if (/^\s+(?:transaction|deposit)[.?!]?\s*$/i.test(after) &&
       /\b(?:I|we) (?:can|could) (?:search\b[^;.!?$]{0,60}\bor )?check (?:(?:that |the )?household['’]s|their) profile and (?:activity|transaction history) (?:directly )?for (?:an? (?:[\w-]+ ){0,3}(?:property sale|sale|transfer) or )?an?\s*$/i.test(before))
     return true;
@@ -1085,6 +1092,7 @@ function ownMeasure(kind: Token["kind"], left: string, right: string) {
 const FLOW_LABEL = /\b(?:net (?:cash )?(?:(?:in|out)?flows?|invested|investment)|contributions?|withdrawals?|dividends?|fees?|cash balances?|market value|worth|aum|ytd returns?)\b/gi;
 function inheritedMeasure(sentence: string, token: Token, left: string, right: string) {
   if (token.kind === "count" || (left + " " + right).match(FLOW_LABEL)) return "";
+  if (token.kind === "percentage_point" && /\b(?:equity|fixed[ -]income|cash) (?:allocation )?(?:drift|drifting)\s*$/i.test(left)) return "";
   // A trade after a list of deposits has its own direction and measure.
   if (token.kind === "amount" && /^\s*(?:[\w.-]+ )?(?:buy|purchase|sale|sell)\b/i.test(right)) return "";
   if (token.kind !== "score" && (OWN_LABEL[token.kind].before.test(words(left)) || OWN_LABEL[token.kind].after.test(words(right)))) return "";
@@ -1312,12 +1320,12 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
       const names = splitNames(list);
       if (countValue(count)!==names.length || !completeList(names)) valid=false;
       return whole.replace(list," ".repeat(list.length));
-    }).replace(/\bacross (\w+) (custodians,|active accounts (?:with|at))\s+([^()$%[\];|]+?)\s+\[(computed_review_\w+)\]/gi,
+    }).replace(/\bacross (\w+) (custodians,|(?:active )?accounts (?:with|at))\s+([^()$%[\];|]+?)\s+\[(computed_review_\w+)\]/gi,
     (whole:string,count:string,measure:string,list:string,id:string,offset:number) => {
       // A terminal list can span all active accounts. A cited custodian
       // count can also introduce a separate household return or allocation.
       const prefix = sentence.slice(0,offset), tail = sentence.slice(offset+whole.length);
-      const accounts = /^active/i.test(measure);
+      const accounts = /\baccounts\b/i.test(measure);
       const allocation = /^,\s+with (?:equity|fixed[ -]income|cash)(?: allocation)? (?:running )?(?:above|below) (?:the )?target\s*\(/i;
       const weighted = /^,\s+with (?:a )?(?:(?:household|portfolio)[ -])?weighted YTD return(?: of| is| at)? [+\u2212-]?\d+(?:\.\d+)?%(?: \(weighted by ending (?:active )?account market values?(?:, not time-weighted)?\))?\s+\[computed_review_\w+\]\.?$/i;
       if (accounts ? !/^\.?$/.test(tail) : !allocation.test(tail) && !weighted.test(tail)) return whole;
@@ -1501,7 +1509,15 @@ const TASK_DUE = /\b(?:due (?:on |by )?|by )(\d{4}-\d\d-\d\d)/gi;
 const TASK_PRIORITY = /\b(high|medium|low)[ -]priority\b/gi;
 
 function countedTasks(sentence:string, token:Token, evidence:Evidence) {
-  if (token.unit!=="task" || !/\bopen tasks?$/i.test(token.figure)) return;
+  if (token.unit!=="task") return;
+  // "One task is currently open" and "One open task" describe the same
+  // population. Normalize only the local parse, retaining the original claim.
+  if (/^(?:one|1) task$/i.test(token.figure) && /^ is (?:currently )?open\b/i.test(sentence.slice(token.index+token.figure.length))) {
+    sentence = sentence.slice(0,token.index) + sentence.slice(token.index)
+      .replace(/^(one|1) task is (?:currently )?open\b/i,"$1 open task");
+    token = {...token,figure:token.figure.replace(/task$/i,"open task")};
+  }
+  if (!/\bopen tasks?$/i.test(token.figure)) return;
   // "Two overdue open tasks" says more than the number of open tasks. Only a
   // priority can be proven, from every open task on record with that priority.
   if (!OPEN_TASK_COUNT.test(token.figure)) {
@@ -1521,7 +1537,10 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
   const body = sentence.slice(end+separator[0].length).split(/ [—–] /,1)[0]!;
   const deadline = TASK_DEADLINE.exec(body), origin = deadline ? null : TASK_ORIGIN.exec(body);
   const closing = deadline ?? origin;
-  const list = body.slice(0,closing?.index).replace(/, which (?:already )?overlaps with (?:your|the) request\.?$/i,"");
+  let list = body.slice(0,closing?.index).replace(/, which (?:already )?overlaps with (?:your|the|this) request\.?$/i,"");
+  // An explicit deadline immediately following the last task citation
+  // belongs to that row. Keep the usual per-row date and priority checks.
+  if (!closing) list=list.replace(/ (\[task_[\w-]+\]), due (\d{4}-\d\d-\d\d)\.?$/i,", due $2 $1");
   const entries = [...list.matchAll(/\[(task_[\w-]+)\]/g)];
   const ids = entries.map(m=>m[1]!);
   const reviewId=separator[1], citations=extractCitations(list);
@@ -1584,6 +1603,10 @@ function quotedTaskTitle(sentence:string, token:Token, ids:string[], evidence:Ev
 // treating a sum of account values as two independent observations.
 function activityClauses(sentence:string) {
   if (sentence.includes("=")) return sentence;
+  // The sign convention describes the operands, not the direction of
+  // the resulting net amount. Preserve offsets for inline source checks.
+  sentence=sentence.replace(/\bnet (?:external )?(?:cash )?flows? (\(contributions plus withdrawals\))/gi,
+    (whole:string, formula:string)=>whole.replace(formula," ".repeat(formula.length)));
   return sentence.replace(/(\b(?:contribution|withdrawal) of [+-]?\$[\d,.]+ on \d{4}-\d\d-\d\d \[txn_[\w-]+\])(\s+plus\s+)(?=(?:an? )?[\w-]+ (?:contribution|withdrawal) of [+-]?\$[\d,.]+ on \d{4}-\d\d-\d\d \[txn_[\w-]+\])/gi,
     (_:string, first:string, join:string) => first+";".padEnd(join.length));
 }
@@ -1740,7 +1763,21 @@ function localContext(sentence: string, token: Token): { left: string; right: st
     // drift, never the target. Preserve the asset, date and client scope.
     if (token.kind==="percentage" && /^\s*target\b/i.test(right)) {
       const drift=/\b(?:underweight|overweight)?\s*,?\s*(?:drifting\s+|by\s+)?[+−-]?\d+(?:\.\d+)?\s*(?:pp|percentage points?)\s+(?:above|below)\s+(?:the\s+)?$/i;
-      if (drift.test(left)) return {left:left.replace(drift," "),right};
+      if (drift.test(left)) return {left:left.replace(drift," ").replace(
+        /\b(?:underweight|overweight) (equity|fixed[ -]income|cash), running\s*$/i,"$1 "),right};
+    }
+    // "Underweight equity relative to target: actual equity is X%" and
+    // "cash is N pp above target at X% actual" introduce actual weights.
+    // Keep the owner, asset and direction, and verify the adjacent target
+    // and the drift independently.
+    if (token.kind==="percentage" && /^\s*(?:actual\s+)?(?:vs\.?|versus|against)\s+(?:(?:an?|the)\s+)?\d+(?:\.\d+)?%\s+target\b/i.test(rawAfter)) {
+      const intro = /\b(underweight|overweight) (equity|fixed[ -]income|cash) relative to (?:their|the|its) (?:growth |policy )?target:\s*actual \2 is\s*$/i.exec(left);
+      const running = /\b(equity|fixed[ -]income|cash) is (?:running )?[+−-]?\d+(?:\.\d+)?\s*(?:pp|percentage points?) (above|below) (?:the )?target at\s*$/i.exec(left);
+      if (intro || running) {
+        const label = intro ? intro[1]! : running![2]!;
+        const asset = intro ? intro[2]! : running![1]!;
+        return {left:left.slice(0,(intro ?? running)!.index)+asset+" actual ",right,direction:/^(?:underweight|below)$/i.test(label) ? -1 : 1};
+      }
     }
     // In an allocation comparison the adjective describes drift. It never
     // makes a positive actual weight negative or turns it into a target.
@@ -1966,7 +2003,7 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
     const precedingAsset = [...sentence.slice(0, token.index).matchAll(/\b(equit(?:y|ies)|fixed[ -]income|cash)\b/gi)].at(-1)?.[1];
     // "More cash than the target mix of 60% equity ..." starts a new list.
     const label = /\bthan (?:the )?(?:stated )?target (?:allocation|mix) of\s*$/i.test(left) ? right : clause;
-    const asset = assetKey(label.match(assetLabel)?.[1] ?? precedingAsset ?? sentence.match(assetLabel)?.[1] ?? "");
+    const asset = assetKey(label.split(":").at(-1)!.match(assetLabel)?.[1] ?? precedingAsset ?? sentence.match(assetLabel)?.[1] ?? "");
     if (!asset && /\b[a-z]+\s*(?:is|was|were|are|of|:|=)\s*$/i.test(left) &&
         !/\b(?:allocation|weight|target|actual|drift|exposure)\b/i.test(clause)) {
       return field => !/(?:^|\.)(?:accounts|holdings|allocation)\.|(?:^|\.)(?:weighted_ytd_return_pct|ytd_return_pct|weight_pct)$/.test(field);
@@ -2032,7 +2069,7 @@ function fieldFilter(token: Token, left: string, right: string, sentence: string
           && !/\baccount\b/i.test(left) && !/^\s*total\s*$/i.test(left)))) {
       return field => WAREHOUSE_TOTAL_FIELD.test(field);
     }
-    if (/\b(?:net (?:external )?(?:cash )?(?:in|out)?flows?|net invest(?:ment|ed))\b/i.test(clause) || /\bnet\s*:?\s*$/i.test(left) || /^\s*net\s+(?:in|for|during)\b/i.test(right)) return field => /net_.*flow/.test(field);
+    if (/\b(?:net(?:ted)? (?:external )?(?:cash )?(?:in|out)?flows?|net invest(?:ment|ed))\b/i.test(clause) || /\bnet\s*:?\s*$/i.test(left) || /^\s*net\s+(?:in|for|during)\b/i.test(right)) return field => /net_.*flow/.test(field);
 
     const metrics: [RegExp, RegExp][] = [
       [/\bcost basis\b/i, /cost_basis/],
@@ -2804,7 +2841,7 @@ function checkClientAccounts(claim:FinancialClaim, index:number, population:Fina
 
 export function verifyFinancialClaims(answerText: string, evidence: Evidence, userMessage = "", asOf?:string): FinancialClaim[] {
   const claims: FinancialClaim[] = [];
-  const previous: Operand[] = [];
+  const previous: Observation[] = [];
   const positions = new Map<FinancialClaim,Token>();
   const recent: string[] = [];
   const inputs = [...tokens(userMessage)];
@@ -2832,7 +2869,9 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
       ((operator === "-" || operator === "+") && figures[2]!.kind === "amount");
     for (const raw of figures) {
       const ratio = /\bof (?:total |active )*aum\b.*\$\s*[\d,.]+.*\bout of\s+\$/i.test(sentence);
-      const denominator = ratio && raw.kind === "amount" && /out of\s*$/i.test(sentence.slice(0,raw.index));
+      const denominator = raw.kind === "amount" && (ratio && /out of\s*$/i.test(sentence.slice(0,raw.index)) ||
+        /\$\d[\d,.]* of the household['’]s $/i.test(sentence.slice(0,raw.index)) &&
+        /^ total active AUM, representing\b/i.test(sentence.slice(raw.index+raw.figure.length)));
       const role = activity?.[figures.indexOf(raw)];
       const diffIds = !role && !change ? comparisonDifferenceIds(sentence, raw) : undefined;
       const counted = role ? undefined : groups && raw.unit==="custodian" ? {ids:[groups.id],sentence:clauses}
@@ -3020,7 +3059,15 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
           scopes.some(s => s.household === candidate.household && s.client === scope.client)));
       const inScope = (candidate: Scope) => matchesOwner(candidate) &&
         (Object.keys(scope) as (keyof Scope)[]).every(k => k === "client" || scope[k] === candidate[k]);
-      const requireBook = needsBook(sentence,userMessage,scope,token,citedIds);
+      let requireBook = needsBook(sentence,userMessage,scope,token,citedIds);
+      // "Find [name] in my book" identifies a client lookup. Keep the
+      // book-wide requirement for any broader request or answer.
+      if (requireBook && citedIds.length===1 && !BOOK_SCOPE.test(sentence)) {
+        const source=evidence.get(citedIds[0]!);
+        const client=source && reviewContext.has(source) && factsBySource.get(source)?.scope.client;
+        if (client && /^(?:Find|Look up) (?:the )?@ in my book and (?:give|show|tell) me (?:her|his|their) (?:current )?(?:total assets|AUM)[.?]?$/i.test(
+          userMessage.replace(subjectPattern(client),"@")) && !userMessage.includes("@")) requireBook=false;
+      }
       // A matching-name count always needs the original lookup, including
       // when the answer leaves "in your book" implicit. An unrelated set of
       // the same size or a count from another search cannot prove it.
@@ -3063,7 +3110,9 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         !(activityPeriod && fact.period && !MONTH.test(periodContext) && !matchesPeriod(fact, activityPeriod)) &&
         !(fact.historical && fact.scope.account && !scope.account) &&
         (!scope.household || fact.scope.household === scope.household));
-      const derived = role?.skipCalc ? undefined : calculateClaim(claim, scope, periodContext, eligible, previous, userMessage, equation ? {op:operator, index:figures.indexOf(raw)} : undefined, matchesPeriod, context.multiAccounts);
+      const derived = role?.skipCalc ? undefined : calculateClaim(claim, scope, periodContext, eligible, previous,
+        userMessage, equation ? {op:operator, index:figures.indexOf(raw)} : undefined, matchesPeriod,
+        {preceding, index:claims.length-1}, context.multiAccounts);
       if (derived !== undefined) {
         claim.reason = "incomparable_operands";
         if (derived) {
@@ -3097,7 +3146,9 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         !(fact.populationHousehold && (/\b(?:book|all (?:my )?(?:clients|households)|firm[- ]wide)\b/i.test(sentence)
           || (scope.household && scope.household!==fact.populationHousehold))) &&
         (!fact.grouped || (fact.scope.custodian ? !!scope.custodian : !!(scope.household || scope.client || scope.account))) &&
-        !(portfolioLevel && (fact.scope.account || fact.scope.symbol) && kind !== "count") &&
+        !(portfolioLevel && (fact.scope.account || fact.scope.symbol) && kind !== "count" &&
+          !(id.startsWith("txn_") && fact.transactionType && /\b(?:a|an|one) (?:contribution|deposit|withdrawal) of\s*$/i.test(left) &&
+            !/\b(?:total|net|gross|combined|aggregate)\b/i.test(left))) &&
         !((id.startsWith("computed_") || id.startsWith("hh_") || portfolioLevel) && /(?:^|\.)(?:preview|excerpt|snippet|notes_summary|transcript|body|body_text|note_text|email_body|meeting_summary|subject|description|summary|title)$/.test(fact.field)) &&
         (!fact.field.includes("custodians.") || !!scope.custodian));
       if (kind !== "count" && !headers.length && !scope.account && !scope.accountType && !scope.symbol &&
@@ -3196,7 +3247,7 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         claim.sourceIds = [match.id];
         claim.field = match.fact.field;
         claim.currency = match.fact.currency;
-        previous.push(match);
+        previous.push({...match, sentence, index:claims.length-1});
       } else if (kind === "count" && records.length > 0 && records.length === value) {
         claim.status = "verified";
         claim.reason = "distinct_records";

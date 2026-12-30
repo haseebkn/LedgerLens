@@ -505,6 +505,14 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     });
 
     it("certifies the dated position value only for the stated snapshot", async () => {
+      const positions = await queryAdvisorWarehouse(pool, SARAH,
+        "SELECT as_of_date, account_id, market_value FROM v_position_history " +
+        "WHERE household_id='" + id + "' AND symbol='ABC' AND as_of_date IN ('2026-02-28','2026-03-31')");
+      const values = extractEvidence(JSON.stringify(positions));
+      const value = (date:string) => verifyFinancialClaims("Asterbridge's ABC market value was $40 on "+
+        date+" ["+positions.result_id+"]",values)[0]?.status;
+      expect(value("2026-03-31")).toBe("verified");
+      expect(value("2026-02-28")).not.toBe("verified");
       const grouped = await queryAdvisorWarehouse(pool, SARAH,
         "SELECT as_of_date AS snapshot, SUM(market_value) AS amount FROM v_position_history " +
         "WHERE household_id='" + id + "' AND symbol='ABC' GROUP BY as_of_date");
@@ -577,6 +585,10 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
       await expect(lookup(name)).rejects.toThrow("Ambiguous client");
       await expect(lookup("Asterbridge")).rejects.toThrow("Ambiguous client");
       expect(await lookup(id)).toMatchObject({ householdId: id });
+      await pool.query("UPDATE households SET name=CASE WHEN household_id=$1 THEN 'Alex & Sam Doe' ELSE 'Alex and Sam Doe' END WHERE household_id IN ($1,$2)",[id,other]);
+      for (const joint of ["Alex and Sam Doe","Alex & Sam Doe"]) {
+        await expect(lookup(joint)).rejects.toThrow("Ambiguous client");
+      }
     });
 
     it("D5 preserves genuine zeros and invalidates dependent claims for absent inputs", async () => {
@@ -646,9 +658,15 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   it("matches full name tokens without treating user input as wildcard patterns", async () => {
     await withTenantContext(pool, SARAH, async client => {
       expect(await resolveHousehold(client, "Chen")).toMatchObject({householdId:"hh_chen_family"});
+      expect(await resolveHousehold(client, "David AND Lin Chen")).toMatchObject({householdId:"hh_chen_family"});
+      expect(await resolveHousehold(client, "David and Anyone Chen")).toBeNull();
       expect(await resolveHousehold(client, "Che%")).toBeNull();
       expect(await resolveHousehold(client, "hen")).toBeNull();
     });
+    const name = "David and Lin Chen";
+    expect((await findClients(pool,SARAH,{name})).clients.map(c=>c.household_id)).toEqual(["hh_chen_family"]);
+    expect(await getClientProfile(pool,MARCUS,name)).toBeNull();
+    expect((await findClients(pool,MARCUS,{name})).clients).toEqual([]);
   });
 
   it("cancels an executing Postgres tool statement with a fully occupied pool", async () => {
@@ -1634,7 +1652,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
   it("creates one task and one audit entry when the owner approves the same proposal concurrently and retries", async () => {
     const title = `Schedule review ${randomUUID()}`;
     const { proposalId } = await createProposal(pool, SARAH, {
-      clientId: "hh_chen_family", kind: "create_task", summary: title, after: { title },
+      clientId: "David and Lin Chen", kind: "create_task", summary: title, after: { title },
       sources: ["hh_chen_family"], model: "fixture", traceId: randomUUID(),
     });
     const approve = (ctx: TenantContext) =>

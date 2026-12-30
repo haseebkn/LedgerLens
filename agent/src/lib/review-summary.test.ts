@@ -38,6 +38,14 @@ function turn(overrides:object={}) {
 }
 
 describe("a full portfolio review", () => {
+  it("checks a singular open task and its cited due date against the complete list",()=>{
+    const tasks=[{row_id:"task_a",task_id:"task_a",status:"open",due_date:"2026-12-07"}];
+    const {claims}=turn({open_tasks:tasks});
+    const text="One task is currently open for this household: update the address, due 2026-12-07 [task_a].";
+    expect(claims(text)[0]?.status).toBe("verified");
+    expect(claims(text.replace("12-07","12-08"))[0]?.status).not.toBe("verified");
+    expect(turn().claims(text)[0]?.status).not.toBe("verified");
+  });
   it("checks both counts when a list of custodians follows the account count",()=>{
     const {id,claims}=turn();
     const text="Ari Park's household holds a total AUM of $1,000 ["+id+"] across three active accounts with two custodians, Lake Trust and Bay Clearing ["+id+"].";
@@ -348,6 +356,16 @@ describe("scorer 40: correct review statements in other wordings", () => {
       text.replace("(Taxable)","(TFSA)"),text.replace("$1,000","$600")]) flagged(bad);
   });
 
+  it("distinguishes actual weights after a target reference and signed gaps before a target",()=>{
+    const equity="The household's allocation is underweight equity relative to their growth target: actual equity is 50% versus a 55% target, a drift of -5pp "+review+".";
+    const cash="Cash is running 10pp above target at 20% actual vs. 10% target "+review+".";
+    const gap="Allocation is significantly underweight equity, running 5 pp below the 55% target "+review+".";
+    for(const text of [equity,cash,gap]) allVerified(text);
+    for(const bad of [equity.replace("50%","55%"),equity.replace("underweight","overweight"),
+      cash.replace("above","below"),cash.replace("20%","10%"),cash.replace("10pp","5pp"),
+      gap.replace("55%","50%"),gap.replace("below","above")]) flagged(bad);
+  });
+
   it("binds actual, target and drift by position anywhere in a sentence",()=>{
     const text="Cash is over-weighted at 20% actual vs. 10% target, a drift of +10pp, while fixed income is below target at 30% vs. 35%, a drift of -5pp, and equity is close to target at 50% vs. 55%, a gap of -5pp "+review+".";
     allVerified(text);
@@ -370,6 +388,8 @@ describe("scorer 40: correct review statements in other wordings", () => {
     for (const text of [
       "She has two open tasks: "+first+" and "+second+".",
       "There are two open tasks on this household: "+first+" and "+second+", which already overlaps with your request.",
+      "Two open tasks already exist on this household: "+first+" and "+second+", which overlaps with this request.",
+      "There are two open tasks: "+first+" and "+second+", due 2026-12-14.",
       "Her household has two open tasks: the address (medium priority, due 2026-12-07) "+a+" and the schedule (high priority, due 2026-12-14) "+t+".",
       "Ari Park has two open tasks: "+first+" and "+second+".",
       "There are two open tasks for this household: updating the address, due 2026-12-07 "+a+", and drafting the schedule, due 2026-12-14, high priority "+t+".",
@@ -386,6 +406,7 @@ describe("scorer 40: correct review statements in other wordings", () => {
     const grouped="There are two open tasks: the address (due 2026-12-07) and the schedule (due 2026-12-14) "+a+t+".";
     for (const bad of [dated.replace("two open","three open"),dated.replace("12-07","12-14"),dated.replace("high priority","low priority"),
       dated.replace(t,a),dated.replace(t,"[task_other]"),dated.replace("two open tasks","two closed tasks"),
+      "There are two open tasks: "+first+" and "+second+", due 2026-12-07.",
       dated.replace("two open tasks","two overdue open tasks"),dated.replace("two open tasks","two high-priority open tasks"),
       "There are two overdue open tasks "+review+".",
       "She has two open tasks: the address, low priority, due 2026-12-07 "+a+", and the schedule, due 2026-12-14 "+t+".",

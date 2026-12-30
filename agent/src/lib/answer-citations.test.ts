@@ -154,6 +154,8 @@ describe("missing household match sources", () => {
       { status: "verified", method: "count_rows", sourceIds: ["hh_east", "hh_west"] },
     ]);
     expect(repair(fixed, request)).toBe(fixed);
+    const sameLine = opening + ". Which one should I open?";
+    expect(repair(sameLine, request)).toBe(opening + " [hh_east] [hh_west]. Which one should I open?");
     for (const bad of [fixed.replace(query,"Wrong"), fixed.replace("two","one").replace(" [hh_east]","")]) {
       expect(verifyFinancialClaims(bad, evidence, request)[0]?.status).not.toBe("verified");
     }

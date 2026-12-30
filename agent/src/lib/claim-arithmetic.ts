@@ -2,6 +2,7 @@ import type { Fact, FinancialClaim, Scope } from "./grounding.js";
 import { CITATION_PATTERN } from "./citations.js";
 
 export type Operand = { id: string; fact: Fact };
+export type Observation = Operand & { sentence: string; index: number };
 type Result = {
   value: number;
   method: "allocation" | "sum" | "difference" | "source";
@@ -121,7 +122,17 @@ function custodianGap(claim: FinancialClaim, text: string, sentence: string, row
   if (/\b(?:leads?|trails?|ahead of|behind)\s+(?!by\b|@[01]\b)/i.test(prefix) ||
       /@[01]\s+and\s+@[01]/i.test(prefix)) return null;
   const [first, second] = subject === "@0" ? [a,b] : [b,a];
-  const negative = /\b(?:trails?|behind|lower|less|fewer)\b/i.test(count ? claim.figure : text);
+  // A custodian can lead in AUM despite having fewer accounts. Verify the
+  // second comparison independently before removing it from the direction.
+  const contrast = !count && /\bdespite having (fewer|more) (?:active )?accounts\s*\.?$/i.exec(sentence);
+  if (contrast) {
+    const countFor = (group: Operand) => only(rows.filter(r => r.id === group.id && r.fact.grouped &&
+      r.fact.scope.custodian === group.fact.scope.custodian && r.fact.field.endsWith(".account_count")));
+    const left = countFor(first), right = countFor(second);
+    if (!left || !right || Math.sign(left.fact.value-right.fact.value) !==
+        (contrast[1]!.toLowerCase() === "fewer" ? -1 : 1)) return null;
+  }
+  const negative = /\b(?:trails?|behind|lower|less|fewer)\b/i.test(count ? claim.figure : contrast ? clause : text);
   const gap = (negative ? -1 : 1) * (first.fact.value - second.fact.value);
   return gap > 0 ? { value: count ? gap : money(gap), method: "difference",
     field: count ? "custodians.account_count_difference" : "custodians.aum_difference", sources: [first, second] } : null;
@@ -170,7 +181,8 @@ function combinedWeight(claim: FinancialClaim, sentence: string, rows: Operand[]
 // Undefined means a direct observation should be checked in the usual way.
 export function calculateClaim(
   claim: FinancialClaim, scope: Scope, context: string, candidates: Operand[],
-  previous: readonly Operand[], question: string, equation: {op: string; index: number} | undefined, periodMatches: (fact: Fact, context: string) => boolean,
+  previous: readonly Observation[], question: string, equation: {op: string; index: number} | undefined, periodMatches: (fact: Fact, context: string) => boolean,
+  position: { preceding: string; index: number },
   multiAccounts?: readonly string[],
 ): Result | null | undefined {
   if (claim.kind === "score") return;
@@ -230,7 +242,11 @@ export function calculateClaim(
   };
 
   const finalFigure = !/[$%]/.test(sentence.slice(sentence.lastIndexOf(claim.figure) + claim.figure.length));
-  if (amount && finalFigure && /\b(?:gross (?:external )?(?:cash )?(?:movement|flows?)|total (?:absolute )?(?:external )?(?:cash )?movement|without netting|contributions and withdrawals together|more (?:cash|money) (?:went out than came in|came in than went out))\b/i.test(sentence)) {
+  // A gross movement and the netted flow can be reported side by side.
+  // Bind each to its own label, even when both cite the same statement.
+  const movementPair = /\b(?:gross|absolute) (?:external )?(?:cash )?movement\b.*\bcompared (?:with|to) (?:the )?net(?:ted)? (?:cash )?flow\b/i.test(sentence);
+  const gross = movementPair ? /\b(?:gross|absolute) (?:external )?(?:cash )?movement\b/i.test(text) : finalFigure;
+  if (amount && gross && /\b(?:gross (?:external )?(?:cash )?(?:movement|flows?)|total (?:absolute )?(?:external )?(?:cash )?movement|without netting|contributions and withdrawals together|more (?:cash|money) (?:went out than came in|came in than went out))\b/i.test(sentence)) {
     const incoming = only(eligible.filter(r => r.fact.field === "totals.contributions" && scoped(r.fact)));
     const outgoing = only(eligible.filter(r => r.fact.field === "totals.withdrawals" && scoped(r.fact)));
     if (!incoming && !outgoing && !/\bmore (?:cash|money)\b/i.test(sentence)) {
@@ -253,6 +269,9 @@ export function calculateClaim(
   }
 
   const difference = /\b(?:ahead by|behind by|higher by|lower by|higher than|lower than|more than|less than|gap|difference)\b/i.test(text);
+  if (amount && /^The difference reflects a (?:single )?withdrawal of /i.test(text) &&
+      claim.citedIds.length === 1 && claim.citedIds[0]!.startsWith("txn_") &&
+      eligible.some(r => r.fact.transactionType === "withdrawal" && scoped(r.fact))) return;
   if (amount && difference && scope.custodian) return null;
 
   const historical = all.filter(r => r.fact.historical && r.fact.field.endsWith(".market_value") && scoped(r.fact));
@@ -274,6 +293,52 @@ export function calculateClaim(
   const accounts = eligible.filter(r => r.fact.portfolio && r.fact.scope.account && r.fact.asOf);
   const accountMetric = (key: string) => accounts.filter(r => r.fact.field.endsWith("." + key));
   const market = accountMetric("market_value");
+  // A comparison point supplied by the advisor is never a policy fact.
+  // Require a verified target next to the gap and the exact requested
+  // benchmark. Use the unrounded record value for the signed subtraction.
+  const benchmark = claim.kind === "percentage_point" &&
+    /,\s*which is \d+(?:\.\d+)? (?:pp|percentage points?) (above|below) the (\d+(?:\.\d+)?%) figure you (?:mentioned|cited|referenced|provided)\.?$/i.exec(sentence);
+  if (benchmark) {
+    const target = previous.at(-1);
+    const asked = /\b(equity|fixed[ -]income|cash) (?:policy|target) (?:for (.+?) )?(?:with|to|against|versus|vs\.?) (\d+(?:\.\d+)?%)[.?]?$/i.exec(question);
+    if (!asked || !target || asked[3] !== benchmark[2] || target.sentence !== claim.sentence ||
+        target.index !== position.index-1 || !eligible.some(r => r.fact === target.fact) ||
+        !target.id.startsWith("computed_review_") || claim.citedIds.length !== 1 ||
+        target.fact.field !== "allocation.target."+asked[1]!.toLowerCase().replace(/[ -]/,"_")+"_pct" ||
+        (asked[2] && target.fact.scope.client?.toLowerCase() !== asked[2].toLowerCase())) return null;
+    const base = Number.parseFloat(asked[3]!);
+    const delta = (target.fact.value-base) * (benchmark[1]!.toLowerCase()==="above" ? 1 : -1);
+    if (base > 100 || !(delta > 0)) return null;
+    return {value:delta, method:"difference", field:"allocation.target_vs_input_pp", sources:[target]};
+  }
+  // "The account holds $X [account], which is Y% of total AUM [review]".
+  // The immediately preceding verified amount must be the same account
+  // operand inside this review, including valuation date and household.
+  if (claim.kind==="percentage" && /\baccount\b/i.test(sentence) && !scope.symbol &&
+      /,\s*(?:which is|representing(?: approximately)?)\s*[\d.]+% of (?:the household['’]s )?(?:total )?(?:active )?AUM\b/i.test(sentence) &&
+      !/\b(?:cash|return|gain|fee|debt|liability|projected|target|excluding|previous|prior)\b/i.test(sentence) &&
+      (sentence.match(/%/g)??[]).length===1 && claim.citedIds.length===1) {
+    const total = only(eligible.filter(r => r.fact.field === "total_aum" && r.fact.method === "sum"));
+    const prefix = sentence.split(/,\s*(?:which is|representing)\b/i)[0]!;
+    const n = (prefix.match(/\$/g) ?? []).length;
+    const observations = previous.slice(-n);
+    if (!total || (n !== 1 && n !== 2) || observations.length !== n ||
+        observations.some((o,i) => o.sentence !== claim.sentence || o.index !== position.index-n+i) ||
+        (n === 2 && observations[1]!.fact !== total.fact)) return null;
+    const a = only(market.filter(r => r.fact === observations[0]!.fact && scoped(r.fact)));
+    if (!a || a.fact.portfolio !== total.fact.portfolio || a.fact.asOf !== total.fact.asOf || total.fact.value <= 0) return null;
+    return pair(a,total,100 * a.fact.value / total.fact.value,"accounts.aum_share_pct","allocation");
+  }
+  // Cash held in the accounts excludes securities classified as cash
+  // equivalents. Both sums must come from this complete, dated snapshot.
+  if (claim.kind === "percentage" && /^Account cash balances? (?:are|is) [\d.]+% of total active AUM\s*\.?$/i.test(sentence)) {
+    const cash = only(eligible.filter(r=>r.fact.field==="total_cash_balance" && r.fact.method==="sum"));
+    const total = only(eligible.filter(r=>r.fact.field==="total_aum" && r.fact.method==="sum"));
+    if (!cash || !total || !total.fact.portfolio || cash.fact.portfolio!==total.fact.portfolio ||
+        !total.fact.asOf || total.fact.asOf!==cash.fact.asOf || total.fact.value<=0 || cash.id!==total.id ||
+        !cash.id.startsWith("computed_review_") || claim.citedIds.length!==1) return null;
+    return pair(cash,total,100*cash.fact.value/total.fact.value,"accounts.cash_aum_share_pct","allocation");
+  }
   // An explicit equation fixes the operation and operand positions. A bare
   // expression is admissible only if the question supplies the missing labels.
   if (equation && (equation.op !== "-" || /\bsubtract cash from market value\b/i.test(question))) {
@@ -324,6 +389,15 @@ export function calculateClaim(
     if (!a || !total || a.fact.portfolio !== total.fact.portfolio || a.fact.asOf !== total.fact.asOf ||
         total.fact.value <= 0) return null;
     return pair(a, total, 100 * a.fact.value / total.fact.value, "accounts.aum_share_pct", "allocation");
+  }
+  if (amount && /^Subtracting cash from market value gives (?:a securities \(non-cash\) value of )?\$[\d,.]+ (?:in non-cash holdings )?for that account\s*\.?$/i.test(sentence)) {
+    const [a,b]=previous.slice(-2);
+    if (!a || !b || a.sentence !== position.preceding || b.sentence !== position.preceding ||
+        a.index !== position.index-2 || b.index !== position.index-1 ||
+        !market.some(r=>r.fact===a.fact) || !accountMetric("cash_balance").some(r=>r.fact===b.fact) ||
+        a.fact.portfolio!==b.fact.portfolio || a.fact.scope.account!==b.fact.scope.account || a.fact.asOf!==b.fact.asOf ||
+        !scoped(a.fact) || !scoped(b.fact)) return null;
+    return pair(a,b,money(a.fact.value-b.fact.value),"accounts.non_cash_value");
   }
   if (amount && /\b(?:(?:less|minus|excluding) (?:the )?cash|not in cash|non-cash (?:holdings|value))\b/i.test(text) || amount && finalFigure && /\bin securities, excluding cash\b/i.test(sentence)) {
     const a = only(market.filter(r => scoped(r.fact)));

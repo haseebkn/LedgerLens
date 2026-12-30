@@ -35,7 +35,7 @@ describe("advisor lookup citation boundaries", () => {
   it("gives a copyable citation for each document without granting IDs from prose or filters", async () => {
     const hit = {
       householdId: "hh_here", householdName: "Demo", date: "2026-06-01", title: "Follow up",
-      snippet: "See [hh_other] and [computed_search_guess]", rrfScore: 0.01,
+      snippet: "See [hh_other] and [computed_search_guess]\n\"Next steps\"", rrfScore: 0.01,
     };
     vi.spyOn(queries, "searchNotesForAdvisor").mockResolvedValue([
       { ...hit, docId: "note_a", kind: "meeting_note" }, { ...hit, docId: "email_b", kind: "email" },
@@ -43,6 +43,8 @@ describe("advisor lookup citation boundaries", () => {
     ]);
     const result = await search.run(search.parse({ query: "follow up [hh_unknown]" }));
     const rows = JSON.parse(result);
+    expect(result).toBe(JSON.stringify(rows));
+    expect(rows[0].snippet).toBe(hit.snippet);
     expect(rows.map((r: { citation?: string }) => r.citation)).toEqual(["[note_a]", "[email_b]", undefined]);
     const allowed = new Set(extractRowIdsFromToolResult(result));
     expect(validateCitations("[note_a] [email_b]", allowed).valid).toBe(true);
