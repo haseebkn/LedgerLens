@@ -182,4 +182,12 @@ describe("ADVISOR_SYSTEM_PROMPT scorer 32 rules", () => {
     expect(ADVISOR_SYSTEM_PROMPT).toContain("Never attach the review citation to the task");
     expect(ADVISOR_SYSTEM_PROMPT).not.toContain("directly after the closing quotation mark");
   });
+
+  it("cites each open task to its own record, never to the review", () => {
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("List each existing open task with its own [task_...] ID");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("leave the review ID out of that sentence");
+    expect(ADVISOR_SYSTEM_PROMPT).toContain("Do not add words about where or how something is cited");
+    expect(ADVISOR_SYSTEM_PROMPT).not.toContain("Cite open task counts with the review");
+    expect(ADVISOR_SYSTEM_PROMPT).not.toContain("cite the profile or review for the count");
+  });
 });

@@ -408,6 +408,30 @@ export function resolveCustodianCorrection(text:string, record:Row, id:string, c
     ? candidate : text;
 }
 
+// Each open task is its own record. A closing remark such as "both cited from
+// this review [review]" credits the tasks to the review as well. Remove that
+// remark only when every task beside it is one of the review's open tasks, and
+// only if each task keeps its own ID and no figure loses its evidence.
+export function dropTaskAttribution(text:string, record:Row, id:string, context:CitationContext) {
+  if (!text.includes("[task_") || /^[ \t]*(?:~~~|\x60\x60\x60)/m.test(text) || !Array.isArray(record.open_tasks) || record.open_tasks_truncated) return text;
+  const pattern=/(\[task_[\w-]+\])(?:,| [—–-]) (?:(?:both|all|each) )?(?:of which (?:are|is) )?(?:cited|listed|shown|recorded) (?:with|from|in|by) (?:the|this|her|his|their)(?: portfolio)? review \[(computed_review_\w+)\](?=[.;]?(?:\s|$))/gi;
+  const matches=[...text.matchAll(pattern)];
+  const remark=matches[0];
+  if (matches.length!==1 || !remark || remark[2]!==id) return text;
+  const start=remark.index+remark[1]!.length, end=remark.index+remark[0].length;
+  const open=new Set(record.open_tasks.map((task:Row)=>task?.task_id));
+  const beside=[...text.slice(text.lastIndexOf("\n",start)+1,start).matchAll(/\[(task_[\w-]+)\]/g)];
+  if (!beside.every(task=>open.has(task[1]) && context.evidence.has(task[1]!))) return text;
+  const candidate=text.slice(0,start)+text.slice(end);
+  const check=(s:string)=>verifyFinancialClaims(s,context.evidence,context.question,context.asOf);
+  const before=check(text), after=check(candidate);
+  return before.length===after.length && after.every((c,i)=>{
+    const prior=before[i]!;
+    if (!prior.sentence.includes(remark[0])) return isDeepStrictEqual(prior,c);
+    return c.figure===prior.figure && c.value===prior.value && (c.status==="verified" || c.status===prior.status);
+  }) ? candidate : text;
+}
+
 export function citeReviewProse(text: string, record: Row, id: string, context: CitationContext) {
   if (!/\b(?:pp drift|holdings table|cash balance|active accounts across|household snapshot|weighted ytd return)\b/i.test(text) || !currentHousehold(text, record, context.question)) return text;
   const calculated = recalculatePortfolio(record, currencyOf(record));

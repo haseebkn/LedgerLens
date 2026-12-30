@@ -2,9 +2,11 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 39 and judge prompt 7
+## Scorer 40 and judge prompt 7
 
-[Scorer 39](financial-reliability.md#scorer-39) verifies purchases, itemized contributions, task and custodian counts, allocation comparisons and repeated estimates. It also updates the advisor guidance for searches with no relevant matches. The scorer 38 live baseline failed with 25 of 32 strict passes and 93.54% mean grounding. Offline replay reached 100% mean grounding and 31 strict passes. The saved 3/5 on question 21 still blocks the gate. The next live baseline must evaluate the revised answers.
+[Scorer 40](financial-reliability.md#scorer-40) checks complete task lists with their dates and priorities, deposit lists that end with a total, quoted task titles and allocation comparisons anywhere in a sentence. It also corrects the advisor guidance that credited existing tasks to the review. The scorer 39 live baseline failed with 28 of 32 strict passes and 98.20% mean grounding. Question 19 was the only blocker. Its saved 2/5 still blocks the gate in offline replay, where the other 31 answers pass. The next live baseline must evaluate the revised answers.
+
+[Scorer 39](financial-reliability.md#scorer-39) verifies purchases, itemized contributions, task and custodian counts, allocation comparisons and repeated estimates. It also updates the advisor guidance for searches with no relevant matches.
 
 [Scorer 38](financial-reliability.md#scorer-38) checks allocation targets, signed drift after a portfolio summary and quoted search amounts. The scorer 37 retry completed 30 of 32 answers before the meter blocked the next request. All 30 passed in offline replay with their original judge decisions.
 

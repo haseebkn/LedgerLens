@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 38. It failed the gate with 25 of 32 strict passes and 93.54% mean grounding. [Scorer 39](#scorer-39) verified all 208 measured claims offline. With the original judge decisions, 31 answers pass and question 21 still blocks the gate. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 39. It failed the gate with 28 of 32 strict passes and 98.20% mean grounding. Question 19 was the only blocker. [Scorer 40](#scorer-40) verified all 209 measured claims offline. With the original judge decisions, 31 answers pass and question 19 still blocks the gate. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,23 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 40
+
+The live run on `c6dcee1` completed all 32 questions. Mean grounding was 98.20% across 14 eligible answers, above the 95% minimum. The gate failed on question 19 alone. The verifier also flagged ten figures across questions 6, 7, 8 and 19. All ten agree with the source records.
+
+- **Question 19.** The answer said two existing tasks were "both cited from this review". The judge scored it 2/5 for crediting tasks to the review. The advisor instructions asked for that citation, so they now say to cite each open task by its own ID and to add no words about citations. The application also removes such a remark when every task beside it is an open task in that review and no figure loses its evidence.
+- **Task lists.** A task count must match the complete list of open tasks, whichever way the list is introduced. Stated due dates and priorities are checked against each task. A description that the records cannot prove, such as "overdue", is now rejected. Scorer 39 accepted it.
+- **Question 6.** A list of deposits can end with its total. The complete monthly activity must prove the total. A remark that the client described the amount also needs a note of the client saying so.
+- **Question 7.** A figure inside the exact quoted title of a cited task is checked against that title.
+- **Question 8.** An actual weight, target and signed gap are matched by position anywhere in a sentence. The wording around them must not move the comparison to another date or account. A list of accounts by custodian and type must match every active account.
+- **Smaller fixes.** "Verified household AUM" is no longer read as a client called Verified. A citation after a closed bracket covers the figure before it. "Over the trailing 12 months" is read as a period.
+
+### Offline replay on 29 December 2026
+
+Replaying the saved answers with the original judge decisions gave 31 of 32 strict passes and verified 209 of 209 measured figures. Questions 6 and 19 changed text. Question 19 still fails under its saved score. Only a fresh live run can show whether the assistant now words it differently.
+
+Two sets of new wordings were written after the code. On the first attempt the verifier accepted 34 of 38 correct statements and rejected 80 of 81 incorrect ones. Three of the four rejected wordings and the accepted error were then fixed. A later probe found that words after an allocation comparison, such as "last quarter", went unchecked. That is also fixed. In the comparison of 528 archived replies, eight changed and no verified figure lost support. Judge prompt 7, the rubrics, the case set and the gate are unchanged.
 
 ## Scorer 39
 

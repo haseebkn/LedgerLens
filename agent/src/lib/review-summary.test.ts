@@ -304,3 +304,129 @@ describe("complete portfolio lists", () => {
       expect(fix(bad)).toBe(bad);
   });
 });
+
+describe("scorer 40: correct review statements in other wordings", () => {
+  const tasks=[
+    {row_id:"task_address",task_id:"task_address",title:"Update the address on file",due_date:"2026-12-07",priority:"medium"},
+    {row_id:"task_tuition",task_id:"task_tuition",title:"Draft Kim's 2027 tuition schedule ($28k/yr)",due_date:"2026-12-14",priority:"high"},
+  ];
+  const a="[task_address]", t="[task_tuition]";
+  const {id,claims,state}=turn({open_tasks:tasks,next_review_date:"2026-12-20"});
+  const review="["+id+"]";
+  const status=(text:string)=>claims(text).map(c=>c.status);
+  const allVerified=(text:string)=>{ expect(claims(text).length,text).toBeGreaterThan(0); expect(status(text).every(s=>s==="verified"),text).toBe(true); };
+  const flagged=(text:string)=>expect(status(text).some(s=>s!=="verified"),text).toBe(true);
+
+  it("does not read an opening adjective as the name of another client",()=>{
+    for (const word of ["Verified","Confirmed","Reported","Calculated"])
+      allVerified(word+" household AUM across custodians Lake Trust and Bay Clearing totals $1,000 "+review+".");
+    flagged("Verified household AUM across custodians Lake Trust and Bay Clearing totals $1,001 "+review+".");
+    flagged("Verified household AUM across custodians Lake Trust and Other Bank totals $1,000 "+review+".");
+    flagged("Bea household AUM totals $1,000 "+review+".");
+  });
+
+  it("covers a figure outside a bracketed breakdown with the citation that follows it",()=>{
+    const text="Ari Park's household holds a total AUM of $1,000 "+review+" across two custodians, Lake Trust and Bay Clearing "+review+
+      ", with trailing 12-month net flows of -$59.75 (contributions $760.25, withdrawals -$820) "+review+".";
+    allVerified(text);
+    for (const bad of [text.replace("-$59.75","$59.75"),text.replace("$760.25","$750.25"),text.replace("-$820","-$821"),
+      text.replace("net flows of","dividends of")]) flagged(bad);
+  });
+
+  it("reads a trailing 12-month window as a period, not as a comparison",()=>{
+    const text="Net flows over the trailing 12 months were -$59.75 "+review+".";
+    allVerified(text);
+    flagged(text.replace("-$59.75","$59.75"));
+    flagged(text.replace("Net flows","Withdrawals"));
+  });
+
+  it("accepts accounts listed by custodian and type only when the list is complete",()=>{
+    const text="Total household AUM is $1,000 "+review+", held across three active accounts with Lake Trust (RRSP), Bay Clearing (TFSA) and Bay Clearing (Taxable) "+review+".";
+    allVerified(text);
+    for (const bad of [text.replace("three active","two active"),text.replace("Lake Trust (RRSP)","Lake Trust (TFSA)"),
+      text.replace("Bay Clearing (TFSA)","Lake Trust (TFSA)"),text.replace(", Bay Clearing (TFSA)",""),
+      text.replace("(Taxable)","(TFSA)"),text.replace("$1,000","$600")]) flagged(bad);
+  });
+
+  it("binds actual, target and drift by position anywhere in a sentence",()=>{
+    const text="Cash is over-weighted at 20% actual vs. 10% target, a drift of +10pp, while fixed income is below target at 30% vs. 35%, a drift of -5pp, and equity is close to target at 50% vs. 55%, a gap of -5pp "+review+".";
+    allVerified(text);
+    expect(claims(text).slice(-3).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity"]);
+    for (const bad of [text.replace("50% vs. 55%","55% vs. 50%"),text.replace("a gap of -5pp","a gap of +5pp"),
+      text.replace("equity is close","cash is close"),text.replace("50% vs.","51% vs."),text.replace("vs. 55%","vs. 60%"),
+      text.replace("below target","above target"),text.replace("over-weighted","under-weighted"),
+      "Last year, "+text.replace("Cash","cash"),"In 2025, "+text.replace("Cash","cash")]) flagged(bad);
+    // Words after the comparison can move it to another date or account.
+    const equity="Equity is close to target at 50% vs. 55%, a drift of -5pp";
+    allVerified(equity+" "+review+".");
+    allVerified(equity+", while cash is over-weighted "+review+".");
+    for (const after of [" last quarter"," as of 2025-12-31"," in 2025"," a year ago"," projected for next year",", before the rebalance last year"," in the RRSP"," at Lake Trust"])
+      flagged(equity+after+" "+review+".");
+    for (const before of ["A year ago, ","In March, ","In the RRSP, ","At Lake Trust, ","Before the trade, "]) flagged(before+"e"+equity.slice(1)+" "+review+".");
+  });
+
+  it("counts a complete list of open tasks however the list is introduced",()=>{
+    const first="one to update the address"+" "+a, second="one to draft the tuition schedule "+t;
+    for (const text of [
+      "She has two open tasks: "+first+" and "+second+".",
+      "Her household has two open tasks: the address (medium priority, due 2026-12-07) "+a+" and the schedule (high priority, due 2026-12-14) "+t+".",
+      "Ari Park has two open tasks: "+first+" and "+second+".",
+      "There are two open tasks for this household: updating the address, due 2026-12-07 "+a+", and drafting the schedule, due 2026-12-14, high priority "+t+".",
+      "The household has two open tasks already on file: the address (due 2026-12-07) "+a+" and the schedule (due 2026-12-14) "+t+".",
+      "Two open tasks are pending: "+first+" and "+second+".",
+      "There are 2 open tasks for this household: the address by 2026-12-07 "+a+" and the schedule, high priority, by 2026-12-14 "+t+".",
+      "There are two open tasks: the address (due 2026-12-07) and the schedule (due 2026-12-14) "+a+t+".",
+      "She has two open tasks: "+first+" and "+second+", both cited from this review "+review+".",
+    ]) {
+      allVerified(text);
+      expect(claims(text)[0],text).toMatchObject({unit:"task",value:2,sourceIds:["task_address","task_tuition"]});
+    }
+    const dated="There are two open tasks for this household: updating the address, due 2026-12-07 "+a+", and drafting the schedule, due 2026-12-14, high priority "+t+".";
+    const grouped="There are two open tasks: the address (due 2026-12-07) and the schedule (due 2026-12-14) "+a+t+".";
+    for (const bad of [dated.replace("two open","three open"),dated.replace("12-07","12-14"),dated.replace("high priority","low priority"),
+      dated.replace(t,a),dated.replace(t,"[task_other]"),dated.replace("two open tasks","two closed tasks"),
+      dated.replace("two open tasks","two overdue open tasks"),dated.replace("two open tasks","two high-priority open tasks"),
+      "There are two overdue open tasks "+review+".",
+      "She has two open tasks: the address, low priority, due 2026-12-07 "+a+", and the schedule, due 2026-12-14 "+t+".",
+      "She has two open tasks: the address by 2026-12-08 "+a+" and the schedule by 2026-12-14 "+t+".",
+      grouped.replace(a+t,t+a),grouped.replace("(due 2026-12-14)","(due 2026-12-15)"),
+      "She has one open task: "+first+".","Bea Lane has two open tasks: "+first+" and "+second+".",
+      "She has two open tasks: "+first+" and "+second+", both cited from this review [computed_review_other].",
+      "She has two open tasks: "+first+" and "+second+", neither cited from this review "+review+"."]) flagged(bad);
+  });
+
+  it("counts tasks by priority only when the records give that priority",()=>{
+    const text="There is one high-priority open task, drafting the schedule, due 2026-12-14 "+t+".";
+    allVerified(text);
+    for (const bad of [text.replace("high-priority","low-priority"),text.replace(t,a),text.replace("one high","two high"),
+      text.replace("high-priority","overdue"),text.replace("high-priority","urgent")]) flagged(bad);
+  });
+
+  it("verifies a figure inside the exact quoted title of the cited task",()=>{
+    const text='There is work on this household: "Draft Kim\'s 2027 tuition schedule ($28k/yr)," due 2026-12-14 '+t+".";
+    allVerified(text);
+    expect(claims(text)[0]).toMatchObject({value:28000,sourceIds:["task_tuition"]});
+    expect(claims(text)[0]!.field).toMatch(/title$/);
+    for (const bad of [text.replace("$28k","$29k"),text.replace(t,a),text.replace("Draft Kim's","Draft Lee's"),
+      text.replace('"Draft','Draft').replace(',"',","),text.replace("2027","2028")]) flagged(bad);
+  });
+
+  it("removes a remark crediting listed tasks to the review and nothing else",()=>{
+    const head="She has two open tasks: one to update the address "+a+" and one to draft the schedule "+t;
+    const fix=(s:string)=>state.repairMissingCitations(s,question);
+    for (const remark of [", both cited from this review "+review,", both cited with the review "+review," — all listed in the review "+review])
+      expect(fix("AUM is $1,000 "+review+".\n\n"+head+remark+".")).toBe("AUM is $1,000 "+review+".\n\n"+head+".");
+    for (const same of [head+".",head+", both cited from this review [computed_review_other].",
+      head.replace(t,"[task_other]")+", both cited from this review "+review+".",
+      head+", both due before the 2026-12-20 next review date "+review+".",
+      "AUM is $1,000, cited from this review "+review+".",
+      "```\n"+head+", both cited from this review "+review+".\n```"]) expect(fix(same),same).toBe(same);
+  });
+
+  it("does not verify tasks or titles from an incomplete review",()=>{
+    const partial=turn({open_tasks:tasks,open_tasks_truncated:true});
+    expect(partial.claims("She has two open tasks: the address "+a+" and the schedule "+t+".")[0]?.status).not.toBe("verified");
+    const text="She has two open tasks: the address "+a+" and the schedule "+t+", both cited from this review ["+partial.id+"].";
+    expect(partial.state.repairMissingCitations(text,question)).toBe(text);
+  });
+});

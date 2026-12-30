@@ -110,6 +110,58 @@ function depositBreakdown(text:string, figures:Amount[], factsFor:(id:string)=>F
   ];
 }
 
+// A list of deposits can close with its total: "a $X RRSP contribution on DATE
+// [txn] and a $Y TFSA contribution on DATE [txn], matching the $Z total she
+// described [activity]". The complete activity proves the total. A remark about
+// what the client said also needs a note of the client saying it.
+const PERSON = "[\\p{L}'’-]+(?: [\\p{L}'’-]+){0,3}";
+const SAID = "(?:described|mentioned|reported|noted)";
+const IN_LEDGER = "(?:in|by|against|with) the (?:transaction )?ledger";
+const listedDeposit = "(?:an? )?# (?:(?:to|into) (?:(?:the|her|his|their) )?([\\w-]+)|([\\w-]+)(?: lump-sum)?(?: (?:contribution|deposit))?)" +
+  "(?: on (\\d{4}-\\d\\d-\\d\\d))? \\[(txn_[\\w-]+)\\]";
+const listedTotal = new RegExp("^(?<intro>[^#\\[\\]]*?)(?<list>" + listedDeposit + "(?:(?:, (?:and |plus )?| and | plus )" + listedDeposit + ")+)" +
+  "(?:,| [—–-])? (?:matching|totall?ing|for|which (?:totals?|match(?:es)?)) (?:(?:the|an?) )?(?:(?:combined )?total of )?#" +
+  "(?: (?:in total|total|combined|in contributions))?(?: (?:that )?(?<reporter>" + PERSON + ") " + SAID + ")?" +
+  "(?: (?:for|in) (?<month>[a-z]+)(?: (?<year>\\d{4}))?)? \\[(?<id>computed_activity_[\\w-]+)\\]\\.?$", "iu");
+const listedIntro = new RegExp("^(?:(?:(?:the|her|his|their|that|those|these) )?(?:(?<month>(?!the |her |his )[a-z]+)(?: (?<year>\\d{4}))? )?(?:contributions?|deposits?|activity)" +
+  "(?: (?:that )?(?<reporter>" + PERSON + ") " + SAID + "(?: (?:in|at|during) (?:the|her|his|their) (?:[\\p{L}-]+ ){0,3}(?:check-in|meeting|call|review|email|note))?)?" +
+  "(?: (?:is|are|was|were) (?:confirmed|verified) " + IN_LEDGER + ")?(?: (?:was|were|shows?|confirms?|includes?|included))?(?::| [—–-]| as)? " +
+  "|(?:in (?<inMonth>[a-z]+)(?: (?<inYear>\\d{4}))?,? )?(?:the (?:transaction )?ledger (?:shows|confirms|records)|(?<payer>" + PERSON + ") (?:contributed|deposited|made)):? )?$", "iu");
+
+export function listedDeposits(text: string, figures: Amount[], factsFor: (id: string) => Fact[], notes: Fact[]) {
+  const match = listedTotal.exec(text)?.groups;
+  const intro = match && listedIntro.exec(match.intro!)?.groups;
+  if (!match?.id || (!intro && match.intro)) return;
+  const listed = [...match.list!.matchAll(new RegExp(listedDeposit, "gi"))]
+    .map(m => ({ type: (m[1] ?? m[2])!.toLowerCase(), date: m[3], id: m[4]! }));
+  if (figures.length !== listed.length + 1) return;
+  const facts = factsFor(match.id);
+  const total = facts.find(f => f.field === "totals.contributions" && !f.incomplete);
+  const period = total?.period, client = total?.scope.client?.toLowerCase();
+  const rows = facts.filter(f => f.transactionType === "contribution");
+  const legs = listed.map((leg,i) => factsFor(leg.id).find(f => rows.includes(f) && !!f.movementGroup?.datedRows &&
+    !f.incomplete && f.scope.accountType === leg.type && f.value > 0 && matches(figures[i]!, f) &&
+    (!leg.date || f.asOf === leg.date)));
+  const isClient = (name?: string) => !name || /^(?:she|he|they)$/i.test(name) ||
+    [client, client?.split(" ")[0]].includes(name.toLowerCase());
+  const months = [[intro?.month,intro?.year],[intro?.inMonth,intro?.inYear],[match.month,match.year]].filter(([month]) => month);
+  const reported = intro?.reporter ?? match.reporter;
+  const valid = !!total && !!period?.household && !!client && completeMovements(facts) &&
+    matches(figures.at(-1)!, total) && rows.length === listed.length && new Set(legs).size === listed.length && legs.every(Boolean) &&
+    (months.length > 0 || listed.every(leg => leg.date)) &&
+    months.every(([month,year]) => month!.toLowerCase() === period.month.toLowerCase() && (!year || year === period.year)) &&
+    [intro?.reporter,intro?.payer,match.reporter].every(isClient) &&
+    (!reported || notes.some(note => !!note.asOf && legs.every(f => !!f!.asOf && f!.asOf <= note.asOf!) &&
+      supportsReport(note, note.asOf, total, listed.map(leg => leg.type))));
+  // Each deposit keeps its own receipt. Unless the whole list was proven above,
+  // the deposits are checked in the usual way and only the total is rejected.
+  const role = { valid, left: (period?.month ?? "") + " contributions", right: "", skipCalc: true };
+  return [
+    ...listed.map((leg,i) => valid ? { ...role, id: leg.id, field: legs[i]!.field, accountType: leg.type } : undefined),
+    { ...role, id: match.id, field: "totals.contributions" },
+  ];
+}
+
 // A recap cites each leg individually. A split with one trailing activity
 // citation must identify both legs inside that same monthly statement.
 export function reportedContributions(

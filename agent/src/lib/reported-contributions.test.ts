@@ -207,3 +207,38 @@ describe("reported contributions reconciled with itemized ledger activity", () =
     expect(verify(line, ledger, review, { ...second, ...household }).every(c => c.status !== "verified")).toBe(true);
   });
 });
+
+describe("scorer 40: a list of deposits that ends with its total", () => {
+  const legs = "a $650 RRSP contribution on 2026-05-03 [txn_a] and a $250 TFSA contribution on 2026-05-21 [txn_b]";
+  const text = "The May 2026 contribution Ari mentioned in his check-in is confirmed in the ledger: " + legs +
+    ", matching the $900 total he described [computed_activity_may].";
+  const statuses = (...args: Parameters<typeof verify>) => verify(...args).map(c => c.status);
+
+  it("proves the total from the complete activity and each deposit from its own receipt", () => {
+    for (const s of [text, "May 2026 contributions: " + legs + ", totaling $900 [computed_activity_may].",
+      "The ledger shows " + legs + ", for a total of $900 [computed_activity_may].",
+      "In May 2026, Ari Park contributed $650 to his RRSP [txn_a] and $250 to his TFSA [txn_b], totalling $900 [computed_activity_may]."]) {
+      expect(verify(s).map(c => [c.status, c.value, c.sourceIds]), s).toEqual([
+        ["verified", 650, ["txn_a"]], ["verified", 250, ["txn_b"]], ["verified", 900, ["computed_activity_may"]]]);
+    }
+  });
+
+  it("rejects the total when any part of the statement differs", () => {
+    for (const bad of [text.replace("$900", "$901"), text.replace("May 2026", "April 2026"), text.replace("May 2026", "May 2025"),
+      text.replace("Ari mentioned", "Bea mentioned"), text.replace("he described", "Bea described"), text.replace("$650", "$640"),
+      text.replace("05-03", "05-04"), text.replace("[txn_b]", "[txn_a]"), text.replace("[txn_b]", "[txn_buy]"),
+      text.replace("RRSP", "TFSA"), text.replace("is confirmed", "is not confirmed"), text.replace("May 2026 contribution", "May 2026 withdrawal"),
+      text.replace("matching", "not matching"), text.replace("computed_activity_may", "computed_activity_other")])
+      expect(verify(bad).at(-1)?.status, bad).not.toBe("verified");
+  });
+
+  it("needs every contribution in the month and the client's own report", () => {
+    const third = { ...first, row_id: "txn_c", amount: 100, txn_date: "2026-05-25" };
+    expect(statuses(text, { ...ledger, transactions: [...ledger.transactions, third],
+      totals: { ...ledger.totals, contributions: 1000, net_flows: 1000, contribution_count: 3, transaction_count: 4 } }).at(-1)).not.toBe("verified");
+    expect(statuses(text, { ...ledger, transactions_truncated: true }).at(-1)).not.toBe("verified");
+    for (const said of ["Ari Park: Also, I put $800 across my RRSP and TFSA in May.", "Advisor: I put $900 across my RRSP and TFSA in May.",
+      "Ari Park: Also, I put $900 across my RRSP and TFSA in April.", "Ari Park: Let's check the address."])
+      expect(statuses(text, ledger, { ...review, recent_meetings: [{ ...note, excerpt: said }] }).at(-1), said).not.toBe("verified");
+  });
+});

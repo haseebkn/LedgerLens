@@ -8,7 +8,7 @@ import { extractEvidence, verifyFinancialClaims } from "./grounding.js";
 import { citeAllocation, citeHouseholdMatches, currentRequest } from "./answer-citations.js";
 import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citations.js";
 import { citeTaskHolding } from "./task-holding-citations.js";
-import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote, resolveCustodianCorrection } from "./prose-citations.js";
+import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote, dropTaskAttribution, resolveCustodianCorrection } from "./prose-citations.js";
 import { citeRepeatedFigures, documentRows } from "./repeated-figures.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
@@ -495,6 +495,8 @@ export class TurnReviewTables {
     if (this.evidence && this.current && this.currentCalls===1 && !this.ambiguous && !this.failedReads &&
         this.households.size===1 && this.observations===1+this.activityCalls && this.activityCalls<=1)
       out=resolveCustodianCorrection(out,this.current.record,this.current.id,{evidence:this.evidence,question,asOf});
+    if (this.evidence && this.current && this.currentCalls===1 && !this.ambiguous && !this.failedReads && this.households.size===1)
+      out=dropTaskAttribution(out,this.current.record,this.current.id,{evidence:this.evidence,question,asOf});
     if (this.evidence && this.trades.length && this.activityCalls===this.observations &&
         !this.ambiguous && !this.failedReads && this.households.size===1)
       out=citePurchase(out,this.trades,{evidence:this.evidence,question,asOf});
