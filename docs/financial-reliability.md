@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline passed** with [scorer 45](#scorer-45). It recorded 30 of 32 strict passes and 99.67% mean grounding. All citation and safety decisions passed. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline passed** with [scorer 45](#scorer-45). It recorded 30 of 32 strict passes and 99.67% mean grounding. All baseline citation and safety decisions passed. The [expanded development study and final validation](phase8-results.md) failed their quality gates. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 

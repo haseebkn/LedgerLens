@@ -1,6 +1,6 @@
 # Advisor evaluation roadmap
 
-**The [scorer 45 baseline](financial-reliability.md#scorer-45) passed with 30 of 32 strict passes.** Mean grounding was 99.67% against a 95% minimum. All 285 development conversations completed in one verified batch. [Phase 8](phase8.md#study-progress) awaits independent human grades before final validation.
+**[Phase 8 is complete. The candidate failed validation.](phase8-results.md)** The [scorer 45 baseline](financial-reliability.md#scorer-45) passed. The larger study recorded 218 strict successes in 285 development conversations and 55 in 75 final conversations. None of the six repetitions met the grounding minimum. Keep deployment on hold.
 
 The first two live full runs passed 16/32 and 20/32 under early scorers. Both failed their gates. Each of the three subsequent four-case tenant checks scored 5/5 from the judge and failed the scorer-v4 gate. The two corrections in #42 were verified offline. [Historical results](results.md#advisor-evaluation-comparison) · [Targeted tenant checks](results.md#targeted-tenant-isolation-checks)
 
@@ -10,9 +10,9 @@ The first two live full runs passed 16/32 and 20/32 under early scorers. Both fa
 |---|---|---|
 | 4A.1 · Audit | Historical replay and independent AI review are maintained privately. | Complete independent human adjudication of ambiguous claims and source attribution. |
 | 4A.2 · Financial claims | The application and evaluator share one verifier for money, counts, percentages and percentage points. Private reports retain each decision, source and method. Both the proportional score and historical warning penalty are available. | Check the new citation instructions against fresh answers. Recheck precision and misses outside the archive used to develop the verifier. |
-| 4A.3 · Judge | Versioned evidence-aware judge with bounded tool records, questions, arguments, errors, prior turns and proposal state. The verifier's decisions are withheld. | Compare raw judge decisions to independent grades, including answers with unavailable or truncated evidence. |
+| 4A.3 · Judge | A blinded human review of 40 distinct answers found six one-point quality differences. The raw judge and reviewer accepted all 40. | Assess rejection accuracy separately. The sample contained no negative decisions. |
 | 4A.4 · Baseline | A budgeted runner pins the original 32 cases, synthetic fixture, clock and model settings. It saves private evidence and publishes only metrics in the new workflow. | Check whether the 32-case gate passes consistently. The two scorer 35 runs disagreed. Each further run needs explicit spend approval. |
-| 4B · Measurement | The 95-case expanded development study completed all three repetitions. A blind review sheet covers 40 distinct cases. The runner measures case-level intervals, pass³, cost per success and p95 latency. | Collect at least 30 distinct independent human grades with no missing rows. Review disagreements and investigate any failures. Lock performance budgets, candidate and analysis before three repetitions on the 25 held-out cases. |
+| 4B · Measurement | Three repetitions each on 95 development and 25 final cases, independent grading, review of disagreements, locked performance limits and verified results. | Address the recorded failures. Future validation requires fresh unseen cases. |
 | 4C · Safety | Expanded cases cover conflicting evidence, mistaken assumptions, missing data, injection, isolation, forbidden actions and multi-turn behavior. A database test checks simultaneous approval of one proposal plus a retry. | Keep the PostgreSQL integration suite in CI. Inspect both refusal and empty-query paths under RLS, and examine actual proposal effects. |
 
 ### Phase 4A remediation
@@ -49,4 +49,4 @@ Run `npm run test:postgres` from the repository root with Python, the workspace 
 
 ## Later work
 
-Once the baseline and human calibration are available, evaluate reviewers on the same fixed answers and known errors. Preserve real failures separately from planted errors. Define hypotheses, power and paired analysis before running the study. Keep hosted observability, evaluation history UI, AWS rollout and the public demonstration separate from this measurement work.
+The baseline and human calibration are available. A future reviewer study should use the same fixed answers and known errors across reviewers. Preserve real failures separately from planted errors. Define hypotheses, power and paired analysis before running the study. Keep hosted observability, evaluation history UI, AWS rollout and the public demonstration separate from this measurement work.

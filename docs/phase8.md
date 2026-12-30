@@ -4,11 +4,11 @@ Run from the repository root with the locked workspaces installed, Node 22.13+ w
 
 ## Study progress
 
-The [32-question baseline](financial-reliability.md#scorer-45) passed at commit `8eada20`. The same candidate completed 95 development conversations in each of three repetitions, including 315 advisor turns and 285 planned judge calls across the batch. The offline verifier reconciled all 285 checkpoints with the private reports, redacted reports, gates and spending records. There were no execution errors. Quality results remain private while the reviewer grades the sample.
+**[Phase 8 is complete. The candidate failed validation.](phase8-results.md)** The [32-question baseline](financial-reliability.md#scorer-45) passed at commit `8eada20`. The same candidate passed 218 of 285 strict checks on development and 55 of 75 on the separate final set. Grounding missed the 95% minimum in every repetition. The verifier reconciled all checkpoints, reports, gates and cost ledgers. Neither batch had an execution error.
 
 The agent and judge both used `claude-sonnet-5` with judge prompt 7, scorer 45 and a clock fixed at 16:00 UTC on November 30, 2026. The development case digest was `da51e477f6345b6d3855cd41ed7d921e13d7394987e640ac465000b681375d99`. The meter estimated $6.443192 for development at $2 per million input tokens, $10 for output, $2.50 for cache writes and $0.20 for cache reads. The provider invoice can differ.
 
-All 40 entries on the [blind sheet](#human-calibration) were checked against the source evidence. The next steps are independent grading, review of disagreements and investigation of any failed checks. The 25 final cases remain sealed until the candidate and analysis are frozen.
+One independent human reviewer graded all 40 distinct answers on the [blind sheet](#human-calibration). The coordinator verified the evidence, reviewed the six one-point disagreements and investigated failed gates before locking the candidate and analysis. The final 25 cases have now been used. No evaluation outcome grants deployment clearance.
 
 The study sets separate engineering limits for p95 latency, maximum combined case cost and combined cost per strict success. For each measure, start with the highest value among the three development runs. Add the larger of the observed range or 20% of that highest value. Round up to the next whole second or $0.001. Check each final repetition against the locked limits. A missing measure fails its check. Report the original quality gate separately.
 
