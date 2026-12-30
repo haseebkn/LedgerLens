@@ -25,6 +25,114 @@ const verify = (answer = line, activity: object = ledger, meeting: object = revi
   return verifyFinancialClaims(answer, evidence);
 };
 
+describe("dated receipts and a quoted contribution", () => {
+  const question = "Prepare a portfolio review for Ari Park.";
+  const transactions = ledger.transactions.map(t => ({ ...t, transaction_id:t.row_id }));
+  const summary = 'Regarding the May contribution Ari mentioned at the pre-review check-in — ' +
+    '"I put $900 across my RRSP and TFSA in May" [note_meeting] — the ledger confirms $900 in contributions during May 2026: ';
+  const parts = "a $650 RRSP contribution on 2026-05-03 [txn_a] and a $250 TFSA contribution on 2026-05-21 [txn_b].";
+  const purchase = "Separately, the RRSP account also shows a $100 KLM purchase on 2026-05-03 [txn_buy], which is a trade rather than a contribution.";
+  const text = summary + parts + " " + purchase;
+  const swapped = text.replace("txn_b]", "txn_buy]").replace("05-03 [txn_buy]", "05-03 [txn_b]");
+  function turn(change:object={}, source:object=review) {
+    const {result_id,...payload}={...ledger,transactions,...change};
+    const id=createResultId("activity",payload);
+    const raw=JSON.stringify({...payload,result_id:id});
+    const evidence=extractEvidence(JSON.stringify(source));
+    extractEvidence(raw,evidence);
+    const state=new TurnReviewTables(evidence);
+    state.observe("get_client_activity",raw);
+    const fixed=text.replace("] —","] ["+id+"] —").replace("2026:","2026 ["+id+"]:");
+    return {state,id,fixed,fix:(s:string,q=question)=>state.repairMissingCitations(s,q),
+      claims:(s:string)=>verifyFinancialClaims(s,evidence,question)};
+  }
+
+  it("reassigns only the two exchanged receipts and adds the statement to both totals",()=>{
+    const {id,fixed,fix,claims}=turn();
+    expect(claims(swapped).some(c=>c.status!=="verified")).toBe(true);
+    expect(fix(swapped)).toBe(fixed);
+    expect(fix(text)).toBe(fixed);
+    expect(fix(fixed)).toBe(fixed);
+    expect(claims(fixed).map(c=>[c.status,c.value,c.sourceIds])).toEqual([
+      ["verified",900,[id]],["verified",900,[id]],["verified",650,["txn_a"]],
+      ["verified",250,["txn_b"]],["verified",-100,["txn_buy"]],
+    ]);
+    const ordered=turn({transactions:[...transactions].reverse()});
+    expect(ordered.fix(swapped)).toBe(ordered.fixed);
+    const variant=swapped.replace("Regarding the May contribution Ari mentioned at the pre-review check-in — ","")
+      .replace("the ledger confirms","the transaction ledger shows");
+    expect(fix(variant)).toBe(fixed.slice(fixed.indexOf('"')).replace("the ledger confirms","the transaction ledger shows"));
+  });
+
+  it("does not certify the wrong receipts even if the totals each have a valid citation",()=>{
+    const {fixed,claims}=turn();
+    for (const bad of [fixed.replace("05-21 [txn_b]","05-21 [txn_buy]"),fixed.replace("05-21","05-20"),
+      fixed.replace("KLM","XYZ"),fixed.replace("txn_buy","txn_b"),fixed.replace("Ari mentioned","Bea mentioned"),
+      fixed.replace("note_meeting","note_other"),fixed.replace("I put","I contributed"),
+      fixed.replace("in May","in April"),fixed.replace("during May","during June"),fixed.replace("May 2026","May 2025"),
+      fixed.replace("$900","$901"),fixed.replace("confirms $900","confirms $800"),fixed.replace("$650","$660")])
+      expect(claims(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
+
+  it("leaves unmatched, repeated, conflicting and invented citations untouched",()=>{
+    const {fix}=turn();
+    for(const bad of [swapped.replace("KLM","ABC"),swapped.replace("purchase","sale"),swapped.replace("$100","$101"),
+      swapped.replace("RRSP account","TFSA account"),swapped.replace("05-21","05-20"),swapped.replace("txn_b]","txn_a]"),
+      swapped.replace("txn_a","txn_other"),swapped.replace("TFSA contribution","RRSP contribution"),
+      swapped.replace("$250","$251"),swapped.replace("$250","USD $250"),swapped.replace("confirms","does not confirm"),
+      swapped.replace("Ari mentioned","Bea mentioned"),swapped.replace("note_meeting","note_missing"),
+      swapped.replace("I put","I deposited"),swapped.replace("May contribution","June contribution"),
+      swapped.replace("confirms $900","confirms $950"),swapped.replace("I put $900","I put $950"),
+      swapped.replace("during May","during April"),swapped+" "+purchase,"~~~\n"+swapped+"\n~~~"])
+      expect(fix(bad),bad).toBe(bad);
+    expect(fix(swapped,"Prepare a portfolio review for Bea Lane.")).toBe(swapped);
+  });
+
+  it("only exchanges standalone postings when both statements affirm that they occurred",()=>{
+    const {fix,claims}=turn();
+    const deposit="A $250 TFSA contribution on 2026-05-21 [txn_buy]. ";
+    const buy="A $100 KLM purchase in the RRSP on 2026-05-03 [txn_b].";
+    const pair=deposit+buy;
+    const fixed=deposit.replace("txn_buy","txn_b")+buy.replace("txn_b","txn_buy");
+    expect(fix(pair)).toBe(fixed);
+    expect(claims(fixed).map(c=>c.sourceIds)).toEqual([["txn_b"],["txn_buy"]]);
+    for(const s of ["She did not make "+pair, "If she made "+pair, "An approximate "+pair.slice(2),
+      pair.replace("].","] did not post."),pair.replace("].","] was declined."),
+      pair.replace("].","] is pending."),pair.replace("].","] in the RRSP."),
+      pair.replace("].","] for another client."),pair.replace("].","] has not been confirmed."),
+      pair.replace("in the RRSP","in the TFSA"),pair.replace("KLM","XYZ"),pair.replace("$100","$101")])
+      expect(fix(s),s).toBe(s);
+  });
+
+  it("does not change an unrelated claim or use a stale or ambiguous statement",()=>{
+    const {fix,fixed,state}=turn();
+    const other="There was also a $12 withdrawal.\n";
+    expect(fix(other+swapped)).toBe(other+fixed);
+    const wrong={...household, household_id:"hh_other", household_name:"Bea Lane"};
+    state.observe("get_client_profile",JSON.stringify({...wrong,row_id:wrong.household_id,household:wrong,accounts:[]}));
+    expect(fix(swapped)).toBe(swapped);
+    const additional=turn();
+    additional.state.observe("get_client_activity",JSON.stringify(ledger));
+    expect(additional.fix(swapped)).toBe(swapped);
+  });
+
+  it("requires complete, unambiguous, current evidence and the client's own quotation",()=>{
+    const duplicate={...transactions[1]!,row_id:"txn_extra",transaction_id:"txn_extra"};
+    for (const change of [{transactions_truncated:true},{partial_result:true},{has_more:true},{error:true},
+      {transactions:[...transactions,duplicate],totals:{...ledger.totals,transaction_count:4}},
+      {transactions:transactions.map(t=>({...t,transaction_id:"txn_other"}))},
+      {totals:{...ledger.totals,contributions:901}},{totals:{...ledger.totals,transaction_count:4}}])
+      expect(turn(change).fix(swapped)).toBe(swapped);
+    for (const source of [{...review,household_id:"hh_other"},{...review,recent_meetings:[]},
+      {...review,recent_meetings:[{...note,meeting_date:"2026-05-12"}]},
+      {...review,recent_meetings:[{...note,excerpt:excerpt.replace("Ari Park","Advisor")}]}])
+      expect(turn({},source).fix(swapped)).toBe(swapped);
+    const {state,fix}=turn();
+    state.observe("get_client_activity","");
+    expect(fix(swapped)).toBe(swapped);
+  });
+});
+
 describe("reported contributions reconciled with itemized ledger activity", () => {
   const question="Prepare a portfolio review for Ari Park.";
   function fixture(change:object={}) {

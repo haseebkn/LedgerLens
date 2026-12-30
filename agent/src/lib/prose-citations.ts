@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod/v4";
+import { reconcileActivityCitations } from "./activity-citations.js";
 import { assetKey, checkedInsertion, currentRequest, targetFields, type CitationContext } from "./answer-citations.js";
 import { scheduledReviewCount, subjectPattern } from "./lookup-evidence.js";
 import { financialFigures, verifyFinancialClaims, type FinancialClaim } from "./grounding.js";
@@ -547,6 +548,7 @@ export function citeVerifiedNoteActivity(text: string, record: Row, id: string, 
       record.error || record.truncated || record.has_more || record.partial_result || record.transactions_truncated || !activityMonth(record) ||
       typeof record.household_id !== "string" || !/^hh_[\w-]+$/.test(record.household_id) ||
       [...text.matchAll(/\bhh_[\w-]+/g)].some(m => m[0] !== record.household_id)) return text;
+  if (currentHousehold(text,record,context.question)) text = reconcileActivityCitations(text, record, id, context);
   const before = verifyFinancialClaims(text, context.evidence, context.question, context.asOf);
   const targets = new Set<number>();
   let candidate = "", offset = 0;

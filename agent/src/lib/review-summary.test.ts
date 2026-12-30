@@ -395,6 +395,16 @@ describe("scorer 40: correct review statements in other wordings", () => {
       "She has two open tasks: "+first+" and "+second+", neither cited from this review "+review+"."]) flagged(bad);
   });
 
+  it("requires both receipts and their own deadlines for tasks that are on this household",()=>{
+    const text="Two open tasks are on this household: updating the address, due 2026-12-07 "+a+
+      ", and drafting the tuition schedule, due 2026-12-14 "+t+".";
+    expect(claims(text)[0]).toMatchObject({status:"verified",value:2,sourceIds:["task_address","task_tuition"]});
+    allVerified(text.replace(" are on this household",", already on file"));
+    for (const bad of [text.replace("Two","Three"),text.replace(t,a),text.replace(t,"[task_other]"),
+      text.replace("12-07","12-14"),text.replace("Two open","Two overdue open"),
+      text.replace("drafting","low priority, drafting")]) flagged(bad);
+  });
+
   it("counts tasks by priority only when the records give that priority",()=>{
     const text="There is one high-priority open task, drafting the schedule, due 2026-12-14 "+t+".";
     allVerified(text);

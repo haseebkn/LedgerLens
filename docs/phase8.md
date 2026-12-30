@@ -2,9 +2,11 @@
 
 Run from the repository root with the locked workspaces installed, Node 22.13+ with tsx, Python and PostgreSQL 16 with pgvector. Point `PG_BIN` at the PostgreSQL tools. Use the disposable database workflow below. It generates and checks the pinned synthetic book and creates a clean database for each conversation. The agent and judge both use Claude Sonnet 5. A shared model can share errors, so its scores need independent human calibration.
 
-## Scorer 40 and judge prompt 7
+## Scorer 41 and judge prompt 7
 
-[Scorer 40](financial-reliability.md#scorer-40) checks complete task lists with their dates and priorities, deposit lists that end with a total, quoted task titles and allocation comparisons anywhere in a sentence. It also corrects the advisor guidance that credited existing tasks to the review. The scorer 39 live baseline failed with 28 of 32 strict passes and 98.20% mean grounding. Question 19 was the only blocker. Its saved 2/5 still blocks the gate in offline replay, where the other 31 answers pass. The next live baseline must evaluate the revised answers.
+[Scorer 41](financial-reliability.md#scorer-41) reconciles dated transaction citations and quoted deposits against monthly activity, checks inline task lists and verifies each allocation gap independently. The scorer 40 live baseline failed on swapped citations in question 6. It recorded 30 strict passes and 98.86% mean grounding. The offline replay verifies all 211 measured figures and retains the original citation rejection for question 6. The next live baseline must evaluate the revised answer.
+
+[Scorer 40](financial-reliability.md#scorer-40) checks complete task lists with their dates and priorities, deposit lists that end with a total, quoted task titles and allocation comparisons anywhere in a sentence. It also corrects the advisor guidance that credited existing tasks to the review. Question 19 passed with 5/5 in the scorer 40 live baseline.
 
 [Scorer 39](financial-reliability.md#scorer-39) verifies purchases, itemized contributions, task and custodian counts, allocation comparisons and repeated estimates. It also updates the advisor guidance for searches with no relevant matches.
 

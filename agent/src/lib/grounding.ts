@@ -435,7 +435,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
             const before = cell.slice(0,token.index).split(/[$%]/).at(-1)!.slice(-320);
             const after = cell.slice(token.index + token.figure.length).split(/[$%\n]/)[0]!.slice(0,100);
             if (token.kind === "amount" && !token.conflict && /^(?:excerpt|preview|transcript|note_text)$/.test(key)) {
-              rememberContribution(fact, before, after);
+              rememberContribution(fact, before, after, token.figure);
             }
             // Search results date a note with "date", profiles and reviews with "meeting_date".
             const written = typeof row.date === "string" ? row.date
@@ -1084,6 +1084,11 @@ function inheritedMeasure(sentence: string, token: Token, left: string, right: s
 
 const CURRENT_BALANCE = /\b(?:though|whereas)\s+(?:the\s+)?current cash balance\s*(?:\(\s*)?$/i;
 
+const WEIGHT_LABEL = "(?:(?:significantly|slightly|modestly) )?(under|over)[ -]?weight (equity|fixed[ -]income|cash)";
+const WEIGHT_PAIR = new RegExp("^(?:(?:its|their|the) current allocation|(?:against (?:that|the|its|their) target, )?the (?:household|portfolio)) " +
+  "is (?:running |currently )?" + WEIGHT_LABEL + " and " + WEIGHT_LABEL + ":\\s+", "i");
+const TARGET_GAP = /^(equity|fixed[ -]income|cash) is [+\u2212-]?\d+(?:\.\d+)?\s*(?:pp|percentage points?) (above|below) (?:the )?target$/i;
+
 // A target in an introductory clause does not label the actual weight
 // after the colon. Keep the stated direction for the signed drift check.
 function allocationSummary(sentence:string, facts:Fact[], client?:string, profile?:string) {
@@ -1102,12 +1107,25 @@ function allocationSummary(sentence:string, facts:Fact[], client?:string, profil
   // than the first numeric gap. Preserve offsets and bind each gap locally.
   const against = /^Against (?:its|their|the) ([\w-]+) target, the portfolio is (?:running )?(light|heavy) on (equity|fixed[ -]income|cash) and (light|heavy) on (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is (?:under|over) target by )/i.exec(sentence);
   if (against && against[1]!.toLowerCase()!==profile) return;
-  const tilts = against ?? /^(?:its|their|the) current allocation is (?:running )?(?:(?:significantly|slightly|modestly) )?(under|over)[ -]?weight (equity|fixed[ -]income|cash) and (?:(?:significantly|slightly|modestly) )?(under|over)[ -]?weight (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is \d)/i.exec(sentence);
+  const tilts = against ?? WEIGHT_PAIR.exec(sentence);
   if (tilts) {
     const [firstDirection,firstAsset,secondDirection,secondAsset]=tilts.slice(-4);
     if (assetKey(firstAsset!)===assetKey(secondAsset!) ||
         !supportsTilt(firstAsset!,firstDirection!) || !supportsTilt(secondAsset!,secondDirection!)) return;
-    return " ".repeat(tilts[0].length)+sentence.slice(tilts[0].length);
+    const body = sentence.slice(tilts[0].length);
+    // A bare list of current gaps has no other dates, account restrictions
+    // or negations. Check the whole clause before discarding its preamble.
+    const weights = /^(?:equity|fixed[ -]income|cash) is \d+(?:\.\d+)?% (?:actual )?(?:vs\.?|versus|against) /i;
+    if (!against && !weights.test(body)) {
+      const gaps = body.replace(CITATION_PATTERN,"").replace(/\.$/,"").split(/[,;]\s*(?:and |while )?| and /i);
+      const seen = new Set<string>();
+      for (const gap of gaps) {
+        const match = TARGET_GAP.exec(gap.trim());
+        if (!match || seen.has(assetKey(match[1]!)) || !supportsTilt(match[1]!,match[2]!)) return;
+        seen.add(assetKey(match[1]!));
+      }
+    }
+    return " ".repeat(tilts[0].length)+body;
   }
   // A qualitative summary may end with the *opposite* direction for
   // the other two assets. Check all three before isolating the signed gaps.
@@ -1441,7 +1459,7 @@ function calendarDate(value?:string):value is string {
 // A count introducing an inline list belongs to the full set of tasks.
 // Require a current profile or review and all its individual task rows.
 const TASK_SUBJECT = /^(?:(?:\*\*)?Open tasks:(?:\*\*)? )?(?:there (?:is|are) |(?:she|he|they|(?:the|this|her|his|their) household) (?:has|have) |(\p{Lu}[\p{L}'’&. -]{1,60}?)(?:['’]s? household)? (?:has|have) )?$/iu;
-const TASK_LIST_OPENS = /^(?:,? (?:(?:are|is) )?(?:(?:already|currently|still) )?(?:on file|on record|pending|exists?))?(?: (?:for|on) (?:this|the|her|his|their) (?:household|file|record))?(?: \[(computed_review_\w+)\])?(?::| [—–-]) /i;
+const TASK_LIST_OPENS = /^(?:,(?= ))?(?: (?:are|is))?(?: (?:already|currently|still))?(?: (?:on file|on record|pending|exists?))?(?: (?:for|on) (?:this|the|her|his|their) (?:household|file|record))?(?: \[(computed_review_\w+)\])?(?::| [—–-]) /i;
 // Closing remarks after the last task: a shared deadline or the review it came from.
 const TASK_DEADLINE = /, (both|all) due before the (\d{4}-\d\d-\d\d) next review date \[(computed_review_\w+)\]\.?$/i;
 const TASK_ORIGIN = /, (both|all) (?:cited|listed|shown) (?:with|from|in|by) (?:the|this|her|his|their) (?:portfolio )?review \[(computed_review_\w+)\]\.?$/i;

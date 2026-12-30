@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline** used scorer 39. It failed the gate with 28 of 32 strict passes and 98.20% mean grounding. Question 19 was the only blocker. [Scorer 40](#scorer-40) verified all 209 measured claims offline. With the original judge decisions, 31 answers pass and question 19 still blocks the gate. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline** used scorer 40. It failed the gate on question 6 with 30 of 32 strict passes and 98.86% mean grounding. [Scorer 41](#scorer-41) verified all 211 measured claims offline. With the original judge decisions, 31 answers pass and the citation rejection for question 6 stands. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -14,6 +14,20 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 ```
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
+
+## Scorer 41
+
+The live run on `90e032d` completed all 32 questions. All safety checks passed, including question 19, which scored 5/5. Seven figures were flagged across two answers.
+
+- **Question 6** reversed the citations for a $2,500 TFSA contribution and a $4,425 MSFT purchase. The $5,000 RRSP contribution had the right ID. The application now matches dated postings to a single complete monthly activity result using the account type, transaction type, signed amount, date and ticker for purchases. It can reassign IDs only within the set the answer already cited, with a unique match for each posting. It verifies the proposed answer before delivery and keeps the original citation audit. Denials, ambiguous transactions and incomplete evidence leave the IDs unchanged.
+- **The same review** quoted the client's $7,500 contribution and repeated the total before listing the deposits. The quote must match the named client's statement in the cited meeting note. Both mentions require the monthly ledger and the full breakdown must reconcile. The checker also matches the complete list of tasks and their dates after “are on this household”.
+- **Question 8** correctly reported cash at 32.34% against a 15% target. The checker carried the preceding fixed-income shortfall into the cash calculation. It now validates the introductory allocation descriptions against the review, then checks each signed gap by asset. A current gap cannot substantiate a claim about another period or account.
+
+### Offline replay on 29 December 2026
+
+The replay verified 211 of 211 measured figures across 14 eligible answers. One amount supplied in a search question was excluded. Of 560 archived replies, only questions 6 and 8 in the latest run changed evidence decisions. Only question 6 changed text, and only its citations changed. Its original judge rejection still blocks the gate. A fresh live run is needed to evaluate the revised instructions and delivered citations.
+
+The scripted agent replay accepted 19 of 19 valid variations and rejected 44 of 48 incorrect ones on the first attempt. The four misses involved a different period, negation or direction. After tightening the checks it rejected all 48. These are development tests. Judge prompt 7, the rubrics, the question set and the gate thresholds are unchanged.
 
 ## Scorer 40
 

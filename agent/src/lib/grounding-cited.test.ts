@@ -20,6 +20,28 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("checks the summary and signs each gap independently of the last asset before the colon",()=>{
+    const data={...review,allocation:{...review.allocation,target:{equity_pct:45,fixed_income_pct:40,cash_pct:15}}};
+    const line="Against that target, the household is currently overweight cash and underweight fixed income: "+
+      "cash is 11 pp above target, fixed income is 7 pp below target, and equity is 4 pp below target";
+    const fields=["cash","fixed_income","equity"].map(a=>"allocation.drift_pct."+a);
+    for(const text of [line,line.replace("11 pp","11 percentage points").replace("household","portfolio"),
+      line.replace("overweight cash and underweight fixed income","underweight fixed income and overweight cash")]) {
+      const claims=check(text,data);
+      expect(claims.map(c=>c.field),text).toEqual(fields);
+      expect(claims.map(c=>c.value)).toEqual([11,-7,-4]);
+    }
+    for(const bad of [line.replace("overweight","underweight"),line.replace("underweight","overweight"),
+      line.replace("underweight fixed income","overweight cash"),line.replace("above","below"),
+      line.replace("7 pp below","7 pp above"),line.replace("11 pp","-11 pp"),line.replace("4 pp","+4 pp"),
+      line.replace("11 pp","7 pp"),line.replace("cash is","equity is"),line.replace("11 pp","11%"),
+      line.replace("above target","above target last year"),line.replace("above target","above target for 2025"),
+      line.replace("7 pp below target","7 pp below target in the RRSP"),line.replace("equity is","equity is not"),
+      line.replace("11 pp above","11 pp less than"),line.replace("equity is 4 pp below","cash is 11 pp above")])
+      expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    expect(check(line,{...data,accounts:data.accounts.slice(1)}).some(c=>c.status!=="verified")).toBe(true);
+  });
+
   it("keeps the policy label through a target that calls for a list of weights",()=>{
     const data={...review,risk_profile:"balanced"};
     const text="Ari Park's balanced target calls for 55% equity / 30% fixed income / 15% cash";
