@@ -51,6 +51,19 @@ run "limited_traffic" {
   variables {
     portfolio_open = true
     turns_per_hour = 500
+    github_repo    = "example/LedgerLens"
+  }
+  assert {
+    condition = (
+      length(aws_iam_role_policy.github_deploy) == 1 &&
+      length(aws_cloudwatch_metric_alarm.daily_agent_spend) == 0 &&
+      aws_cloudwatch_metric_alarm.agent_error_rate.alarm_name == "${var.project_name}-agent-turn-error-rate" &&
+      aws_budgets_budget.portfolio[0].name == "${var.project_name}-portfolio" &&
+      aws_lambda_function.agent.function_name == "${var.project_name}-agent" &&
+      aws_s3_bucket.web.bucket == "${var.project_name}-web-123456789012" &&
+      aws_s3_bucket.artifacts.bucket == "${var.project_name}-artifacts-123456789012"
+    )
+    error_message = "The deploy preflight must resolve the stack's alert and bucket names."
   }
   assert {
     condition = (

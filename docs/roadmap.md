@@ -51,7 +51,9 @@ Run `npm run test:postgres` from the repository root with Python, the workspace 
 
 The [guided portfolio](portfolio-deployment.md) targets less than US$1 in monthly AWS charges. The default Terraform profile checks the AWS Free account plan and starts closed. It uses an external Neon Free database with migration 015, a restricted SQL login, Cognito, SSM and a Lambda outside a customer VPC. Two predefined questions use the advisor queries without an AI provider. The full private advisor application retains chat, extraction and shared usage limits. Local tests exercise the guided workflow, independent pools, concurrent admissions, retries, incomplete turns, tenant isolation and an upgrade with existing data.
 
-Remaining work includes verifying the account plan and service quotas, hosted database provisioning and connectivity, live Cognito isolation checks, alarm verification and a rollback rehearsal. No AWS or Neon deployment has been verified. Keep the free-form agent private while the [Phase 8 validation failures](phase8-results.md) remain unresolved.
+The release workflow checks the AWS account, reported monthly spending, alarm configuration and deployment limits before uploading. It stages versioned web assets and restores both the Lambda alias and frontend on failure. Offline rehearsals cover interrupted releases, recovery on a clean runner and two locally signed advisor identities with separate PostgreSQL results.
+
+Remaining work includes verifying account eligibility and service quotas, hosted database connectivity, live Cognito isolation, notification delivery and a hosted rollback rehearsal. No AWS or Neon deployment has been verified. Keep the free-form agent private while the [Phase 8 validation failures](phase8-results.md) remain unresolved.
 
 ## Later work
 

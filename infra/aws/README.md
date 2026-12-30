@@ -10,7 +10,7 @@ Terraform defines a private S3 frontend behind CloudFront and a streaming Lambda
 | Lambda and Cognito | Node.js 22 streams responses. The packaged synthetic DuckDB warehouse supports the personal-finance flow. The verifier uses the configured pool and client. |
 | Advisor Postgres | Portfolio mode uses four SecureStrings. The [private advisor configuration](../../docs/deploy-checklist.md#hosted-advisor-configuration) uses five. Both require PostgreSQL, pgvector and migrations through 015. |
 | Telemetry | JSON turn logs feed CloudWatch metrics for turn count and errors. Only the private agent reports model spend. Portfolio billing notifications come from AWS Budgets. Advisor instances share quota reservations in PostgreSQL. |
-| Rollback | On a failed post-deploy smoke test, the workflow can restore the previous Lambda alias. The frontend requires an operator to restore its previous build and invalidate CloudFront. |
+| Rollback | The workflow snapshots the entry page and Lambda version, checks the published files through CloudFront and restores both on failure. The [recovery procedure](../../docs/deploy-checklist.md#recovery-after-runner-loss) covers a lost runner. |
 
 ## Preparing the configuration
 

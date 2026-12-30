@@ -63,13 +63,13 @@ async function authHeaders() {
   return { Authorization: `Bearer ${(await demo.json()).accessToken}` };
 }
 
-async function ask(headers) {
+async function ask(headers, second = false) {
   const started = Date.now();
   const res = await fetch(`${BASE_URL}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ message: QUESTION }),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) fail(`/api/chat returned ${res.status}: ${await res.text()}`);
   const decoder = new TextDecoder();
@@ -105,25 +105,41 @@ async function ask(headers) {
   if (firstTextAt === null) fail("no text_delta events");
   if (types.indexOf("text_delta") > types.indexOf("done")) fail("text arrived after done");
   if (citations.length === 0) fail(`answer has no citation: ${JSON.stringify(text)}`);
+  let households;
   if (portfolio) {
     const id = citations[0];
     if (!/^computed_clients_[0-9a-f]{16}$/.test(id) || !text.includes(`[${id}]`)) fail("Missing the client list citation");
-    const response = await fetch(`${BASE_URL}/api/rows/${id}`, { headers });
-    if (!response.ok || !(await response.json()).rows?.some(row => row.household_id === "hh_priya_nair")) {
-      fail("Portfolio source did not contain the seeded household");
+    const response = await fetch(`${BASE_URL}/api/rows/${id}`, { headers, redirect: "error", signal: AbortSignal.timeout(10000) });
+    if (!response.ok) fail("Could not open the portfolio source");
+    households = (await response.json()).rows?.map(row => row.household_id);
+    if (!households?.length || !households.every(id => typeof id === "string" && id.startsWith("hh_")) ||
+        households.includes("hh_priya_nair") === second) {
+      fail("The cited results did not match the expected synthetic advisor");
     }
   }
   const deltas = types.filter((t) => t === "text_delta").length;
   console.log(`ok   streamed answer: first token ${firstTextAt - started} ms, done ${doneAt - started} ms, ${deltas} deltas`);
   console.log(`ok   cited ${citations.join(", ")}`);
-  console.log(`     ${text.replace(/\s+/g, " ").slice(0, 200)}`);
-  return { firstTextMs: firstTextAt - started, doneMs: doneAt - started };
+  if (!portfolio) console.log(`     ${text.replace(/\s+/g, " ").slice(0, 200)}`);
+  return { firstTextMs: firstTextAt - started, doneMs: doneAt - started, citation: citations[0], households };
 }
 
 await expectOk("/api/health");
 await waitReady();
 const headers = await authHeaders();
 const timing = await ask(headers);
+if (portfolio && process.env.PORTFOLIO_SECOND_TOKEN) {
+  if (new URL(BASE_URL).protocol !== "https:") fail("The second login requires HTTPS");
+  const second = { Authorization: "Bearer " + process.env.PORTFOLIO_SECOND_TOKEN };
+  const other = await ask(second, true);
+  if (other.households.some(id => timing.households.includes(id))) fail("Advisors returned overlapping households");
+  for (const [auth, source] of [[headers, other], [second, timing]]) {
+    const response = await fetch(`${BASE_URL}/api/rows/${source.citation}`,
+      { headers: auth, redirect: "error", signal: AbortSignal.timeout(10000) });
+    if (response.status !== 404) fail(`Cross-advisor source returned ${response.status}, expected 404`);
+  }
+  console.log("ok   two distinct signed-in advisors, disjoint results and both cross-advisor lookups denied");
+}
 if (process.env.EXPECT_STREAMING_GAP_MS) {
   const gap = timing.doneMs - timing.firstTextMs;
   if (gap < Number(process.env.EXPECT_STREAMING_GAP_MS)) {

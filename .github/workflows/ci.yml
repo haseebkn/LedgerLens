@@ -122,9 +122,11 @@ jobs:
         working-directory: web
         run: npm test
 
-      - name: Web production build
-        working-directory: web
-        run: npm run build
+      - name: Build the versioned frontend and rehearse deployment without AWS credentials
+        run: |
+          export REHEARSAL_ID="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          npm run build --workspace web -- --base="/releases/$REHEARSAL_ID/"
+          REHEARSAL_DIST=web/dist node --test scripts/release/*.test.mjs
 
   # Real Postgres 16 + pgvector + Row-Level Security verification for Phase 3:
   # generates the 60-household synthetic advisor book, runs SQL migrations,
@@ -198,6 +200,31 @@ jobs:
           export UPGRADE_REPORT="$RUNNER_TEMP/upgrade-summary.json"
           node --import tsx ../scripts/check-owner-upgrade.mjs
           test -s "$UPGRADE_REPORT"
+
+      - name: Verify two portfolio identities on the isolated Postgres service
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: ci_postgres_password
+          PORTFOLIO_DEMO: "true"
+          RETRIEVAL_MODE: local
+          DB_APP_ROLE: ledgerlens_app
+          DB_RO_ROLE: ledgerlens_ro
+        run: |
+          set -euo pipefail
+          npm run build --workspace agent
+          createdb ledgerlens_portfolio_ci
+          DATABASE_URL="postgres://postgres:$PGPASSWORD@127.0.0.1:5432/ledgerlens_portfolio_ci" \
+            node agent/dist/db/seed.js .demo/advisor_book/book.json
+          export DEMO_SUBJECT="$(node -p 'crypto.randomUUID()')"
+          export SECOND_SUBJECT="$(node -p 'crypto.randomUUID()')"
+          psql -X -d ledgerlens_portfolio_ci -v demo_subject="$DEMO_SUBJECT" \
+            -v second_subject="$SECOND_SUBJECT" -f infra/aws/portfolio-login.sql
+          password="$(node -p 'crypto.randomUUID()')"
+          psql -X -d ledgerlens_portfolio_ci -c "ALTER ROLE ledgerlens_portfolio PASSWORD '$password'"
+          unset PGUSER PGPASSWORD
+          DATABASE_URL="postgres://ledgerlens_portfolio:$password@127.0.0.1:5432/ledgerlens_portfolio_ci" \
+            node scripts/smoke/local-portfolio.mjs
 
       - name: Retain verified PostgreSQL check summaries
         uses: actions/upload-artifact@v4

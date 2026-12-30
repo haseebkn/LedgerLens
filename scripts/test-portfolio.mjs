@@ -16,8 +16,10 @@ await withDisposablePostgres(out, async ({ env, run, pg, port, pass, book }) => 
   run(process.execPath, ["agent/dist/db/seed.js", book]);
   env.PGPASSWORD = pass;
   env.DEMO_SUBJECT = randomUUID();
+  env.SECOND_SUBJECT = randomUUID();
   run(pg("psql"), ["-X", "-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", "postgres",
-    "-v", "demo_subject=" + env.DEMO_SUBJECT, "-f", "infra/aws/portfolio-login.sql"]);
+    "-v", "demo_subject=" + env.DEMO_SUBJECT, "-v", "second_subject=" + env.SECOND_SUBJECT,
+    "-f", "infra/aws/portfolio-login.sql"]);
   delete env.PGPASSWORD;
   const database = new URL(env.DATABASE_URL);
   const admin = new Pool({ connectionString: database.href });

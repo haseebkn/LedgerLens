@@ -24,4 +24,17 @@ GRANT ledgerlens_app TO ledgerlens_portfolio;
 GRANT ledgerlens_ro TO ledgerlens_portfolio WITH INHERIT FALSE, SET TRUE;
 UPDATE public.advisors SET auth_subject = (:'demo_subject')::uuid::text
 WHERE advisor_id = 'adv_sarah' AND firm_id = 'firm_atlantic_wealth';
+-- Optional separate operator identity for the isolation smoke test. Never
+-- publish this token or provide it via the shared demo sign-in endpoint.
+\if :{?second_subject}
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM public.advisors WHERE advisor_id = 'adv_marcus'
+                 AND firm_id = 'firm_atlantic_wealth' AND auth_subject = 'advisor-marcus') THEN
+    RAISE EXCEPTION 'Missing second synthetic subject';
+  END IF;
+END $$;
+UPDATE public.advisors SET auth_subject = (:'second_subject')::uuid::text
+WHERE advisor_id = 'adv_marcus' AND firm_id = 'firm_atlantic_wealth' AND auth_subject = 'advisor-marcus';
+\endif
 COMMIT;

@@ -41,17 +41,13 @@ The deploy job requires `DEPLOY_ENABLED=true` and an explicit `DEPLOY_PROFILE`. 
 
 ## Verify and roll back
 
-1. Before publishing, retain the complete previous `web/dist` and its commit SHA outside the live web bucket. The workflow stores SHA-tagged Lambda ZIPs. Its frontend upload uses `sync --delete` and has no automatic restore.
-2. Run the release smoke test against the actual HTTPS URL. For an advisor deployment set `SMOKE_QUESTION` to a seeded advisor lookup. The current workflow defaults to a personal-finance spending question, so configure the advisor question in its smoke step before enabling that deployment. The smoke test exercises readiness, authentication, one live model turn and a citation. Account for that turn in the operator's budget.
+1. Confirm green CI for the reviewed commit and apply the reviewed deployment-role changes before using the [workflow](../.github/workflows/deploy.yml). The [preflight](../scripts/release/preflight.mjs) checks the target Lambda configuration before writes. For portfolio deployments it also checks the account, budget, alarms, CloudFront distribution and concurrency. Run `node scripts/release/deploy.mjs check` with the release inputs exported to perform just these reads.
+2. Each release ID consists of the commit SHA, GitHub run ID and attempt, separated by hyphens. Static assets go under `releases/<release-id>/` in the web bucket. The [release script](../scripts/release/deploy.mjs) saves the previous entry page and Lambda version in the private artifacts bucket before switching either. It uses the recorded Lambda revision and S3 ETag to detect conflicting changes, waits for CloudFront invalidation, then compares the live entry page and assets with the build.
+3. The smoke test verifies readiness, sign-in and a streamed answer with a citation. Portfolio mode runs a predefined query with zero model iterations. A private personal deployment makes a billable model request. Include this in the operator's model budget.
+4. On failure the workflow attempts to restore the previous Lambda alias and entry page and invalidate CloudFront again. The first release restores the bootstrap alias and removes only the failed entry page. Check both the rollback log and the live site. A failed release still fails the workflow after successful recovery.
 
-   ```sh
-   BASE_URL="$APP_URL" SMOKE_QUESTION="Which clients hold MSFT?" node scripts/smoke/smoke.mjs
-   ```
+### Recovery after runner loss
 
-3. On a failed deployment, check whether the workflow restored the Lambda `live` alias to its recorded previous version. To restore the frontend, point `PREVIOUS_DIST` to the retained previous build, upload its hashed assets first, then replace its entry page and invalidate CloudFront. Keep other hashed assets during recovery so cached pages continue loading. Repeat the deployed smoke test and check a cited source in the browser.
+If the runner stopped after activation, inspect the private `releases/<release-id>/rollback.json` snapshot and confirm that no newer deployment is in progress. Restore from the same repository revision with the matching AWS identity, region and original deployment inputs. Export `COMMIT_SHA` and `RELEASE_ID` for the failed deployment and set `RUNNER_TEMP` to an empty private working directory. Run `node scripts/release/deploy.mjs recover`. This command changes the live deployment. It checks the snapshot's target, restores the recorded release pair and verifies the result. It refuses to overwrite an unrelated Lambda version or page. Investigate any partial recovery before retrying.
 
-   ```sh
-   aws s3 sync "$PREVIOUS_DIST/" "s3://$WEB_BUCKET/" --exclude index.html --cache-control "public,max-age=31536000,immutable"
-   aws s3 cp "$PREVIOUS_DIST/index.html" "s3://$WEB_BUCKET/index.html" --cache-control no-cache
-   aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths / /index.html
-   ```
+Keep previous release assets and Lambda versions available while an old browser cache or retained snapshot may still refer to them. Private snapshots and Lambda ZIPs expire after 30 days. Public asset prefixes are retained. Portfolio releases pause for a storage review before the web bucket would exceed 64 MiB. If a snapshot is unavailable, recover the recorded good build from the original commit and confirm the correct asset prefix before restoring the entry page.
