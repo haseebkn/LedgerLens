@@ -60,6 +60,20 @@ test("approve one exact schedule once and reject budget, data, scope and byte ch
   assert.equal(request.mock.callCount(),1);
 });
 
+test("binds the per-conversation limit to the approved run", async t => {
+  const request = mockAccess(t, async () => Response.json({input_tokens:8}));
+  const root = mkdtempSync(join(tmpdir(),"ledgerlens-p8-case-limit-"));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const lock = freeze("pilot","2",fixture,randomUUID(),"0.067");
+  const sha = digest(serialize(lock));
+  save(join(root,sha+".json"),lock);
+  assert.equal(lock.thresholds.maxCaseUsd,0.067);
+  await assert.rejects(claimApproval(root,sha,"pilot","2",fixture), /changed/);
+  await assert.rejects(claimApproval(root,sha,"pilot","2",fixture,"0.068"), /changed/);
+  assert.equal(request.mock.callCount(),0);
+  assert.deepEqual(await claimApproval(root,sha,"pilot","2",fixture,"0.067"),lock);
+});
+
 test("an empty balance leaves a verified plan unstarted until the free check succeeds", async t => {
   const root = mkdtempSync(join(tmpdir(),"ledgerlens-p8-test-"));
   t.after(() => rmSync(root,{recursive:true,force:true}));

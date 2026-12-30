@@ -42,15 +42,18 @@ export function historicalMarketTotals(result: Record<string, unknown>) {
   for (const row of rows) {
     const date = row.as_of_date ?? result.as_of_date;
     if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date ||
         (result.as_of_date && result.as_of_date !== date) ||
         (row.symbol !== undefined && row.symbol !== result.symbol) ||
         (row.household_id !== undefined && row.household_id !== result.population_household_id) ||
-        typeof row.account_id !== "string" || !row.account_id ||
+        typeof row.account_id !== "string" || !/^acct_[\w-]+$/.test(row.account_id) ||
         !/^-?\d+(?:\.\d{1,2})?$/.test(String(row.market_value))) return none;
     const bucket = dates.get(date) ?? {accounts:new Set<string>(), cents:0};
     if (bucket.accounts.has(row.account_id)) return none;
     bucket.accounts.add(row.account_id);
-    bucket.cents += Math.round(Number(row.market_value) * 100);
+    const cents = Math.round(Number(row.market_value) * 100);
+    if (!Number.isSafeInteger(cents)) return none;
+    bucket.cents += cents;
     if (!Number.isSafeInteger(bucket.cents)) return none;
     dates.set(date, bucket);
   }

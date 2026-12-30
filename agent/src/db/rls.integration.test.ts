@@ -1527,6 +1527,22 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     expect(await getAdvisorRowById(pool, MARCUS, positionId)).toBeNull();
   });
 
+  it("renders a cited change from two real snapshots and denies the same lookup across advisors", async () => {
+    const sql = "SELECT as_of_date, account_id, market_value FROM v_position_history " +
+      "WHERE household_id = 'hh_priya_nair' AND symbol = 'MSFT' AND as_of_date IN ('2026-10-31', '2026-11-30')";
+    function render(record: Awaited<ReturnType<typeof queryAdvisorWarehouse>>) {
+      const current = new TurnReviewTables();
+      current.observe("query_warehouse", JSON.stringify(record), {sql});
+      return current.expand("Portfolio fact market_value_change for hh_priya_nair ["+record.result_id+"]");
+    }
+    const sarah = await queryAdvisorWarehouse(pool, SARAH, sql);
+    const claims = verifyFinancialClaims(render(sarah), extractEvidence(JSON.stringify(sarah)));
+    expect(claims.map(c => [c.value, c.status])).toEqual([[104077.38,"verified"],[110625,"verified"],[6547.62,"verified"]]);
+    const marcus = await queryAdvisorWarehouse(pool, MARCUS, sql);
+    expect(marcus.rows).toEqual([]);
+    expect(render(marcus)).not.toContain("$");
+  });
+
   it("separates current holdings from month-end snapshots and respects the advisor on both", async () => {
     const current = await findClients(pool, SARAH, { name: "Priya", holding: "MSFT" });
     expect(current.clients[0]).toMatchObject({ household_id: "hh_priya_nair", holding_shares: 250 });

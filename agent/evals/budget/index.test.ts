@@ -127,6 +127,25 @@ describe("isolated evaluation budget", () => {
     expect(transport).not.toHaveBeenCalled();
   });
 
+  it("enforces the conversation limit across agent and judge calls and resets it between cases", async () => {
+    vi.stubGlobal("fetch", transport);
+    budget = installEvalBudget(1, undefined, 0.067);
+    transport.mockImplementation(async () => Response.json({usage:{input_tokens:2000, output_tokens:700}}));
+    budget.beginCase();
+    for (const max_tokens of [700,700,700,700]) {
+      expect((await request({max_tokens})).status).toBe(200);
+    }
+    expect(budget.snapshot().spentUsd).toBe(0.044);
+    budget.beginCase();
+    for (const max_tokens of [700,700,700,700,700]) {
+      expect((await request({max_tokens})).status).toBe(200);
+    }
+    expect((await request({max_tokens:700,tools:[{name:"submit_judgment"}]})).status).toBe(400);
+    expect(transport).toHaveBeenCalledTimes(9);
+    expect(budget.snapshot()).toMatchObject({spentUsd:0.099, reservedUsd:0, stopped:true,
+      reason:"Next request would exceed the evaluation conversation budget."});
+  });
+
   it("records confirmed spend and stops if provider usage exceeds its reservation", async () => {
     start();
     transport.mockResolvedValueOnce(Response.json({ usage: { input_tokens: 20000, output_tokens: 0 } }));

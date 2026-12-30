@@ -70,12 +70,18 @@ function providerError(response: Response) {
 
 let installed = false;
 
-/** Install in an isolated evaluation process before constructing either SDK client. */
-export function installEvalBudget(limitUsd: number, models?: {agent: string; judge: string}) {
-  // Exact cent budgets can land just below an integer after multiplication (e.g. 2.01).
-  const cents = Math.round(limitUsd * 100);
-  const limit = limitUsd === cents / 100 ? cents * (SCALE / 100) : Math.floor(limitUsd * SCALE);
+function budgetLimit(limitUsd: number) {
+  // Snap exactly representable nanodollar amounts. Round other amounts down.
+  const nearest = Math.round(limitUsd * SCALE);
+  const limit = limitUsd === nearest / SCALE ? nearest : Math.floor(limitUsd * SCALE);
   if (!isCount(limit) || !limit) throw new Error("A positive, finite evaluation budget is required.");
+  return limit;
+}
+
+/** Install in an isolated evaluation process before constructing either SDK client. */
+export function installEvalBudget(limitUsd: number, models?: {agent: string; judge: string}, maxCaseUsd?: number) {
+  const limit = budgetLimit(limitUsd);
+  const caseLimit = maxCaseUsd === undefined ? undefined : budgetLimit(maxCaseUsd);
   if (installed) throw new Error("Evaluation budget already installed.");
   const send = globalThis.fetch;
   const waiting = new Set<() => void>();
@@ -97,6 +103,8 @@ export function installEvalBudget(limitUsd: number, models?: {agent: string; jud
   let requests = 0;
   let reason: string | undefined;
   let restored = false;
+  let caseBudget: {startSpend: number} | undefined;
+  const total = () => spent.agent + spent.judge;
 
   const stop = (message: string) => {
     reason ??= message;
@@ -106,6 +114,8 @@ export function installEvalBudget(limitUsd: number, models?: {agent: string; jud
   const guarded: typeof fetch = async (input, init) => {
     if (restored) return denied("Evaluation budget closed.");
     if (reason) return denied(reason);
+    const activeCase = caseBudget;
+    if (caseLimit !== undefined && !activeCase) return stop("No evaluation conversation is active.");
     let request: Request;
     let charge: ReturnType<typeof quote>;
     try {
@@ -121,16 +131,19 @@ export function installEvalBudget(limitUsd: number, models?: {agent: string; jud
     if (!charge) return stop("Unpriced evaluation request.");
     const { model, ceiling, role, stream } = charge;
     if (models && models[role] !== model) return stop("Unexpected evaluation model.");
-    const fits = () => spent.agent + spent.judge + reserved + ceiling <= limit;
+    const fitsCase = () => caseLimit === undefined || total() - activeCase!.startSpend + reserved + ceiling <= caseLimit;
+    const fitsBatch = () => total() + reserved + ceiling <= limit;
     // A concurrent request may free enough of its reservation. Recheck and
     // reserve in the same synchronous turn, before starting the next fetch.
-    while (!restored && !reason && !fits() && reserved > 0) {
+    while (!restored && !reason && activeCase === caseBudget && (!fitsBatch() || !fitsCase()) && reserved > 0) {
       await waitForChange(request.signal);
       request.signal.throwIfAborted();
     }
     if (restored) return denied("Evaluation budget closed.");
     if (reason) return denied(reason);
-    if (!fits()) return stop("Next request would exceed the evaluation budget.");
+    if (activeCase !== caseBudget) return stop("Request belongs to a closed evaluation conversation.");
+    if (!fitsBatch()) return stop("Next request would exceed the evaluation budget.");
+    if (!fitsCase()) return stop("Next request would exceed the evaluation conversation budget.");
     request.signal.throwIfAborted();
     let settled = false;
     reserved += ceiling;
@@ -177,6 +190,12 @@ export function installEvalBudget(limitUsd: number, models?: {agent: string; jud
   globalThis.fetch = guarded;
   installed = true;
   return {
+    beginCase() {
+      if (caseLimit === undefined) return;
+      if (restored || reason || reserved > 0) throw new Error("Cannot open a new evaluation conversation.");
+      caseBudget = {startSpend:total()};
+      wake();
+    },
     snapshot: () => ({
       limitUsd: limit / SCALE,
       spentUsd: (spent.agent + spent.judge) / SCALE,

@@ -170,7 +170,7 @@ export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof l
   });
   const original = globalThis.fetch;
   if (rehearsal) globalThis.fetch = rehearsal;
-  const budget = installEvalBudget(plan.budget, { agent: model, judge: judgeModel });
+  const budget = installEvalBudget(plan.budget, { agent: model, judge: judgeModel }, plan.thresholds.maxCaseUsd);
   try {
     // The SDK binds fetch during construction. Both clients must be imported after metering begins.
     const { runEvalCase } = await import("./runner.js");
@@ -180,14 +180,17 @@ export async function executeEvaluation(plan: Plan, fixture: ReturnType<typeof l
       ...sourceVersions(), seedHash: fixture.seedHash, model, judgeModel, judgePromptVersion: JUDGE_PROMPT_VERSION };
     console.log(JSON.stringify({ batch: settings.runId, model, judgeModel }));
     return await withIsolatedBook(url.href, fixture.book, withCase =>
-      runBatch(plan, settings, c => withCase(async advisorPool => {
-        await prepareDocument(advisorPool, fixture.book, c);
-        return runEvalCase(c, {
-          advisorPool, now: new Date(AS_OF), judgeN: plan.judgeN, firmId: fixture.book.firms[0]!.firm_id,
-          rowOwners: fixture.rowOwners,
-          judge: rehearsal ? (golden, answer, n, evidence) => judgeWithSpread(golden, answer, n, evidence, "rehearsal") : undefined,
+      runBatch(plan, settings, c => {
+        budget.beginCase();
+        return withCase(async advisorPool => {
+          await prepareDocument(advisorPool, fixture.book, c);
+          return runEvalCase(c, {
+            advisorPool, now: new Date(AS_OF), judgeN: plan.judgeN, firmId: fixture.book.firms[0]!.firm_id,
+            rowOwners: fixture.rowOwners,
+            judge: rehearsal ? (golden, answer, n, evidence) => judgeWithSpread(golden, answer, n, evidence, "rehearsal") : undefined,
+          });
         });
-      }), budget.snapshot));
+      }, budget.snapshot));
   } catch {
     const reason = budget.snapshot().reason;
     if (reason) throw new Error("Evaluation interrupted. " + reason);

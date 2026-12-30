@@ -15,6 +15,14 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 47
+
+The advisor can render a monthly net flow, gross external cash movement, or the change between two dated snapshots from verified tool results. Historical totals require complete rows with unique accounts for the same household and symbol. A cited current review date can be corrected in ISO or written month-day-year form.
+
+Offline replay of the 285 saved development conversations left financial flags in 34 conversations, down from 35 under scorer 46 and 62 in the original study. No previously verified figures were newly flagged. Replay preserves the archived answers and judge decisions. The new query and rendering paths were tested offline against synthetic fixtures.
+
+The budget meter can enforce an approved conversation limit across agent calls, judge calls and retries. Add \`--max-case-usd\` with the same value when planning and executing a Phase 8 batch. The meter stops when a conservative reservation would exceed that limit. It can stop before settled costs reach the limit. The original Phase 8 result and thresholds are preserved.
+
 ## Scorer 46
 
 This version has **offline checks only**. The [Phase 8 results](phase8-results.md), independent grades, judge prompt and release thresholds are unchanged.

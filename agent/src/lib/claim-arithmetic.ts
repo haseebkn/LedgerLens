@@ -269,25 +269,51 @@ export function calculateClaim(
   }
 
   const difference = /\b(?:ahead by|behind by|higher by|lower by|higher than|lower than|more than|less than|gap|difference)\b/i.test(text);
+  const contributionsGap = /^\s*(?:the )?difference between (?:gross )?contributions and (?:signed )?net (?:cash )?flows? (?:is|was|of)\s+/i.exec(sentence);
+  if (amount && contributionsGap && sentence.slice(contributionsGap[0].length).startsWith(claim.figure)) {
+    const contributions = only(eligible.filter(r => r.fact.field === "totals.contributions" && scoped(r.fact)));
+    const net = only(eligible.filter(r => r.fact.field === "totals.net_flows" && scoped(r.fact)));
+    const withdrawals = only(eligible.filter(r => r.fact.field === "totals.withdrawals" && scoped(r.fact)));
+    if (!contributions || !net || !withdrawals ||
+        !contributions.id.startsWith("computed_activity_") || contributions.id !== net.id || contributions.id !== withdrawals.id ||
+        !contributions.fact.period || !contributions.fact.scope.household ||
+        contributions.fact.value < 0 || withdrawals.fact.value > 0 ||
+        money(contributions.fact.value + withdrawals.fact.value) !== net.fact.value) return null;
+    return pair(contributions,net,money(contributions.fact.value - net.fact.value),"totals.contributions_minus_net");
+  }
   if (amount && /^The difference reflects a (?:single )?withdrawal of /i.test(text) &&
       claim.citedIds.length === 1 && claim.citedIds[0]!.startsWith("txn_") &&
       eligible.some(r => r.fact.transactionType === "withdrawal" && scoped(r.fact))) return;
   if (amount && difference && scope.custodian) return null;
 
   const historical = all.filter(r => r.fact.historical && r.fact.field.endsWith(".market_value") && scoped(r.fact));
-  if (historical.length && amount && /\b(?:rose by|fell by|increased by|decreased by|increase of|decrease of|change of|up by|down by)\b/i.test(text)) {
+  if (historical.length && amount && /\b(?:rose by|fell by|increased by|decreased by|increase of|decrease of|change of|up by|down by)\b|\bmarket value change:/i.test(text)) {
     // A follow-up change can use only the two immediately preceding dated
     // observations from the same cited series. The order is chronological.
     const rows = previous.slice(-2).filter(r => historical.some(h => h.fact === r.fact));
     const [a,b] = rows.sort((l,r) => (l.fact.asOf ?? "").localeCompare(r.fact.asOf ?? ""));
     if (!a || !b || !a.fact.asOf || !b.fact.asOf || a.fact.asOf === b.fact.asOf ||
+        a.id !== b.id || a.fact.method !== b.fact.method ||
+        a.fact.populationHousehold !== b.fact.populationHousehold ||
         !a.fact.scope.household || a.fact.scope.account !== b.fact.scope.account ||
         !a.fact.scope.symbol || a.fact.scope.symbol !== b.fact.scope.symbol ||
-        /\b(?:current|today|now)\b|\d{4}-\d{2}-\d{2}/i.test(text)) return null;
+        /\b(?:current|today|now)\b/i.test(text)) return null;
+    // If the change states a window, require two exact dates in order.
+    // Month names alone cannot identify a pair of snapshots across years.
+    const location = sentence.lastIndexOf(claim.figure);
+    if (location < 0) return null;
+    const beforeAmount = sentence.slice(0, location);
+    if (!beforeAmount.includes("$") && /\b(?:from|between|since|through|during)\b|\d{4}-\d{2}-\d{2}/i.test(beforeAmount)) return null;
+    const afterAmount = sentence.slice(location + claim.figure.length).trim();
+    if (/\b(?:from|to|between|since|through|during|in)\b/i.test(afterAmount)) {
+      const window = /^from (\d{4}-\d{2}-\d{2}) to (\d{4}-\d{2}-\d{2})\s*[.!]?$/i.exec(afterAmount);
+      if (window?.[1] !== a.fact.asOf || window[2] !== b.fact.asOf) return null;
+    } else if (/\d{4}-\d{2}-\d{2}/.test(afterAmount)) return null;
     const delta = money(b.fact.value - a.fact.value);
     if ((/\b(?:rose|increase|increased|up)\b/i.test(text) && delta <= 0) ||
         (/\b(?:fell|decrease|decreased|down)\b/i.test(text) && delta >= 0)) return null;
-    return pair(b,a,delta,"history.market_value_difference");
+    const magnitude = /\b(?:fell|decrease|decreased|down)\b/i.test(text) && claim.value >= 0;
+    return pair(b,a,magnitude ? -delta : delta,"history.market_value_difference");
   }
 
   const accounts = eligible.filter(r => r.fact.portfolio && r.fact.scope.account && r.fact.asOf);

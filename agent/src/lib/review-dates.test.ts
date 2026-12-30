@@ -40,6 +40,9 @@ describe("cited review calendar",()=>{
     const table="| Client | Next review | Due | Source |\n|---|---|---|---|\n| Lisa Moon | 2025-06-16 | 2025-06-16 | [hh_moon] |";
     expect(fix(table)).toBe(table.replace("2025-06-16","2026-06-16"));
     expect(fix(fix(line))).toBe(fix(line));
+    const prose="Lisa Moon's next review is scheduled for June 16, 2025 [hh_moon].";
+    expect(fix(prose)).toBe(prose.replace("2025", "2026"));
+    expect(fix(prose.replace("Lisa Moon","Amy Sun"))).toBe(prose.replace("Lisa Moon","Amy Sun"));
   });
 
   it("does not infer a date across a missing, conflicting, partial or stale source",()=>{

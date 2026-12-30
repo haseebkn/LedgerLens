@@ -190,6 +190,12 @@ describe("derived measures", () => {
     test(withdrawal);
     test(withdrawal.replace("$1,000","$4,000"),false);
     test(withdrawal.replace("withdrawal","contribution"),false);
+    const data = {...sept, totals:{...sept.totals,net_flows:3000}};
+    const netGap = "The difference between gross contributions and net flows is $1,000 [computed_activity_sept].";
+    check(data)(netGap);
+    check(data)(netGap.replace("$1,000","$3,000"),false);
+    // A stale stored net must never override the signed contributions and withdrawals.
+    check({...data,totals:{...data.totals,net_flows:2500}})(netGap.replace("$1,000","$1,500"),false);
     const pair = "October 2026 net flows were $7,500 [computed_activity_oct] and September 2026 net flows were $3,000 [computed_activity_sept]. ";
     test(pair + "October was $4,500 higher [computed_activity_oct] [computed_activity_sept]");
     test(pair + "September was $4,500 higher [computed_activity_oct] [computed_activity_sept]", false);
@@ -219,6 +225,13 @@ describe("derived measures", () => {
     const pair = "ABC market value was $150 on 2026-09-30 and $200 on 2026-10-31" + sql;
     test(pair);
     test(pair + ". The value rose by $50" + sql);
+    test(pair + ". The value rose by $50 from 2026-09-30 to 2026-10-31" + sql);
+    test(pair + ". The value rose by $50 from 2026-10-31 to 2026-09-30" + sql, false);
+    test(pair + ". The value rose by $50 from September 2025 to October 2025" + sql, false);
+    test(pair + ". From 2026-08-31 to 2026-09-30 the value rose by $50" + sql, false);
+    const decline = check({...snapshot, rows: snapshot.rows.map((row, i) => ({...row, mv: i ? "150" : "200"}))});
+    decline("ABC market value was $200 on 2026-09-30 and $150 on 2026-10-31" + sql +
+      ". The value fell by $50" + sql);
     test(pair + ". The value fell by $50" + sql, false);
     test(pair.replace("2026-09-30", "2026-10-31"), false);
     test("ABC market value is $150" + sql, false);

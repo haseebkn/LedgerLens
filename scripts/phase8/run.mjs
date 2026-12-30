@@ -26,10 +26,11 @@ async function run() {
   if (!live && !rehearsal && action !== "plan") throw new Error("Use check-access, plan, rehearse or execute.");
   const {values} = parseArgs({args,options:{
     stage: {type:"string", default:"pilot"}, "budget-usd": {type:"string"},
+    "max-case-usd": {type:"string"},
     ...(live ? {live:{type:"boolean"}, "approved-sha256":{type:"string"}} : {}),
   }});
-  const {stage,"budget-usd":usd,"approved-sha256":approval} = values;
-  const plan = schedule(stage,usd,live);
+  const {stage,"budget-usd":usd,"approved-sha256":approval,"max-case-usd":maxCaseUsd} = values;
+  const plan = schedule(stage,usd,live,maxCaseUsd);
   if (live && (!values.live || !approval || !process.env.ANTHROPIC_API_KEY?.trim()))
     throw new Error("Execution requires --live, the approved digest and an evaluation key.");
   if (process.env.ANTHROPIC_BASE_URL || process.env.EMBEDDING_API_URL)
@@ -47,12 +48,13 @@ async function run() {
   console.log(JSON.stringify({action,stage,live,out}));
   await withDisposablePostgres(out,async ({book,env,version}) => {
     const fixture = loadBook(book);
-    const lock = live ? await claimApproval(plans,approval,stage,usd,fixture) : freeze(stage,usd,fixture,attempt);
+    const lock = live ? await claimApproval(plans,approval,stage,usd,fixture,maxCaseUsd) : freeze(stage,usd,fixture,attempt,maxCaseUsd);
     const sha = digest(serialize(lock));
     if (action === "plan") {
       save(join(plans,sha + ".json"),lock);
       console.log(JSON.stringify({sha,stage,cases:lock.ids.length,turns:lock.turns,judgeCalls:lock.judgeCalls,
-        documentCases:lock.documentCases,model:lock.model,budgetUsd:lock.budgetUsd,caseHash:lock.caseHash}));
+        documentCases:lock.documentCases,model:lock.model,budgetUsd:lock.budgetUsd,
+        maxCaseUsd:lock.thresholds.maxCaseUsd,caseHash:lock.caseHash}));
       return;
     }
 

@@ -49,6 +49,49 @@ it("cannot borrow a neighboring asset amount or a gain for a position value",()=
 import { reviewFact,TurnReviewTables } from "./review-tables.js";
 import { createResultId } from "./result-id.js";
 
+it("renders a signed historical change from two complete, same-symbol snapshots",()=>{
+  const record = {
+    result_id:"computed_pgquery_test", population_household_id:"hh_private", household_name:"Alex Shaw",
+    symbol:"XYZ", account_scope:"historical", truncated:false,
+    verified_columns:{as_of_date:"as_of_date", account_id:"account_id", market_value:"market_value"},
+    rows:[
+      {as_of_date:"2026-10-31", account_id:"acct_1", market_value:"17.00"},
+      {as_of_date:"2026-10-31", account_id:"acct_2", market_value:"13.00"},
+      {as_of_date:"2026-09-30", account_id:"acct_1", market_value:"12.00"},
+      {as_of_date:"2026-09-30", account_id:"acct_2", market_value:"25.25"},
+    ],
+  };
+  const command = "Portfolio fact market_value_change for hh_private [computed_pgquery_test]";
+  function check(input: object) {
+    const turn = new TurnReviewTables();
+    turn.observe("query_warehouse", JSON.stringify(input));
+    return turn;
+  }
+  const turn = check(record);
+  expect(turn.expand(command)).toContain("Market value change: -$7.25 from 2026-09-30 to 2026-10-31");
+  for (const change of [{truncated:true}, {partial_result:true}, {account_id:"acct_1"},
+    {rows:[...record.rows,record.rows[0]]}])
+    expect(check({...record,...change}).expand(command)).not.toContain("$");
+  expect(turn.expand(command.replace("hh_private","hh_other"))).not.toContain("$");
+  turn.observe("query_warehouse", "");
+  expect(turn.expand(command)).not.toContain("$");
+});
+
+it("uses the signed withdrawals for gross and net calendar-month facts",()=>{
+  const data = {household_id:"hh_private",period:{start:"2026-10-01",end:"2026-11-01",end_inclusive:false},
+    totals:{contributions:250,withdrawals:-600,net_flows:-350}};
+  function render(field:string, record=data) {
+    const id = createResultId("activity",record);
+    const turn = new TurnReviewTables();
+    turn.observe("get_client_activity",JSON.stringify({...record,result_id:id}));
+    return turn.expand("Portfolio fact "+field+" for hh_private ["+id+"]");
+  }
+  expect(render("gross_movement")).toContain("$850.00");
+  expect(render("net_flows")).toContain("-$350.00");
+  expect(render("net_flows",{...data,totals:{...data.totals,net_flows:350}})).not.toContain("$");
+  expect(render("gross_movement",{...data,period:{...data.period,start:"2026-10-02"}})).not.toContain("$");
+});
+
 it("separates cash allocation from summed account cash and rejects the old ambiguous field",()=>{
   const review={...common,accounts:[{...common.accounts[0],cash_balance:150}]};
   expect(reviewFact(review,"cash.value")).toBe("Portfolio cash is $200.00 [computed_review_4d].");

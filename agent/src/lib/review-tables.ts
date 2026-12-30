@@ -11,6 +11,7 @@ import { citeEducationEstimate, citeReviewEvidence } from "./allocation-citation
 import { citeTaskHolding } from "./task-holding-citations.js";
 import { citeCustodianGap, citeExpectedProceeds, citeProfileFacts, citePurchase, citeReviewProse, citeReviewSchedule, citeVerifiedNoteActivity, citeWithheldNote, dropTaskAttribution, resolveCustodianCorrection } from "./prose-citations.js";
 import { citeRepeatedFigures, documentRows } from "./repeated-figures.js";
+import { historicalMarketTotals } from "./warehouse-evidence.js";
 
 const money = (n:number) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2);
 const asset = ["equity","fixed_income","cash"] as const;
@@ -182,16 +183,25 @@ function accountBreakdown(record:ToolRow, id:string, cash:boolean, difference:Re
   return text;
 }
 
-function contributionFact(input:unknown,id:string) {
-  if (id==="contributions") {
+function activityFact(input:unknown,id:string) {
+  if (id==="contributions" || id==="net_flows" || id==="gross_movement") {
     const activity=z.object({period:z.object({start:z.iso.date(),end:z.iso.date(),end_inclusive:z.literal(false)}),
-      totals:z.object({contributions:z.number().nonnegative()}),result_id:z.string()}).parse(input);
+      totals:z.object({contributions:z.number().nonnegative(),withdrawals:z.number().nonpositive().optional(),
+        net_flows:z.number().optional()}),result_id:z.string()}).parse(input);
     const date=new Date(activity.period.start+"T00:00:00Z");
     const next=new Date(date);
     next.setUTCMonth(next.getUTCMonth()+1);
     if (date.getUTCDate()!==1 || next.toISOString().slice(0,10)!==activity.period.end) throw Error("Require a full month");
     const month=date.toLocaleString("en-US",{month:"long",year:"numeric",timeZone:"UTC"});
-    return checkedFact("Total "+month+" contributions were $"+activity.totals.contributions.toFixed(2),activity.result_id,input);
+    const {contributions,withdrawals,net_flows}=activity.totals;
+    if (id==="contributions")
+      return checkedFact("Total "+month+" contributions were $"+contributions.toFixed(2),activity.result_id,input);
+    if (withdrawals===undefined || net_flows===undefined ||
+        Math.round(contributions*100)+Math.round(withdrawals*100)!==Math.round(net_flows*100))
+      throw Error("Activity totals do not reconcile");
+    const amount=id==="net_flows" ? net_flows : (Math.round(contributions*100)-Math.round(withdrawals*100))/100;
+    const label=id==="net_flows" ? "net flows were " : "gross cash movement was ";
+    return checkedFact("For "+month+", "+label+money(amount),activity.result_id,input);
   }
   const {transactions}=z.object({transactions:z.array(z.unknown())}).parse(input);
   const rows=transactions.filter(r=>(r as {transaction_id?:string})?.transaction_id===id);
@@ -208,6 +218,24 @@ function checkedFact(body:string,id:string,input:unknown) {
   if (claims.length!==1 || claims[0]!.status!=="verified" || claims[0]!.sourceIds[0]!==id)
     throw Error("Fact failed the evidence check");
   return line;
+}
+
+function historicalComparison(record: ToolRow, owner: string, source: string) {
+  const {symbol} = record;
+  const series = historicalMarketTotals(record).sort((a,b) => a.as_of_date.localeCompare(b.as_of_date));
+  if (series.length !== 2 || record.result_id !== source || record.population_household_id !== owner ||
+      typeof symbol !== "string" || !/^[A-Z][A-Z0-9.-]{0,12}$/.test(symbol)) throw Error("Expected two complete snapshots");
+  const [older, newer] = series as [typeof series[number], typeof series[number]];
+  const cite = " [" + source + "].";
+  const totals = series.map(point => symbol + " market value was " + money(point.market_value) +
+    " on " + point.as_of_date + cite);
+  const change = Math.round(newer.market_value * 100) - Math.round(older.market_value * 100);
+  totals.push("Market value change: " + money(change/100) + " from " + older.as_of_date + " to " + newer.as_of_date + cite);
+  const text = totals.join("\n\n");
+  const claims = verifyFinancialClaims(text, extractEvidence(JSON.stringify(record)));
+  if (claims.length !== 3 || claims.some(claim => claim.status !== "verified" ||
+      claim.sourceIds.length !== 1 || claim.sourceIds[0] !== source)) throw Error("Historical comparison failed evidence checks");
+  return text;
 }
 
 // The profile query returns active accounts in cents and hundredths of a
@@ -434,6 +462,7 @@ export class TurnReviewTables {
 
   observe(name:string,content:string,input?:unknown) {
     this.observations++;
+    if (name==="query_warehouse") this.warehouse=undefined;
     // Failed task attempts have no receipt. Only a successful, single task
     // following a verified review can supply a title to corroborate.
     if (name==="create_task" && this.current && !this.task && !content) this.failedTasks++;
@@ -665,7 +694,7 @@ export class TurnReviewTables {
   }
 
   expand(text: string, complete = true, question = "") {
-    const marker = /^Portfolio (tables|fact [\w.-]+) for (hh_[a-zA-Z0-9_-]+) \[(computed_(?:review|activity)_[a-zA-Z0-9_]+)\]$/;
+    const marker = /^Portfolio (tables|fact [\w.-]+) for (hh_[a-zA-Z0-9_-]+) \[(computed_(?:review|activity|pgquery)_[a-zA-Z0-9_]+)\]$/;
     const commandOf=(line:string)=>line.replace(lineStart, "").trimEnd().replace(/\.$/, "").trimEnd();
     const commands=text.split(/[\r\n\u2028\u2029]/).map(commandOf);
     const singleFact=commands.filter(line=>/^Portfolio fact /.test(line)).length===1;
@@ -709,6 +738,12 @@ export class TurnReviewTables {
       const matched = marker.exec(command);
       if (!complete || !matched) return unavailable;
       const [,what,household,id] = matched;
+      if (id!.startsWith("computed_pgquery_")) {
+        if (what!=="fact market_value_change" || !singleFact || !this.warehouse || this.households.size!==1 ||
+            this.ambiguous || this.failedReads) return unavailable;
+        try { return historicalComparison(this.warehouse,household!,id!); }
+        catch { return unavailable; }
+      }
       const activity = id!.startsWith("computed_activity_");
       const current = activity ? this.activity : this.current;
       if (!current || this.households.size !== 1 || current.household !== household || current.id !== id)
@@ -716,8 +751,8 @@ export class TurnReviewTables {
       try {
         if (what === "tables") return rendered && !activity ? line : unavailable;
         const field = what!.slice(5);
-        if (activity) return field === "contributions" || /^txn_\w+$/.test(field)
-          ? contributionFact(current.record,field) : unavailable;
+        if (activity) return /^(?:contributions|net_flows|gross_movement|txn_\w+)$/.test(field)
+          ? activityFact(current.record,field) : unavailable;
         return reviewFact(current.record,singleFact ? requestedBreakdown(field,question) : field);
       } catch { return unavailable; }
     });

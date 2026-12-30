@@ -45,7 +45,7 @@ export function verify(root, { archive = false } = {}) {
       streamed:lock.turns+1,judged:lock.judgeCalls,reviewCalls:1,tablesSeen:1,
     });
   }
-  const plan = schedule(lock.stage, String(lock.budgetUsd), live);
+  const plan = schedule(lock.stage, String(lock.budgetUsd), live, lock.thresholds?.maxCaseUsd);
   assert.deepEqual(lock.ids,plan.cases.map(c => c.id));
   assert.deepEqual(lock.strata,plan.cases.map(advisorStratum));
   assert.equal(lock.documentCases,plan.cases.filter(c => c.document_fixture ||

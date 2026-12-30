@@ -10,6 +10,9 @@ const calendar = z.object({
 });
 type Calendar = z.infer<typeof calendar>;
 type Row = Record<string, unknown>;
+const monthName = "(?:January|February|March|April|May|June|July|August|September|October|November|December)";
+const dateText = "(?:\\d{4}-\\d\\d-\\d\\d|" + monthName + " +\\d{1,2}, +\\d{4})";
+const reviewEvent = new RegExp("\\b(next|last|previous) review(?: date)?\\b[:* ]*(?:(?:is|was) )?(?:(?:scheduled|set) )?(?:(?:on|for) )?\\**(" + dateText + ")(?=\\**(?:[.,;]|\\s*\\[|$))", "i");
 
 // Only the typed household fields establish review dates. A note, task
 // deadline, proposal or account valuation date cannot supply a substitute.
@@ -64,11 +67,16 @@ export function renderReviewDates(text: string, record: ReturnType<typeof readCa
         return actual && /^\s*\d{4}-\d\d-\d\d\s*$/.test(cell) ? cell.replace(/\d{4}-\d\d-\d\d/, actual) : cell;
       }).join("|");
     }
-    const event = /\b(next|last|previous) review(?: date)?\b[:* ]*(?:(?:is|was) )?(?:(?:scheduled|set) )?(?:(?:on|for) )?\**(\d{4}-\d\d-\d\d)(?=\**(?:[.,;]|\s*\[|$))/i.exec(line);
+    const event = reviewEvent.exec(line);
     if (!event) return line;
     const subject = line.slice(0,event.index).replace(subjectPattern(name),"@");
     if (line.includes("@") || !/^\s*(?:[-*] )?\**(?:(?:the|their|@(?:['’]s|:))\** )?$/i.test(subject)) return line;
     const actual = date(event[1]!);
-    return actual ? line.replace(event[0], event[0].replace(event[2]!,actual)) : line;
+    if (!actual) return line;
+    const written = event[2]!;
+    const replacement = /^\d/.test(written) ? actual : new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC", month: "long", day: "numeric", year: "numeric",
+    }).format(new Date(actual + "T00:00:00Z"));
+    return line.replace(event[0], event[0].replace(written, replacement));
   }).join("\n");
 }
