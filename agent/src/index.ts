@@ -163,7 +163,7 @@ export function createApp(options: AppOptions) {
   // Readiness: the warehouse opens and the retrieval service answers. For the
   // deploy smoke test and operators; not the ALB check (see lib/readiness.ts).
   const ready = async (c: Context) => {
-    const readiness = await checkReadiness(options.advisorPool);
+    const readiness = await checkReadiness(options.advisorPool, options.portfolio && options.authMode === "cognito");
     return c.json({ status: readiness.ready ? "ready" : "not_ready", checks: readiness.checks }, readiness.ready ? 200 : 503);
   };
   app.get("/ready", ready);
@@ -511,6 +511,11 @@ export function createApp(options: AppOptions) {
       if (!advisorSession) return c.json({ error: "Advisor account not found" }, 403);
     }
     if (options.portfolio && !advisorSession?.isSynthetic) return c.json({ error: "Synthetic book required" }, 403);
+    // The private isolation test identity has its own book. Deny the fixed
+    // review before reserving quota or streaming any household details.
+    if (options.portfolio && parsed.data.message === portfolioQuestions[1] && advisorSession?.advisorId !== "adv_sarah") {
+      return c.json({ error: "Review unavailable for this advisor" }, 403);
+    }
     if (options.advisorPool && parsed.data.history.length) {
       return c.json({error: "Use a saved conversation for advisor follow-ups."}, 400);
     }

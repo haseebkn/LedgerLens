@@ -74,7 +74,7 @@ run "limited_traffic" {
       aws_lambda_function.agent.environment[0].variables["PORTFOLIO_DEMO"] == "true" &&
       aws_lambda_function.agent.environment[0].variables["HOSTED_ADVISOR"] == "true" &&
       aws_lambda_function.agent.environment[0].variables["TURNS_PER_HOUR"] == "20" &&
-      toset(local.agent_parameters) == toset(["demo-password", "database-url", "db-app-role", "db-ro-role"])
+      toset(local.agent_parameters) == toset(["demo-password", "database-url"])
     )
     error_message = "Guided portfolio requires a bounded Lambda outside the VPC with no model secrets."
   }
@@ -97,7 +97,7 @@ run "private_advisor_keeps_its_settings" {
   assert {
     condition = (
       length(aws_budgets_budget.portfolio) == 0 && length(data.external.account_plan) == 0 &&
-      contains(local.agent_parameters, "anthropic-api-key") &&
+      toset(local.agent_parameters) == toset(["anthropic-api-key", "demo-password", "database-url", "db-app-role", "db-ro-role"]) &&
       aws_lambda_function.agent.environment[0].variables["PORTFOLIO_DEMO"] == "false"
     )
     error_message = "Keep the existing private stack separate from the public demo."

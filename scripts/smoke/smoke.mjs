@@ -4,7 +4,7 @@
 //
 // Checks /api/health and /api/ready, signs in as the demo user when the
 // server requires sign-in (and checks that an unauthenticated chat gets a
-// 401), asks one question, and asserts that answer text streams in before
+// 401), asks both guided questions or one private question, and asserts that answer text streams in before
 // done and that the answer carries a citation. Exits non-zero with the
 // reason otherwise.
 //
@@ -12,8 +12,9 @@
 // less than that long before done, i.e. the answer was buffered.
 const BASE_URL = (process.env.BASE_URL ?? "http://localhost:8080").replace(/\/$/, "");
 const portfolio = process.env.EXPECT_PORTFOLIO === "true";
-const QUESTION = process.env.SMOKE_QUESTION ?? (portfolio ? "Which clients hold MSFT?" :
-  "How much did I spend from June through November, by category?");
+const QUESTION = portfolio ? "Which clients hold MSFT?" :
+  (process.env.SMOKE_QUESTION ?? "How much did I spend from June through November, by category?");
+const REVIEW = "Prepare a portfolio review for Priya Nair.";
 const READY_ATTEMPTS = Number(process.env.READY_ATTEMPTS ?? 30);
 const TIMEOUT_MS = Number(process.env.SMOKE_TIMEOUT_MS ?? 120_000);
 
@@ -49,7 +50,9 @@ async function waitReady() {
 async function authHeaders() {
   const config = await (await fetch(`${BASE_URL}/api/auth/config`)).json();
   if (portfolio && !(config.authRequired && config.advisorMode && config.demoAvailable &&
-      config.portfolioQuestions?.includes(QUESTION))) fail("Expected a protected guided portfolio");
+      config.portfolioQuestions?.includes(QUESTION) && config.portfolioQuestions.includes(REVIEW))) {
+    fail("Expected both questions in a protected guided portfolio");
+  }
   if (process.env.EXPECT_PORTFOLIO === "false" && config.portfolioQuestions) fail("Unexpected guided portfolio");
   if (!config.authRequired) return {};
   const unauthenticated = await fetch(`${BASE_URL}/api/chat`, {
@@ -63,12 +66,12 @@ async function authHeaders() {
   return { Authorization: `Bearer ${(await demo.json()).accessToken}` };
 }
 
-async function ask(headers, second = false) {
+async function ask(headers, message = QUESTION, second = false) {
   const started = Date.now();
   const res = await fetch(`${BASE_URL}/api/chat`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify({ message: QUESTION }),
+    headers: { "Content-Type": "application/json", ...(portfolio && { "Idempotency-Key": crypto.randomUUID() }), ...headers },
+    body: JSON.stringify({ message }),
     redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) fail(`/api/chat returned ${res.status}: ${await res.text()}`);
@@ -108,13 +111,25 @@ async function ask(headers, second = false) {
   let households;
   if (portfolio) {
     const id = citations[0];
-    if (!/^computed_clients_[0-9a-f]{16}$/.test(id) || !text.includes(`[${id}]`)) fail("Missing the client list citation");
+    const review = message === REVIEW;
+    const pattern = review ? /^computed_review_[0-9a-f]{16}$/ : /^computed_clients_[0-9a-f]{16}$/;
+    if (!pattern.test(id) || !text.includes(`[${id}]`)) fail("Missing the expected portfolio citation");
     const response = await fetch(`${BASE_URL}/api/rows/${id}`, { headers, redirect: "error", signal: AbortSignal.timeout(10000) });
     if (!response.ok) fail("Could not open the portfolio source");
-    households = (await response.json()).rows?.map(row => row.household_id);
-    if (!households?.length || !households.every(id => typeof id === "string" && id.startsWith("hh_")) ||
-        households.includes("hh_priya_nair") === second) {
-      fail("The cited results did not match the expected synthetic advisor");
+    const { rows, summary } = await response.json();
+    if (!Array.isArray(rows) || !rows.length) fail("Empty portfolio source");
+    if (review) {
+      const total = summary?.total_aum;
+      if (summary?.household !== "Priya Nair" || !text.includes("Priya Nair") || !Number.isFinite(total) || total <= 0 ||
+          !text.includes(total.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))) {
+        fail("The review did not match the cited household and asset total");
+      }
+    } else {
+      households = rows.map(row => row.household_id);
+      if (!households.every(id => typeof id === "string" && id.startsWith("hh_")) ||
+          households.includes("hh_priya_nair") === second) {
+        fail("The cited results did not match the expected synthetic advisor");
+      }
     }
   }
   const deltas = types.filter((t) => t === "text_delta").length;
@@ -128,17 +143,23 @@ await expectOk("/api/health");
 await waitReady();
 const headers = await authHeaders();
 const timing = await ask(headers);
+const review = portfolio ? await ask(headers, REVIEW) : null;
 if (portfolio && process.env.PORTFOLIO_SECOND_TOKEN) {
   if (new URL(BASE_URL).protocol !== "https:") fail("The second login requires HTTPS");
   const second = { Authorization: "Bearer " + process.env.PORTFOLIO_SECOND_TOKEN };
-  const other = await ask(second, true);
+  const other = await ask(second, QUESTION, true);
   if (other.households.some(id => timing.households.includes(id))) fail("Advisors returned overlapping households");
-  for (const [auth, source] of [[headers, other], [second, timing]]) {
+  const denied = await fetch(`${BASE_URL}/api/chat`, {
+    method: "POST", headers: { ...second, "Content-Type": "application/json" },
+    body: JSON.stringify({ message: REVIEW }), redirect: "error", signal: AbortSignal.timeout(10000),
+  });
+  if (denied.status !== 403) fail(`Other advisor's review returned ${denied.status}, expected 403`);
+  for (const [auth, source] of [[headers, other], [second, timing], [second, review]]) {
     const response = await fetch(`${BASE_URL}/api/rows/${source.citation}`,
       { headers: auth, redirect: "error", signal: AbortSignal.timeout(10000) });
     if (response.status !== 404) fail(`Cross-advisor source returned ${response.status}, expected 404`);
   }
-  console.log("ok   two distinct signed-in advisors, disjoint results and both cross-advisor lookups denied");
+  console.log("ok   two distinct signed-in advisors, disjoint results, private review and all cross-advisor lookups denied");
 }
 if (process.env.EXPECT_STREAMING_GAP_MS) {
   const gap = timing.doneMs - timing.firstTextMs;

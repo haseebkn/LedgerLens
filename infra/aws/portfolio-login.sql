@@ -19,9 +19,21 @@ END $$;
 
 -- Deliberately fail if the login already exists. Do not reuse an owner
 -- account or one of Neon's console-created administrative roles.
-CREATE ROLE ledgerlens_portfolio LOGIN INHERIT;
-GRANT ledgerlens_app TO ledgerlens_portfolio;
-GRANT ledgerlens_ro TO ledgerlens_portfolio WITH INHERIT FALSE, SET TRUE;
+-- No membership in the private app or warehouse roles. Only the two
+-- guided queries read client data. All writes are operational records.
+CREATE ROLE ledgerlens_portfolio LOGIN NOINHERIT;
+GRANT USAGE ON SCHEMA public TO ledgerlens_portfolio;
+GRANT SELECT ON public.firms, public.advisors, public.households, public.accounts,
+  public.positions, public.v_positions, public.transactions, public.tasks TO ledgerlens_portfolio;
+GRANT SELECT (household_id, note_id, meeting_date, injection_detected, title, transcript)
+  ON public.meeting_notes TO ledgerlens_portfolio;
+GRANT SELECT, INSERT, DELETE, UPDATE (snapshot, saved_at)
+  ON public.advisor_computed_results TO ledgerlens_portfolio;
+GRANT SELECT, INSERT ON public.advisor_chat_requests TO ledgerlens_portfolio;
+GRANT INSERT, SELECT (trace_id) ON public.agent_turns TO ledgerlens_portfolio;
+GRANT SELECT, UPDATE (usage_day, tokens) ON public.model_usage_global TO ledgerlens_portfolio;
+GRANT SELECT, INSERT, DELETE, UPDATE (tokens, settled)
+  ON public.advisor_model_usage TO ledgerlens_portfolio;
 UPDATE public.advisors SET auth_subject = (:'demo_subject')::uuid::text
 WHERE advisor_id = 'adv_sarah' AND firm_id = 'firm_atlantic_wealth';
 -- Optional separate operator identity for the isolation smoke test. Never

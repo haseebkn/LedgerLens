@@ -45,7 +45,7 @@ data "aws_caller_identity" "current" {}
 
 data "external" "account_plan" {
   count   = var.portfolio ? 1 : 0
-  program = ["node", "${path.module}/../check-account.mjs"]
+  program = ["node", "${path.module}/../check-account.mjs", "--bootstrap"]
   query   = { account = data.aws_caller_identity.current.account_id }
 }
 

@@ -1,6 +1,6 @@
 # Operator checklist for a hosted deployment
 
-There is no public hosted LedgerLens demo. **For the sub-dollar portfolio, follow the [guided portfolio runbook](portfolio-deployment.md).** It needs neither a Claude key nor a personal-finance warehouse. The following checklist covers the separate private, model-backed configuration, which requires `portfolio = false` in both Terraform roots.
+The [public static demo](https://diet428vkdg66.cloudfront.net/) has its own [hosting guide](../infra/static-site/README.md). For the closed, live-query portfolio, follow the [guided portfolio runbook](portfolio-deployment.md). The following checklist covers the separate private, model-backed configuration, which requires `portfolio = false` in both Terraform roots.
 
 ## Account, identity and data
 

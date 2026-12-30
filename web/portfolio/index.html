@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="Explore a fictional advisor’s portfolio review and MSFT client lookup with cited PostgreSQL results.">
+  <title>LedgerLens · Advisor demo</title>
+  <link rel="icon" href="data:,">
+  <style>%%CSS%%</style>
+</head>
+<body>
+  <header><div class="wrap top">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="35" height="35" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#103b40"/>
+        <path d="M8 23V13h5v10zm8 0V8h5v15z" fill="#74e3c2"/>
+        <path d="m24 11 3 2v11l-3 3H8v-3h16z" fill="white"/>
+      </svg>
+      <span>Ledger<b>Lens</b></span>
+    </div>
+    <span class="tag">Synthetic data</span>
+    <button id="about" class="quiet">How it works <span aria-hidden="true">↗</span></button>
+  </div></header>
+  <main class="wrap">
+    <div class="intro"><span class="eyebrow">Guided questions</span><span id="date"></span></div>
+    <nav aria-label="Guided questions">
+      <button data-view="review">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a9 9 0 1 0 11 11H10Z"/><path d="M14 2v8h8a9 9 0 0 0-8-8Z"/></svg>
+        <span></span>
+      </button>
+      <button data-view="lookup">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 11l2-2 2 2 2-3"/></svg>
+        <span></span>
+      </button>
+    </nav>
+    <noscript>Enable JavaScript to explore the two saved query results.</noscript>
+    <div class="title"><h1 id="heading" aria-live="polite"></h1><button id="cite" class="source"></button></div>
+    <div id="summary"></div>
+    <section class="card details" aria-labelledby="tableTitle">
+      <div class="tableHead"><h2 id="tableTitle"></h2><span id="count" role="status"></span>
+        <input type="search" id="search" autocomplete="off" maxlength="80">
+      </div>
+      <div id="grid" class="scroll" role="region" tabindex="0" aria-labelledby="tableTitle"></div>
+    </section>
+    <footer>Saved PostgreSQL results · Fictional households · No live AI or account connection</footer>
+  </main>
+  <dialog aria-labelledby="dialogTitle">
+    <div class="dialogHead"><h2 id="dialogTitle"></h2><button id="close" aria-label="Close dialog">×</button></div>
+    <div id="evidence"></div>
+  </dialog>
+  <script type="application/json" id="snapshot">%%DATA%%</script>
+  <script>%%JS%%</script>
+</body>
+</html>

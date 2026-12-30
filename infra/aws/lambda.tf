@@ -58,7 +58,8 @@ resource "aws_iam_role_policy_attachment" "agent_lambda_logs" {
 locals {
   agent_parameters = concat(
     var.portfolio ? ["demo-password"] : ["anthropic-api-key", "demo-password"],
-    local.advisor_enabled ? ["database-url", "db-app-role", "db-ro-role"] : []
+    local.advisor_enabled ? ["database-url"] : [],
+    !var.portfolio && var.hosted_advisor ? ["db-app-role", "db-ro-role"] : []
   )
 }
 

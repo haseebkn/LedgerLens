@@ -127,8 +127,7 @@ const SECRET_SPECS: readonly { suffix: string; envKey: string; required: (env: N
   { suffix: "demo-password", envKey: "DEMO_PASSWORD", required: (e) => Boolean(e.DEMO_USERNAME) },
 ];
 
-const ADVISOR_SPECS = [
-  { suffix: "database-url", envKey: "DATABASE_URL" },
+const PRIVATE_ROLE_SPECS = [
   { suffix: "db-app-role", envKey: "DB_APP_ROLE" },
   { suffix: "db-ro-role", envKey: "DB_RO_ROLE" },
 ];
@@ -155,7 +154,8 @@ export async function hydrateEnvFromSsm(options?: {
   // must never select a different database or a more privileged role.
   const needed = [
     ...SECRET_SPECS.filter((spec) => !targetEnv[spec.envKey] && spec.required(targetEnv)),
-    ...(hosted ? ADVISOR_SPECS : []),
+    ...(hosted ? [{ suffix: "database-url", envKey: "DATABASE_URL" }] : []),
+    ...(hosted && targetEnv.PORTFOLIO_DEMO !== "true" ? PRIVATE_ROLE_SPECS : []),
   ];
   if (needed.length === 0) return;
 

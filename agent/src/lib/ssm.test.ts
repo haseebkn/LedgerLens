@@ -12,10 +12,12 @@ describe("SSM Parameter Store client", () => {
   it("never asks SSM for paid credentials in the guided portfolio", async () => {
     const targetEnv: NodeJS.ProcessEnv = { ...hostedEnv(), PORTFOLIO_DEMO: "true" };
     await hydrateEnvFromSsm({ targetEnv, fetchImpl: async (_url, init) => {
-      expect(JSON.parse(String(init?.body)).Names).toEqual(secrets.slice(1).map(s => s.Name));
+      expect(JSON.parse(String(init?.body)).Names).toEqual(["/demo/demo-password", "/demo/database-url"]);
       return Response.json({ Parameters: secrets });
     } });
     expect(targetEnv.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(targetEnv.DB_APP_ROLE).toBeUndefined();
+    expect(targetEnv.DB_RO_ROLE).toBeUndefined();
     expect(targetEnv.DATABASE_URL).toBe("private-database-url");
     await expect(hydrateEnvFromSsm({ targetEnv: { PORTFOLIO_DEMO: "true" } })).rejects.toThrow(/HOSTED_ADVISOR/);
   });

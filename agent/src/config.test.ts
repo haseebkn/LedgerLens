@@ -8,12 +8,15 @@ describe("service configuration", () => {
     const hosted = {
       PORTFOLIO_DEMO: "true", RETRIEVAL_MODE: "local", DEMO_USERNAME: "demo", DEMO_PASSWORD: "example",
       HOSTED_ADVISOR: "true", AUTH_MODE: "cognito", COGNITO_USER_POOL_ID: "us-east-1_Test",
-      COGNITO_CLIENT_ID: "app", DB_APP_ROLE: "ledgerlens_app", DB_RO_ROLE: "ledgerlens_ro",
+      COGNITO_CLIENT_ID: "app",
       ORIGIN_VERIFY_SECRET: "test", DATABASE_URL: "postgres://ledgerlens_portfolio:test@ep-demo.us-east-1.aws.neon.tech/demo?sslmode=verify-full",
     };
     expect(parseEnv(hosted).success).toBe(true);
     for (const patch of [
       { ANTHROPIC_API_KEY: "live" }, { ANTHROPIC_BASE_URL: "https://example.org" },
+      { DB_APP_ROLE: "ledgerlens_app" }, { DB_RO_ROLE: "ledgerlens_ro" },
+      { DATABASE_URL: hosted.DATABASE_URL.replace(":test@", "@") },
+      { DATABASE_URL: hosted.DATABASE_URL + "&options=-crole=ledgerlens_app" },
       { ORIGIN_VERIFY_SECRET: undefined }, { AUTH_MODE: "none" }, { DATABASE_URL: undefined },
       ...["ep-demo-pooler", "ep-demo"].map((host, i) => ({
         DATABASE_URL: hosted.DATABASE_URL.replace("ep-demo", host).replace("ledgerlens_portfolio", i ? "owner" : "ledgerlens_portfolio"),

@@ -1,17 +1,6 @@
 import { z } from "zod";
 import { hasModelPricing } from "./lib/usage.js";
-
-function verifiedDatabaseUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    const modes = url.searchParams.getAll("sslmode");
-    return ["postgres:", "postgresql:"].includes(url.protocol) && !!url.hostname &&
-      !!url.username && url.pathname.length > 1 && modes.length === 1 && modes[0] === "verify-full" &&
-      !["ssl", "host", "connectionString"].some(key => url.searchParams.has(key));
-  } catch {
-    return false;
-  }
-}
+import { verifiedDatabaseUrl, portfolioDatabaseUrl } from "./db/connection-url.js";
 
 /**
  * Fail-fast environment schema. The process refuses to boot rather than
@@ -102,10 +91,7 @@ const EnvSchema = z.object({
       ctx.addIssue({ code: "custom", path: ["PORTFOLIO_DEMO"], message: "Use a synthetic advisor database, local retrieval and no model credentials or endpoint" });
     }
     if (value.HOSTED_ADVISOR) {
-      const url = value.DATABASE_URL && verifiedDatabaseUrl(value.DATABASE_URL) ? new URL(value.DATABASE_URL) : null;
-      if (!url || !url.hostname.endsWith(".neon.tech") || url.hostname.split(".")[0]?.endsWith("-pooler") ||
-          [...url.searchParams.keys()].some(key => key !== "sslmode" && key !== "channel_binding") ||
-          url.username !== "ledgerlens_portfolio" || !value.ORIGIN_VERIFY_SECRET || !value.DEMO_USERNAME) {
+      if (!portfolioDatabaseUrl(value.DATABASE_URL) || !value.ORIGIN_VERIFY_SECRET || !value.DEMO_USERNAME) {
         ctx.addIssue({ code: "custom", path: ["PORTFOLIO_DEMO"], message: "Use a direct Neon runtime login, protected origin and Cognito demo account" });
       }
     } else if (value.HOST !== "127.0.0.1") {
@@ -121,8 +107,10 @@ const EnvSchema = z.object({
     if (!value.DATABASE_URL || !verifiedDatabaseUrl(value.DATABASE_URL)) {
       ctx.addIssue({ code: "custom", path: ["DATABASE_URL"], message: "Expected a Postgres URL with sslmode=verify-full" });
     }
-    // These are the two roles granted privileges by the advisor migrations.
-    if (value.DB_APP_ROLE !== "ledgerlens_app" || value.DB_RO_ROLE !== "ledgerlens_ro") {
+    // The guided login has direct grants and never switches into a private role.
+    if (value.PORTFOLIO_DEMO && (value.DB_APP_ROLE || value.DB_RO_ROLE)) {
+      ctx.addIssue({ code: "custom", path: ["DB_APP_ROLE", "DB_RO_ROLE"], message: "Remove role overrides for the guided login" });
+    } else if (!value.PORTFOLIO_DEMO && (value.DB_APP_ROLE !== "ledgerlens_app" || value.DB_RO_ROLE !== "ledgerlens_ro")) {
       ctx.addIssue({ code: "custom", path: ["DB_APP_ROLE", "DB_RO_ROLE"], message: "Expected the advisor application and read-only roles" });
     }
   }

@@ -4,6 +4,14 @@
 
 LedgerLens helps a wealth advisor find households, prepare a portfolio review across custodians, and turn meeting notes or emails into changes they can review. Answers link to source records and computed tables. CRM edits, follow-up drafts and tasks require an advisor decision recorded in an append-only audit log.
 
+## Try the portfolio
+
+**[Open the interactive LedgerLens demo](https://diet428vkdg66.cloudfront.net/)** · No sign-in required. Explore Priya Nair’s portfolio, find households holding MSFT and open each answer’s source table. Both answers use saved results from synthetic PostgreSQL records.
+
+Run `npm run build:portfolio` with Node.js 22 and open `dist/portfolio/index.html` in a browser. The build uses only Node built-ins. The single HTML file includes both saved answers, the household filter, the allocation chart and the source tables. It works without a network connection, database, API key or AWS account.
+
+The [static demo guide](docs/portfolio-deployment.md#standalone-demo) explains how to verify the saved results against a fresh synthetic database. For live queries and authentication, use the full app below.
+
 ## Run the advisor demo
 
 Set `ANTHROPIC_API_KEY` in your shell, then run the following command with Docker Compose. On systems with Make, `make demo` starts the same stack.
@@ -59,7 +67,9 @@ The archived 34-case **personal-finance** evaluation reported 100% tool-choice a
 
 ## Portfolio deployment
 
-There is no public deployment. The [portfolio configuration](docs/portfolio-deployment.md) uses S3, CloudFront, Lambda, Cognito, SSM, CloudWatch and a separate Neon Free database. It starts closed and checks the AWS account plan to protect a monthly budget below US$1. Two guided questions run actual PostgreSQL queries and open their cited results without a model key. The shared login cannot upload documents, read saved conversations or approve changes.
+The [public static site](https://diet428vkdg66.cloudfront.net/) serves a single HTML file through CloudFront from a private S3 bucket. The [static hosting guide](infra/static-site/README.md) covers cache updates, verification and costs.
+
+The separate [live-query configuration](docs/portfolio-deployment.md#live-aws-profile) remains closed. It uses Lambda, Cognito, SSM, CloudWatch and a Neon database to run both queries on demand. It checks the AWS account plan to protect a monthly budget below US$1. The shared login cannot upload documents, read saved conversations or approve changes.
 
 To rehearse the guided deployment offline, set `PG_BIN` to a PostgreSQL 16 installation with pgvector and run `npm run test:portfolio`. This builds the agent and creates and removes a temporary database. Live identity checks, a rollback rehearsal and a fresh evaluation of the free-form agent remain open. [Operator deployment checklist](docs/deploy-checklist.md) · [AWS configuration](infra/aws/README.md)
 

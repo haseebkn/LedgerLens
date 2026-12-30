@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { CognitoJwtVerifier } from "aws-jwt-verify";
 import { Pool } from "pg";
 import { PostgresUsageLimiter } from "../../agent/dist/db/usage-limiter.js";
+import { checkPortfolioBooks } from "../../agent/dist/db/portfolio-readiness.js";
 
 const database = new URL(process.env.DATABASE_URL);
 assert.equal(database.hostname, "127.0.0.1");
@@ -30,6 +31,7 @@ function issue(sub, client = clientId) {
 }
 const pool = new Pool({ connectionString: database.href, max: 2 });
 try {
+  assert.equal(await checkPortfolioBooks(pool, process.env.DEMO_SUBJECT, process.env.SECOND_SUBJECT), true);
   const { createApp } = await import("../../agent/dist/index.js");
   const app = createApp({
     authMode: "cognito", portfolio: true, advisorPool: pool, originVerifySecret: "test-origin",
@@ -56,6 +58,8 @@ try {
     assert.equal(response.status, status);
   }
   await import("./smoke.mjs");
+  const { snapshot } = await import("./portfolio-snapshot.mjs");
+  await snapshot(pool, process.argv.includes("--write-snapshot"));
 } finally {
   await pool.end();
 }
