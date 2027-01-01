@@ -131,7 +131,7 @@ type Token = Figure & { figure: string; index: number; scale?: number; conflict?
 // to those same sets for callers which accumulate multiple tool results.
 // Keep text adjacent to a quoted figure private to the verifier. A note can
 // describe an expense for someone other than the household's account owner.
-const documentContext = new WeakMap<Fact,{snippet:string; period?:string; received:boolean; dates:string[]}>();
+const documentContext = new WeakMap<Fact,{snippet:string; period?:string; received:boolean; dates:string[]; tuition?:boolean}>();
 // Diagnostic membership for untrusted projections. These values are
 // deliberately absent from sourceFacts and can never support a claim.
 const unprovedCells = new WeakMap<Set<number>, number[]>();
@@ -443,6 +443,7 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
             documentContext.set(fact,{
               snippet:(before + " " + after).toLowerCase(),
               period:amountPeriod(cell,token),
+              tuition:tuitionAmount(cell,token),
               received:statesReceipt(cell,token),
               dates:written ? statedDates(cell,token,written) : [],
             });
@@ -881,9 +882,10 @@ function quotedSearchInput(sentence:string, token:Token, question:string):boolea
   // search term. Never extend this to proceeds reported as a result.
   const before=sentence.slice(0,token.index), after=sentence.slice(token.index+token.figure.length);
   const noMatches = /^I found no matching (?:notes|emails|notes or emails) (?:in your book )?for /i.exec(before);
-  if (noMatches && /^(?:an? [\p{L}' -]{1,60} or )?$/iu.test(before.slice(noMatches[0].length)) &&
-      /^ proceeds[.!]?$/i.test(after) && /\bsearch\b/i.test(question) &&
-      subjectPattern(before.slice(noMatches[0].length)+token.figure+" proceeds").test(question)) return true;
+  const searchSubject = noMatches && before.slice(noMatches[0].length).replace(/\bthe $/i,"");
+  if (searchSubject != null && /^(?:an? [\p{L}' -]{1,60} or )?$/iu.test(searchSubject) &&
+      /^ proceeds(?: mentioned)?[.!]?$/i.test(after) && /\bsearch\b/i.test(question) &&
+      subjectPattern(searchSubject+token.figure+" proceeds").test(question)) return true;
   if (/^(?:the |these )?(?:hits|results|notes|emails)(?: returned)?(?: \([^()$%]*\))? (?:are|were) unrelated to (?:an? [\p{L}' -]{1,60} or )?$/iu.test(before) &&
       /^ proceeds(?:[.!]?| [—–-] (?:they['’]re|they are|these are) [^$%]*\bunrelated[.!]?)$/i.test(after) &&
       !/\b(?:posted|paid|credited|confirmed|verified|received|deposited|transferred|wired|sold|found)\b/i.test(after) &&
@@ -1140,6 +1142,19 @@ function allocationSummary(sentence:string, facts:Fact[], client?:string, profil
     return facts.some(f=>f.field==="allocation.drift_pct."+assetKey(asset) &&
       f.method==="difference" && !f.incomplete && Math.sign(f.value)===sign);
   };
+  // The heading describes the comparison, not the first weight. Validate
+  // any stated tilt and risk profile before masking just the heading.
+  const heading = /^Allocation drift (?:vs\.?|versus) target \(% of total AUM\): /i.exec(sentence);
+  const tilt = /\bcurrent allocation (?:sits|is|stands) (?:well )?(below|above) (?:the|their|its) (?:([\w-]+) )?target: /i.exec(sentence);
+  const prefix = heading ?? tilt;
+  if (prefix) {
+    const start = prefix.index + prefix[0].length;
+    const asset = /^(equity|fixed[ -]income|cash) is \d+(?:\.\d+)?% (?:actual )?(?:vs\.?|versus|against) (?:an? )?\d+(?:\.\d+)?% target\b/i.exec(sentence.slice(start));
+    if (asset) {
+      if (tilt && ((tilt[2] && tilt[2].toLowerCase()!==profile) || !supportsTilt(asset[1]!,tilt[1]!))) return;
+      return sentence.slice(0,prefix.index)+" ".repeat(prefix[0].length)+sentence.slice(start);
+    }
+  }
   // A pair of qualitative tilts before a colon can name a different asset
   // than the first numeric gap. Preserve offsets and bind each gap locally.
   const against = /^Against (?:its|their|the) ([\w-]+) target, the portfolio is (?:running )?(light|heavy) on (equity|fixed[ -]income|cash) and (light|heavy) on (equity|fixed[ -]income|cash):\s+(?=(?:equity|fixed[ -]income|cash) is (?:under|over) target by )/i.exec(sentence);
@@ -1603,6 +1618,16 @@ function quotedTaskTitle(sentence:string, token:Token, ids:string[], evidence:Ev
 // treating a sum of account values as two independent observations.
 function activityClauses(sentence:string) {
   if (sentence.includes("=")) return sentence;
+  // Move a repeated month ahead of the account list so the same
+  // reconciled multi-account sum applies as in "May RRSP and TFSA contributions".
+  sentence = sentence.replace(CONFIRMED_CONTRIBUTIONS, (part:string, accounts:string, period:string) =>
+    MONTH.test(period) ? (period+" "+accounts+" contributions of ").padEnd(part.length) : part);
+  // Keep source offsets fixed. A subsequent comparison and a separate
+  // parenthesized trade each start a new measure and account scope.
+  sentence = sentence
+    .replace(/(\[computed_activity_[\w-]+\])\s+[—–-](?= [a-z]+ (?:was|is) \$[\d,.]+ (?:higher|lower|more|less) than\b)/gi,
+      part => part.slice(0,-1)+";")
+    .replace(/(\[(?:computed_activity|txn)_[\w-]+\] )\((?=a separate \$[\d,.]+ [\w.-]+ (?:buy|purchase)\b)/gi,"$1;");
   // The sign convention describes the operands, not the direction of
   // the resulting net amount. Preserve offsets for inline source checks.
   sentence=sentence.replace(/\bnet (?:external )?(?:cash )?flows? (\(contributions plus withdrawals\))/gi,
@@ -1629,6 +1654,9 @@ function flowDetail(sentence:string, token:Token) {
 
 const ACCOUNT_TYPE_WORD = "(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)";
 const ACCOUNT_JOIN = "\\s*(?:,?\\s*\\band\\b|,|\\/|&|\\+)\\s*";
+const CONFIRMED_CONTRIBUTIONS = new RegExp(
+  "\\bcontributing (across (?:(?:her|his|their|the) )?" + ACCOUNT_TYPE_WORD + " and " + ACCOUNT_TYPE_WORD +
+  ") in ([a-z]+(?: (?:19|20)\\d\\d)?), which \\2 activity (?:confirms|shows) totall?ed (?=\\$[\\d,.]+ in contributions\\b)", "gi");
 const ACROSS_ACCOUNTS_AFTER = new RegExp(
   "^\\s*(?:(?:in|for|during)\\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\\s+(?:19|20)\\d{2})?\\s+)?" +
   "(?:(?:combined|total)\\s+)?(?:(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew|deposits?|deposited|depositing)\\s+)?" +
@@ -2126,7 +2154,8 @@ function bareCustodian(sentence: string, token: Token, left: string, right: stri
   const name = scope.custodian.toLowerCase();
   const plain = (text: string) => text.toLowerCase().replace(CITATION_PATTERN, " ").replaceAll(name, " @ ")
     .replaceAll(name.replace(/\s+(?:clearing|custody)$/, ""), " @ ").replace(/['\u2019]s\b/g, " ");
-  const before = plain(left).split(/\$[\d,.]+/).at(-1)!, after = plain(right).split(/[$[;|]|\s[\u2013\u2014-]\s/)[0]!;
+  const before = plain(left).split(/\$[\d,.]+/).at(-1)!.replace(/^\s*while\s+(?=@)/,"");
+  const after = plain(right).split(/[$[;|]|\s[\u2013\u2014-]\s/)[0]!;
   return (before + after).includes("@") &&
     before.split(/[^a-z\d@]+/).every(w => /^(?:|@|is|has|holds?|held|holding|with|at|of|about|approximately|roughly|total|aum|leads|trails|ahead|close|behind|more|than)$/.test(w)) &&
     after.split(/[^a-z\d@]+/).every(w => /^(?:|@|\d+|at|for|across|in|total|aum|active|accounts?)$/.test(w));
@@ -2740,6 +2769,43 @@ function amountPeriod(text:string, token:Token) {
   if (/^(?:day|daily)$/.test(unit)) return "day";
 }
 
+// Require a local cost label. A salary or transfer elsewhere in a tuition
+// discussion cannot establish the annual cost of attendance.
+function tuitionAmount(text:string, token:Token) {
+  if (token.kind!=="amount" || token.conflict || token.value<=0) return false;
+  const before=text.slice(Math.max(0,token.index-120), token.index);
+  const after=text.slice(token.index+token.figure.length,token.index+token.figure.length+100);
+  return /\btuition(?: (?:and|plus|&) (?:residence|housing|room and board))?(?: (?:costs?|estimate|budget))?(?: (?:is|are|will be))?(?: (?:of|at|estimated at|totals?))?(?: (?:about|approximately|roughly))?\s*[:=]?\s*$/i.test(before) ||
+    /^\s*(?:(?:\/\s*|(?:per|a|each) )(?:year|yr)|annually|yearly) (?:for|in|towards?) (?:[\p{L}]+['’]s )?tuition\b/iu.test(after);
+}
+
+/** Compare a plan summary only with annual costs from its cited documents.
+ * Never send source text back as a tool instruction or insert it into a draft. */
+export function checkTuitionSummary(request:string, draft:{client_id:string; body:string; sources:string[]}, evidence:Evidence) {
+  if (!/\btuition\b/i.test(request) || !/\b(?:summari[sz]\w*|summary|recap\w*)\b/i.test(request) ||
+      !/\b(?:plan|funding|costs?|budget)\b/i.test(request) ||
+      /\b(?:without|omit|exclude|skip|no|do not include|don['’]t include)\b[^.!?]{0,40}\b(?:figures?|amounts?|numbers?|costs?|dollars?|details?)\b/i.test(request)) return;
+  const rates = new Set<string>();
+  const client = draft.client_id.toLowerCase();
+  let missingSource = false;
+  for (const [id,source] of evidence) {
+    if (!/^(?:note|email)_/.test(id)) continue;
+    for (const fact of sourceFacts(source)) {
+      const doc = documentContext.get(fact);
+      if (!doc?.tuition || doc.period!=="year") continue;
+      if (draft.sources.includes(id)) rates.add(fact.unit+fact.value);
+      else if (fact.scope.household===client || fact.scope.client?.toLowerCase()===client) missingSource=true;
+    }
+  }
+  if (rates.size>1) throw new Error("No proposal was created. The cited annual tuition amounts disagree. Ask the advisor to clarify.");
+  if (!rates.size && missingSource) throw new Error("No proposal was created. Cite the household note or email supporting the annual tuition amount.");
+  if (!rates.size) return;
+  const stated = [...financialFigures(draft.body)].filter(t=>tuitionAmount(draft.body,t));
+  if (!stated.length || stated.some(t=>amountPeriod(draft.body,t)!=="year" || !rates.has(t.unit+t.value))) {
+    throw new Error("No proposal was created. Check the cited plan and call draft_follow_up again with the tuition amount and its annual frequency together in the email body.");
+  }
+}
+
 // Does this sentence say the amount has already arrived? "Expecting $9", "once
 // the $9 lands" and "the $9 has not posted" do not.
 const NOT_YET = /\b(?:not|never|no|none|nothing|unconfirmed|cannot|(?:is|has|have|had|was|were|do|does|did)n['’]t|yet to|(?:un)?expect\w*|anticipat\w*|await\w*|will|would|should|may|might|could|can|to (?:be|have|receive)|due|once|when|until|after|if|before|whether|pending|plan\w*|upcoming)\b/i;
@@ -3166,7 +3232,10 @@ export function verifyFinancialClaims(answerText: string, evidence: Evidence, us
         if (prior.length === 2 && prior.every(p => local.some(c => c.fact === p.fact))) {
           const other = prior.filter(p => !matchesPeriod(p.fact, left));
           const period = other.length === 1 && other[0]!.fact.period;
-          if (period && compareFlows(claim, left + " net flows", right + " than " + period.month + " " + period.year, prior)) continue;
+          if (period) {
+            const comparison = MONTH.test(right) ? right : right + " than " + period.month + " " + period.year;
+            if (compareFlows(claim, left + " net flows", comparison, prior)) continue;
+          }
         }
         claim.reason = "incomparable_periods";
         continue;

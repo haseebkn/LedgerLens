@@ -101,6 +101,7 @@ export async function* runAgentTurn(params: {
         model: toolModel,
         request: params.userMessage,
         visibleSources: seenRowIds,
+        evidence,
         onProposalCreated: (p) => {
           if (emittedProposalIds.has(p.proposalId)) return;
           emittedProposalIds.add(p.proposalId);

@@ -20,6 +20,21 @@ function check(text:string, data=review) {
 }
 
 describe("allocation comparisons in prose",()=>{
+  it("does not carry a heading's target into an actual, target and drift comparison",()=>{
+    const data={...review,risk_profile:"balanced"};
+    for(const text of [
+      "Allocation drift vs. target (% of total AUM): equity is 41% actual vs. 55% target, a drift of -14 pp",
+      "Ari Park's current allocation sits well below the balanced target: equity is 41% versus a 55% target, a drift of -14 percentage points",
+    ]) {
+      expect(check(text,data).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity"]);
+      if (text.includes("below")) {
+        for(const bad of [text.replace("below","above"),text.replace("balanced","growth"),text.replace("Ari Park","Max Shore")])
+          expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+      }
+      for(const bad of [text.replace("41%","55%"),text.replace("55%","41%"),text.replace("-14","+14"),text.replace("equity","cash")])
+        expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
+    }
+  });
   it("reads every asset in a parenthesized policy list only under the correct risk profile",()=>{
     const profile={...review,risk_profile:"balanced"};
     const line="Against their balanced target (55% equity / 30% fixed income / 15% cash)";
@@ -512,6 +527,11 @@ describe("subjects in profiles and cited documents",()=>{
     const verify=(s:string, data=ev)=>verifyFinancialClaims(s,data,"Review Ari Park's profile.","2026-06-30");
 
     // Positive controls: contributing/withdrawing gerunds, multi-account sums, verified meeting date header
+    const confirmed="She mentioned contributing across her RRSP and TFSA in May, which May activity confirms totaled $900 in contributions [computed_activity_may2].";
+    expect(verify(confirmed)).toMatchObject([{status:"verified",method:"sum",field:"transactions.amount"}]);
+    for(const bad of [confirmed.replace("TFSA","RRSP"),confirmed.replace("TFSA","Taxable"),
+      confirmed.replaceAll("May","April"),confirmed.replace("which May","which June"),confirmed.replace("$900","$600")])
+      expect(verify(bad)[0]?.status,bad).not.toBe("verified");
     for (const good of [
       "Ari mentioned contributing $900 in May [computed_activity_may2].",
       "Ari mentioned contributing $900 across her RRSP and TFSA in May [note_checkin][computed_activity_may2].",

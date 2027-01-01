@@ -18,6 +18,7 @@ import {
 } from "../advisor/proposals.js";
 import { ALLOWED_ADVISOR_VIEWS } from "../advisor/sql-guard-pg.js";
 import { detailsMissingFromTitle } from "../advisor/task-details.js";
+import { checkTuitionSummary, type Evidence } from "../lib/grounding.js";
 import { NO_HOUSEHOLD_MATCH, NO_NOTE_MATCH } from "../lib/citations.js";
 
 export interface AdvisorToolContext {
@@ -28,6 +29,7 @@ export interface AdvisorToolContext {
   /** The advisor's current message. */
   request?: string;
   visibleSources?: ReadonlySet<string>;
+  evidence?: Evidence;
   onProposalCreated?: (proposal: ProposalRecord) => void;
 }
 
@@ -227,7 +229,7 @@ const draftFollowUpTool = advisorTool({
       summary: z.string().trim().min(1).max(300).describe("Short description of the follow-up email."),
       recipient: z.string().trim().email().describe("Client email address."),
       subject: z.string().trim().min(1).max(200).describe("Email subject line."),
-      body: z.string().trim().min(1).max(4000).describe("Email body text."),
+      body: z.string().trim().min(1).max(4000).describe("Complete email body. In a funding plan summary include the documented cost, frequency, start date and next steps unless asked to omit them."),
       sources: z.array(z.string().trim().min(1)).default([]).describe("Supporting concrete household record IDs (e.g. ['hh_...', 'note_...', 'email_...']). Never pass computed_... or prop_... IDs."),
     })
     .strict(),
@@ -235,6 +237,7 @@ const draftFollowUpTool = advisorTool({
     if (args.sources.some(id => !this.visibleSources?.has(id))) {
       throw new Error("Proposal sources must be visible in this conversation.");
     }
+    if (this.evidence && this.request) checkTuitionSummary(this.request, args, this.evidence);
     const proposal = await createProposal(this.pool, this.tenant, {
       clientId: args.client_id,
       kind: "draft_follow_up",

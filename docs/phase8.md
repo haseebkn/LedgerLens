@@ -14,7 +14,9 @@ One independent human reviewer graded all 40 distinct answers on the [blind shee
 
 The study sets separate engineering limits for p95 latency, maximum combined case cost and combined cost per strict success. For each measure, start with the highest value among the three development runs. Add the larger of the observed range or 20% of that highest value. Round up to the next whole second or $0.001. Check each final repetition against the locked limits. A missing measure fails its check. Report the original quality gate separately.
 
-## Scorer 45 and judge prompt 7
+## Scorer history and judge prompt 7
+
+[Scorer 48](financial-reliability.md#scorer-48) has offline regression coverage for the six strict failures in the [scorer 47 baseline](financial-reliability.md#scorer-47). The original study results, gate thresholds and judge prompt are unchanged.
 
 [Scorer 45](financial-reliability.md#scorer-45) checks shared-surname lookups for a pending email draft, the stated duration of the estimate, parenthesized target lists and existing tasks. The judge, case schedule and quality thresholds remain unchanged.
 

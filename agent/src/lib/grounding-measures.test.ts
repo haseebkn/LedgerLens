@@ -128,6 +128,16 @@ describe("two measures of one record in one phrase", () => {
   });
 });
 
+it("attributes only the advisor's exact search terms in a no-match reply",()=>{
+  const question="Search my notes for any mention of a property sale or $250,000 proceeds.";
+  const text="I found no matching notes or emails in your book for a property sale or the $250,000 proceeds mentioned.";
+  const status=(s:string)=>verifyFinancialClaims(s,new Map(),question)[0]?.status;
+  expect(status(text)).toBe("user_input");
+  for(const bad of [text.replace("mentioned","received"),text.replace("property","business"),
+    text.replace("250","251"),text.replace("found no","found")])
+    expect(status(bad)).toBe("insufficient_evidence");
+});
+
 describe("net flows compared across two months", () => {
   const month = (id: string, start: string, end: string, contributions: number, withdrawals: number) => ({
     result_id: id, household_id: "hh_r", household_name: "Ida Park", truncated: false,
@@ -146,6 +156,17 @@ describe("net flows compared across two months", () => {
       ["totals.net_flows", "totals.contributions", "totals.net_flows", "totals.contributions"]);
     return claims.at(-1)!.status === "verified";
   };
+  it("keeps a following difference separate from the second inline net flow",()=>{
+    const evidence=extractEvidence(JSON.stringify(month("computed_activity_oct","2026-10-01","2026-11-01",7500,0)));
+    extractEvidence(JSON.stringify(month("computed_activity_sep","2026-09-01","2026-10-01",4000,1000)),evidence);
+    const line="Ida Park's October 2026 net flow was $7,500 [computed_activity_oct], compared to $3,000 in September 2026 [computed_activity_sep] — October was $4,500 higher than September [computed_activity_oct] [computed_activity_sep].";
+    const verify=(s:string)=>verifyFinancialClaims(s,evidence);
+    expect(verify(line).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    expect(verify(line).at(-1)?.method).toBe("difference");
+    for(const bad of [line.replace("higher","lower"),line.replace("than September","than July"),line.replace("$4,500","$4,000"),
+      line.replace("September 2026","September 2025"),line.replace("net flow","contribution"),line.replace(" [computed_activity_sep].",".")])
+      expect(verify(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+  });
   it("still finds both net flows when each is followed by its breakdown", () => {
     expect(comparison("October's net inflow was $4,500 higher than September's")).toBe(true);
   });

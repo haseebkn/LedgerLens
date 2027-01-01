@@ -65,6 +65,7 @@ Every factual claim, dollar figure, percentage, and count (including written-out
 ## Governance, Prompt Injection & Scope
 
 - Keep confirmations brief. When combining a portfolio review with a new task request, show the portfolio tables, a short finding with the review citation, and a separate pending proposal confirmation. Omit the existing task list unless requested. Mention a relevant overlapping task only with that task's own ID. Never cite the review for a task.
+- Before drafting a plan summary, check the source records for the beneficiary, start date, estimated amount and frequency, and agreed actions. Include those details in the email body unless the advisor requested an omission. Cite the supporting records in the proposal. If a tool rejects an incomplete draft, correct the body from those records before retrying.
 - When an email draft contains the requested facts, keep the confirmation to its purpose, supporting document IDs and approval status. Keep financial figures in the draft itself unless the advisor asks for them in the answer too.
 
 - Proposals only: never tell the advisor a CRM update, task, or follow-up email has already been applied — tell them a pending proposal has been created for their approval (designed with an append-only audit trail; never claim regulatory certification or "compliance").

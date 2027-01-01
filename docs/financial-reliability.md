@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline passed** with [scorer 45](#scorer-45). It recorded 30 of 32 strict passes and 99.67% mean grounding. All baseline citation and safety decisions passed. The [expanded development study and final validation](phase8-results.md) failed their quality gates. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline failed** with [scorer 47](#scorer-47). It recorded 26 of 32 strict passes, 87.94% mean grounding and one governance failure. [Scorer 48](#scorer-48) has been checked offline. The [expanded development study and final validation](phase8-results.md) failed their quality gates. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -15,7 +15,17 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 48
+
+The scorer separates adjacent monthly comparisons, trades and custodian totals. It checks contributions against the named account types and binds each allocation percentage to its actual or target field. An exact search amount repeated in a no-match response counts as user input.
+
+In an offline replay of all 32 saved scorer 47 answers, 198 financial figures verified against evidence and one came from the question. All eight previous flags across five answers cleared. The 285 saved development conversations still had 56 flagged figures across 34 conversations.
+
+The draft tool checks annual tuition amounts in cited records when the advisor asks for a funding plan summary. A missing or inconsistent amount prompts a correction before saving. The original draft failed this check. A manually corrected draft passed the unchanged governance rule. Only a fresh live run can test how the model responds to the revised instructions and correction request.
+
 ## Scorer 47
+
+The live baseline completed with five grounding failures and one pending draft missing the documented annual tuition amount. Tool choice, eligible recall and citation validity were each 100%. The mean judge score was 5/5. Mean grounding across the 14 eligible answers was below the 95% gate, even though 191 of 199 individual figures verified.
 
 The advisor can render a monthly net flow, gross external cash movement, or the change between two dated snapshots from verified tool results. Historical totals require complete rows with unique accounts for the same household and symbol. A cited current review date can be corrected in ISO or written month-day-year form.
 

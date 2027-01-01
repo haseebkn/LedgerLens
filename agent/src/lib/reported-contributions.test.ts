@@ -35,6 +35,11 @@ describe("dated receipts and a quoted contribution", () => {
   });
 
   it("keeps the cash sign and scope of a separate security purchase",()=>{
+    const separate="May included a $250 TFSA contribution [computed_activity_may] (a separate $100 KLM purchase in May was an investment trade, not a withdrawal [computed_activity_may]).";
+    expect(verify(separate).at(-1)).toMatchObject({status:"verified",value:-100,field:"transactions.1.amount"});
+    for(const bad of [separate.replace("KLM","XYZ"),separate.replace("in May","in June"),separate.replace("in May","in the TFSA"),
+      separate.replace("$100","+$100"),separate.replace("$100","$250")])
+      expect(verify(bad).at(-1)?.status,bad).not.toBe("verified");
     const line="May's figure reflects contributions only — there was a separate $100 KLM purchase in the RRSP that is a trade, not a withdrawal [txn_buy].";
     expect(verify(line)).toMatchObject([{value:-100,status:"verified",sourceIds:["txn_buy"]}]);
     for(const bad of [line.replace("KLM","ABC"),line.replace("May","July"),line.replace("RRSP","TFSA"),

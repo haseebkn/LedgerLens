@@ -1764,6 +1764,26 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     } finally { embed.mockRestore(); }
   });
 
+  it("requires the cited annual cost before saving a pending tuition plan draft",async()=>{
+    const traceId=randomUUID();
+    const evidence=new Map<string,Set<number>>();
+    const visibleSources=new Set<string>();
+    const tools=makeAdvisorTools({pool,tenant:SARAH,traceId,model:"fixture",evidence,visibleSources,
+      request:"Draft a follow-up summarizing Maya's tuition funding plan and invite the family to a review."});
+    const client_id="hh_chen_family";
+    const hits=await tools[3].run({query:"Maya tuition",client_id,limit:6});
+    extractEvidence(hits,evidence);
+    for(const id of evidence.keys()) visibleSources.add(id);
+    const args={client_id,sources:["note_chen_tuition","email_chen_tuition"],recipient:"david.chen@example.com",
+      subject:"Maya's education",summary:"Tuition plan",body:"Let's schedule a review of the RESP drawdown."};
+    const stored=async()=>(await pool.query("SELECT status, after_json->>'body' AS body FROM proposals WHERE trace_id=$1",[traceId])).rows;
+    await expect(tools[6].run(args)).rejects.toThrow("annual frequency");
+    expect(await stored()).toEqual([]);
+    const body="Maya's tuition and residence will be $28,000 per year starting September 2027. "+args.body;
+    await tools[6].run({...args,body});
+    expect(await stored()).toEqual([{status:"pending",body}]);
+  });
+
   it("saves a task's details on approval and refuses a title that would lose them", async () => {
     const traceId = randomUUID();
     const created: string[] = [];

@@ -21,6 +21,7 @@ type Wording = (cedar: string, birch: string) => string;
 
 describe("custodian totals", () => {
   const wordings: [string, Wording][] = [
+    ["parallel account totals", (c, b) => `Cedar Clearing has ${c} in active AUM across 14 accounts, while Birch Custody has ${b} across 17 accounts ${cite}.`],
     ["bullets with account counts", (c, b) => `- **Cedar Clearing**: ${c} across 14 active accounts ${cite}\n- **Birch Custody**: ${b} across 17 active accounts ${cite}`],
     ["bullets with a bracketed count", (c, b) => `- **Cedar Clearing:** ${c} (14 active accounts) ${cite}\n- **Birch Custody:** ${b} (17 active accounts) ${cite}`],
     ["one sentence, then a gap", (c, b) => `Cedar Clearing holds more total AUM: **${c}** across 14 active accounts ${cite}, versus Birch Custody's **${b}** across 17 active accounts ${cite} \u2014 a difference of about ${GAP} in Cedar Clearing's favor ${cite}.`],

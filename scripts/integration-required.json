@@ -65,6 +65,7 @@
     "O5 deduplicates direct and keyed retries and preserves intentional new requests",
     "O5 enforces seven days for old records and leaves expired proposals rejectable",
     "O5 rechecks the expiry after draft embedding before any side effect",
+    "requires the cited annual cost before saving a pending tuition plan draft",
     "saves a task's details on approval and refuses a title that would lose them",
     "creates one task and one audit entry when the owner approves the same proposal concurrently and retries",
     "lets approve win while another draft approval waits on embedding",

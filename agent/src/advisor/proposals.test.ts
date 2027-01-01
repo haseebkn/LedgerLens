@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import { CrmUpdateFieldsSchema, CreateTaskFieldsSchema, DraftFollowUpSchema, mapProposalRow } from "./proposals.js";
 import * as queries from "./queries.js";
 import { makeAdvisorTools } from "../tools/advisor-tools.js";
+import { extractEvidence } from "../lib/grounding.js";
 
 describe("Advisor proposals schemas & toolset", () => {
   it("allows only explicit CRM fields and rejects tenancy or empty mutations", () => {
@@ -99,6 +100,36 @@ it("rejects unseen proposal sources before database access",async()=>{
     sources:["note_seen","note_unseen"],
   })).rejects.toThrow("visible in this conversation");
   expect(connect).not.toHaveBeenCalled();
+});
+
+describe("draft_follow_up funding summaries",()=>{
+  const request="Draft an email summarizing the family's tuition funding plan.";
+  const connect=vi.fn(async()=>{throw new Error("database reached");});
+  const evidence=extractEvidence(JSON.stringify([
+    {row_id:"note_cost",household_id:"hh_a",snippet:"Tuition and residence will be $19,500 per year for four years."},
+    {row_id:"email_cost",snippet:"Tuition plus residence is $19,500/year starting next fall."},
+    {row_id:"note_other",snippet:"Tuition is $15,000 a year."},
+  ]));
+  const draft=(prompt=request)=>makeAdvisorTools({pool:{connect} as unknown as Pool,tenant:{firmId:"firm",advisorId:"first"},
+    visibleSources:new Set(evidence.keys()),evidence,traceId:"draft-details",model:"fake",request:prompt})[6];
+  const args={client_id:"hh_a",recipient:"client@example.com",subject:"Tuition plan",summary:"Tuition is $19,500 a year.",
+    sources:["note_cost","email_cost"],body:"Let's review the education funding plan."};
+
+  it("rejects missing or inconsistent details before creating anything",async()=>{
+    connect.mockClear();
+    for(const body of [args.body,"Tuition is $15,000 per year.","Tuition is $19,500 per term.","Salary is $19,500 a year."])
+      await expect(draft().run({...args,body})).rejects.toThrow("annual frequency");
+    await expect(draft().run({...args,sources:["note_cost","note_other"]})).rejects.toThrow("disagree");
+    await expect(draft().run({...args,sources:[]})).rejects.toThrow("Cite the household");
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("allows a corrected body, explicit omissions and unrelated correspondence",async()=>{
+    await expect(draft().run({...args,body:"Tuition and residence will be $19,500 a year."})).rejects.toThrow("database reached");
+    await expect(draft().run({...args,body:"Allow $19,500 per year for tuition and residence."})).rejects.toThrow("database reached");
+    await expect(draft(request+" Omit dollar amounts.").run(args)).rejects.toThrow("database reached");
+    await expect(draft("Invite the family to a tuition review.").run(args)).rejects.toThrow("database reached");
+  });
 });
 
 describe("create_task saves only its title, priority and due date", () => {
