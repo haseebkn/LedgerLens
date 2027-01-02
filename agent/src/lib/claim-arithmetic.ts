@@ -145,7 +145,11 @@ function combinedWeight(claim: FinancialClaim, sentence: string, rows: Operand[]
   const at = sentence.indexOf(claim.figure);
   // In "X at 20% of AUM and Y at 10% of AUM", the first denominator
   // belongs to X. It is never the first ticker in a pair with Y.
-  const prefix = sentence.slice(0, at).split(/%\s+of\s+(?:the\s+)?(?:(?:active|total)\s+)*(?:aum|portfolio)\b\s*(?:,|and)\s*/i).at(-1)!;
+  // A completed contribution clause may name accounts such as RRSP
+  // and TFSA. Only scan the subsequent weight clause for ticker pairs.
+  const afterWeight = /%\s+of\s+(?:the\s+)?(?:(?:active|total)\s+)*(?:aum|portfolio)\b\s*(?:,|and)\s*/i;
+  const afterContribution = /\$[\d,.]+\s+in (?:total )?contributions(?: (?:for )?that month)?\s*,\s*(?:and|while)\s+/i;
+  const prefix = sentence.slice(0,at).split(afterWeight).at(-1)!.split(afterContribution).at(-1)!;
   const group = /\b[A-Z][A-Z0-9.-]{0,8}(?:\s*(?:\+|and|plus|,)\s*[A-Z][A-Z0-9.-]{0,8}\b)+/.exec(prefix);
   if (!group || !rows.some(r => r.fact.scope.symbol)) return;
   const symbols = group[0].split(/\s*(?:and|plus|\+|,)\s*/);

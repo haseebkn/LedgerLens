@@ -1,6 +1,6 @@
 # Financial reliability and advisor evaluation
 
-The latest **live baseline failed** with [scorer 47](#scorer-47). It recorded 26 of 32 strict passes, 87.94% mean grounding and one governance failure. [Scorer 48](#scorer-48) has been checked offline. The [expanded development study and final validation](phase8-results.md) failed their quality gates. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
+The latest **live baseline failed** with [scorer 48](#scorer-48). It recorded 25 of 32 strict passes and 91.06% mean grounding. One draft failed both governance and citation checks. [Scorer 49](#scorer-49) has been checked offline. The [expanded development study and final validation](phase8-results.md) failed their quality gates. The December 4 [results](results.md#advisor-evaluation-comparison) used earlier scorers and a judge without tool records.
 
 ## Offline checks
 
@@ -15,7 +15,17 @@ npm run eval:stats --workspace agent -- summary evals/reports/2026-12-04T18-05-5
 
 To check the book locally, generate a new file using `python scripts/seed/generate_advisor_book.py --with-alpaca-fixture --out <new-path>`. Set `ADVISOR_BOOK_PATH` to the absolute path and add `--check-book` to a planning command. The runner checks the digest of the complete parsed fixture. It rejects changes to the book even if the file still declares itself synthetic.
 
+## Scorer 49
+
+The scorer checks household review dates and custodians separately from current account counts. It distinguishes an account list in a contribution summary from ticker symbols in a later holding weight. It also checks allocation headings, signed differences from target and the distinction between one other task and the full list of open tasks.
+
+Offline replay of the 32 saved scorer 48 answers verified 199 financial figures and attributed one search amount to the question. All 17 grounding flags across six answers cleared. The wider development replay still had 56 flagged figures across 34 of 285 conversations.
+
+The draft check now recognizes a duration between an annual cost and the expense it covers. Each of the three original draft requests was replayed independently against disposable PostgreSQL. Each produced one pending proposal that passed the governance rule, with no changes to the email table. A new live baseline is needed to evaluate the model's final confirmation, citations and judge score.
+
 ## Scorer 48
+
+The live run had six grounding failures. A seventh answer failed when the draft tool rejected three attempts that each gave the correct annual tuition amount. The agent exhausted its turn budget without creating a proposal or citing the source records.
 
 The scorer separates adjacent monthly comparisons, trades and custodian totals. It checks contributions against the named account types and binds each allocation percentage to its actual or target field. An exact search amount repeated in a no-match response counts as user input.
 

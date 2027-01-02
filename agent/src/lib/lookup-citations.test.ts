@@ -14,6 +14,21 @@ function lookup(name:string, record:object) {
 }
 
 describe("counts in prose",()=>{
+  it("checks a listed household's review date and custodians independently of its active account count",()=>{
+    const client={row_id:"hh_a",household_id:"hh_a",name:"Ari & Bo Park",last_review_date:"2026-01-04",
+      account_count:3,custodians:["Bay Clearing","Pine Custody"],as_of_date:"2026-11-30"};
+    const search={result_id:"computed_clients_list",clients:[client],client_count:1,truncated:false};
+    const {check}=lookup("find_clients",search);
+    const line="- Ari & Bo Park — last review 2026-01-04, three active accounts at Bay Clearing and Pine Custody [hh_a]";
+    for(const text of [line,line.replace("at Bay","across Bay")])
+      expect(check(text)).toMatchObject([{status:"verified",field:"clients.0.account_count",sourceIds:["hh_a"]}]);
+    for(const bad of [line.replace("three","two"),line.replace("Ari","Lee"),line.replace("01-04","01-05"),
+      line.replace("Pine Custody","Bay Clearing"),line.replace(" and Pine Custody",""),line.replace("hh_a","hh_b"),
+      line.replace("last review","as of"),line.replace("active","closed")])
+      expect(check(bad)[0]?.status,bad).not.toBe("verified");
+    for(const change of [{truncated:true},{client_count:2},{clients:[{...client,household_id:"hh_b"}]}])
+      expect(lookup("find_clients",{...search,...change}).check(line)[0]?.status).not.toBe("verified");
+  });
   it("keeps adjacent counts and parses complete written numerals without borrowing a suffix",()=>{
     const values=(s:string)=>verifyFinancialClaims(s,new Map()).map(c=>[c.kind,c.value]);
     expect(values("Two clients and six accounts")).toEqual([["count",2],["count",6]]);

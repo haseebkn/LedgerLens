@@ -38,6 +38,18 @@ function turn(overrides:object={}) {
 }
 
 describe("a full portfolio review", () => {
+  it("counts one other task only when both cited open tasks complete the household's list",()=>{
+    const open_tasks=portfolio.open_tasks.map((task,i)=>({...task,title:i?"Check KLM at review":"Update address"}));
+    const {claims}=turn({open_tasks});
+    const line='Ari has one other open task, "Check KLM at review" [task_review], which already flags the KLM review, alongside an address-update task [task_address].';
+    expect(claims(line)).toMatchObject([{status:"verified",sourceIds:["task_review"],value:1}]);
+    for(const bad of [line.replace("one","two"),line.replace("Ari","Lee"),line.replace("Check","Discuss"),
+      line.replace("task_review","task_address"),line.replace("KLM review","ABC review"),line.replace("address-update","phone-update")])
+      expect(claims(bad)[0]?.status,bad).not.toBe("verified");
+    for(const change of [{open_tasks_truncated:true},{open_tasks:[...open_tasks,{row_id:"task_c",task_id:"task_c"}]},
+      {open_tasks:[open_tasks[0],{...open_tasks[1],status:"closed"}]}])
+      expect(turn(change).claims(line)[0]?.status).not.toBe("verified");
+  });
   it("checks a singular open task and its cited due date against the complete list",()=>{
     const tasks=[{row_id:"task_a",task_id:"task_a",status:"open",due_date:"2026-12-07"}];
     const {claims}=turn({open_tasks:tasks});

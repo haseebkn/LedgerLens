@@ -1779,7 +1779,7 @@ describe.skipIf(!CAN_RUN)("Postgres + pgvector + Row-Level Security (integration
     const stored=async()=>(await pool.query("SELECT status, after_json->>'body' AS body FROM proposals WHERE trace_id=$1",[traceId])).rows;
     await expect(tools[6].run(args)).rejects.toThrow("annual frequency");
     expect(await stored()).toEqual([]);
-    const body="Maya's tuition and residence will be $28,000 per year starting September 2027. "+args.body;
+    const body="Maya starts in September 2027. Estimated cost: $28,000 per year for four years, covering tuition and residence. "+args.body;
     await tools[6].run({...args,body});
     expect(await stored()).toEqual([{status:"pending",body}]);
   });

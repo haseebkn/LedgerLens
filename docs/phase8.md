@@ -16,6 +16,8 @@ The study sets separate engineering limits for p95 latency, maximum combined cas
 
 ## Scorer history and judge prompt 7
 
+[Scorer 49](financial-reliability.md#scorer-49) addresses the six grounding failures and the rejected tuition draft from the [scorer 48 baseline](financial-reliability.md#scorer-48). The saved answers and draft requests were replayed offline.
+
 [Scorer 48](financial-reliability.md#scorer-48) has offline regression coverage for the six strict failures in the [scorer 47 baseline](financial-reliability.md#scorer-47). The original study results, gate thresholds and judge prompt are unchanged.
 
 [Scorer 45](financial-reliability.md#scorer-45) checks shared-surname lookups for a pending email draft, the stated duration of the estimate, parenthesized target lists and existing tasks. The judge, case schedule and quality thresholds remain unchanged.

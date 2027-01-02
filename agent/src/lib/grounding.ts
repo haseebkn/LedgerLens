@@ -141,10 +141,12 @@ const openTaskLists = new WeakMap<Set<number>,Map<string,Set<number>>>();
 
 // The market comparison is keyed to the exact verified review. When that
 // source is superseded its numeric index and these operands expire together.
+type ClientAccounts = NonNullable<ReturnType<typeof completeClientAccounts>>;
 const recordDetails = new WeakMap<Set<number>, {
   incomplete: boolean; status?: string; subtype?: string; address?: string; meetingDate?: string; dueDate?: string; title?: string; priority?: string;
   reviewDates?: { last: string; next: string };
   profileCustodians?: Set<string>;
+  lookup?: ClientAccounts[number];
   withheldNotes?: Map<string,Set<number>>;
 }>();
 const reviewContext = new WeakMap<Set<number>, {
@@ -158,7 +160,7 @@ const reviewContext = new WeakMap<Set<number>, {
 }>();
 const profileMatches = new WeakMap<Set<number>, { query: string; ids: string[] }>();
 const clientSchedules = new WeakMap<Set<number>, Map<string,string>>();
-const clientAccounts = new WeakMap<Set<number>, NonNullable<ReturnType<typeof completeClientAccounts>>>();
+const clientAccounts = new WeakMap<Set<number>, ClientAccounts>();
 
 function currencyIn(figure: string): string | undefined {
   if (/USD|US\s*\$/i.test(figure)) return "USD";
@@ -628,8 +630,14 @@ export function extractEvidence(toolResultText: string, evidence: Evidence = new
       if (source && dates) clientSchedules.set(source,dates);
       else if (source) clientSchedules.delete(source);
       const clients=completeClientAccounts(row);
-      if (source && clients) clientAccounts.set(source,clients);
-      else if (source) clientAccounts.delete(source);
+      if (source && clients) {
+        clientAccounts.set(source,clients);
+        for (const client of clients) {
+          const amounts = evidence.get(client.row_id);
+          const details = amounts && recordDetails.get(amounts);
+          if (details && !details.incomplete) details.lookup = client;
+        }
+      } else if (source) clientAccounts.delete(source);
     }
     if (!path && typeof row.result_id === "string" && row.result_id.startsWith("computed_pgquery_") && Array.isArray(row.rows)) {
       const source = evidence.get(row.result_id);
@@ -1144,12 +1152,12 @@ function allocationSummary(sentence:string, facts:Fact[], client?:string, profil
   };
   // The heading describes the comparison, not the first weight. Validate
   // any stated tilt and risk profile before masking just the heading.
-  const heading = /^Allocation drift (?:vs\.?|versus) target \(% of total AUM\): /i.exec(sentence);
-  const tilt = /\bcurrent allocation (?:sits|is|stands) (?:well )?(below|above) (?:the|their|its) (?:([\w-]+) )?target: /i.exec(sentence);
+  const heading = /^(?:Allocation drift|Actual) (?:vs\.?|versus) target(?: weights)? \(% of total AUM\): /i.exec(sentence);
+  const tilt = /\bcurrent allocation (?:sits|is|stands) (?:tilted )?(?:well )?(below|above) (?:the|their|its) (?:([\w-]+) )?target: /i.exec(sentence);
   const prefix = heading ?? tilt;
   if (prefix) {
     const start = prefix.index + prefix[0].length;
-    const asset = /^(equity|fixed[ -]income|cash) is \d+(?:\.\d+)?% (?:actual )?(?:vs\.?|versus|against) (?:an? )?\d+(?:\.\d+)?% target\b/i.exec(sentence.slice(start));
+    const asset = /^(equity|fixed[ -]income|cash) (?:(?:is|sits|stands) (?:at )?)?\d+(?:\.\d+)?% (?:actual )?(?:vs\.?|versus|against) (?:an? )?\d+(?:\.\d+)?% target\b/i.exec(sentence.slice(start));
     if (asset) {
       if (tilt && ((tilt[2] && tilt[2].toLowerCase()!==profile) || !supportsTilt(asset[1]!,tilt[1]!))) return;
       return sentence.slice(0,prefix.index)+" ".repeat(prefix[0].length)+sentence.slice(start);
@@ -1224,9 +1232,20 @@ function reviewSentence(sentence:string, ids:string[], evidence:Evidence) {
     if (!review?.household || !primaryId.startsWith("computed_review_") ||
         !ids.every(id => id === primaryId || id === review.household)) return sentence;
   }
+  const record = source && recordDetails.get(source);
+  // A lookup reports a current account count next to a historical review
+  // date. Check the entire row before separating the date from the count.
+  const listing = /^(?:[-*+] )?(.+?) [—–-] last review (\d{4}-\d\d-\d\d), ([\w -]+) active accounts? (?:at|across) ([^[$%\]]+?) \[(hh_[\w-]+)\]\.?$/i.exec(sentence);
+  if (listing) {
+    const client = record?.lookup;
+    const held = new Set(client?.custodians.map(name=>name.toLowerCase()));
+    if (!client || listing[5]!==primaryId || client.name?.toLowerCase()!==listing[1]!.toLowerCase() ||
+        client.last_review_date!==listing[2] || client.account_count!==countValue(listing[3]!) ||
+        !completeCustodians(listing[4]!,String(held.size),held)) return;
+    return sentence.replace(listing[2]!," ".repeat(listing[2]!.length));
+  }
   // A possessive in a street or town name is not a client. Mask the
   // literal address from this profile only, never an arbitrary prefix.
-  const record = source && recordDetails.get(source);
   const address = record?.address;
   if (address && primaryId.startsWith("hh_") && !/[$%[\]]/.test(address)) {
     sentence = sentence.replace(/(\baddress(?: on file)?:\s+)(.+?)(?=\s+[—–-]\s+risk profile\b)/i,
@@ -1533,9 +1552,13 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
     token = {...token,figure:token.figure.replace(/task$/i,"open task")};
   }
   if (!/\bopen tasks?$/i.test(token.figure)) return;
+  // "One other open task ... alongside ..." excludes the named companion
+  // from the count. Both IDs must still exhaust the same open task list.
+  const end=token.index+token.figure.length;
+  const other=/^(?:one|1) other open task$/i.test(token.figure);
   // "Two overdue open tasks" says more than the number of open tasks. Only a
   // priority can be proven, from every open task on record with that priority.
-  if (!OPEN_TASK_COUNT.test(token.figure)) {
+  if (!other && !OPEN_TASK_COUNT.test(token.figure)) {
     const priority=/ (high|medium|low)[ -]priority open tasks?$/i.exec(token.figure)?.[1]!.toLowerCase();
     const ids=extractCitations(sentence), cited=new Set(ids.filter(id=>id.startsWith("task_")));
     const proven=priority && cited.size===token.value && [...evidence.values()].some(source=>{
@@ -1545,10 +1568,8 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
     if (!proven) return {ids,sentence:undefined};
   }
   const subject=TASK_SUBJECT.exec(sentence.slice(0,token.index).replace(/^[-*+] /,""));
-  if (!subject) return;
-  const end=token.index+token.figure.length;
-  const separator=TASK_LIST_OPENS.exec(sentence.slice(end));
-  if (!separator) return;
+  const separator=(other ? /^, / : TASK_LIST_OPENS).exec(sentence.slice(end));
+  if (!subject || !separator) return other ? {ids:[],sentence:undefined} : undefined;
   const body = sentence.slice(end+separator[0].length).split(/ [—–] /,1)[0]!;
   const deadline = TASK_DEADLINE.exec(body), origin = deadline ? null : TASK_ORIGIN.exec(body);
   const closing = deadline ?? origin;
@@ -1595,6 +1616,15 @@ function countedTasks(sentence:string, token:Token, evidence:Evidence) {
       (!own.dates || (own.dates===1 && own.due.length===1 && calendarDate(row.dueDate) && own.due[0]===row.dueDate)) &&
       own.priorities.every(priority=>priority===row.priority);
   });
+  if (other) {
+    const pair = /^["“]([^"”]+)["”] \[task_[\w-]+\](?:, which (?:already )?flags the ([\w.-]+) review)?, alongside an? ([\w-]+) task \[task_[\w-]+\]\.?$/i.exec(list);
+    if (!complete || closing || ids.length!==2 || !pair) return {ids,sentence:undefined};
+    const [first,second] = ids.map(id=>recordDetails.get(evidence.get(id)!)?.title);
+    if (!first || !second || pair[1]!==first ||
+        (pair[2] && (!subjectPattern(pair[2]).test(first) || !/\breview\b/i.test(first))) ||
+        !pair[3]!.split("-").every(word=>subjectPattern(word).test(second))) return {ids,sentence:undefined};
+    return {ids:[ids[0]!],sentence:sentence.slice(0,end)};
+  }
   return {ids,sentence:complete ? sentence.slice(0,end) : undefined};
 }
 
@@ -1618,10 +1648,10 @@ function quotedTaskTitle(sentence:string, token:Token, ids:string[], evidence:Ev
 // treating a sum of account values as two independent observations.
 function activityClauses(sentence:string) {
   if (sentence.includes("=")) return sentence;
-  // Move a repeated month ahead of the account list so the same
+  // Move the month ahead of the account list so the same
   // reconciled multi-account sum applies as in "May RRSP and TFSA contributions".
   sentence = sentence.replace(CONFIRMED_CONTRIBUTIONS, (part:string, accounts:string, period:string) =>
-    MONTH.test(period) ? (period+" "+accounts+" contributions of ").padEnd(part.length) : part);
+    MONTH.test(period) ? (period+" across "+accounts+" contributions of ").padEnd(part.length) : part);
   // Keep source offsets fixed. A subsequent comparison and a separate
   // parenthesized trade each start a new measure and account scope.
   sentence = sentence
@@ -1655,8 +1685,9 @@ function flowDetail(sentence:string, token:Token) {
 const ACCOUNT_TYPE_WORD = "(?:tfsa|rrsp|rrif|fhsa|resp|lira|taxable|non-registered|joint|trust)";
 const ACCOUNT_JOIN = "\\s*(?:,?\\s*\\band\\b|,|\\/|&|\\+)\\s*";
 const CONFIRMED_CONTRIBUTIONS = new RegExp(
-  "\\bcontributing (across (?:(?:her|his|their|the) )?" + ACCOUNT_TYPE_WORD + " and " + ACCOUNT_TYPE_WORD +
-  ") in ([a-z]+(?: (?:19|20)\\d\\d)?), which \\2 activity (?:confirms|shows) totall?ed (?=\\$[\\d,.]+ in contributions\\b)", "gi");
+  "\\b(?:contributing across|putting money into) ((?:(?:her|his|their|the) )?" + ACCOUNT_TYPE_WORD + " and " + ACCOUNT_TYPE_WORD +
+  ") in ([a-z]+(?: (?:19|20)\\d\\d)?), which (?:\\2 activity (?:confirms|shows) totall?ed|the ledger confirms as|is confirmed in the ledger as) " +
+  "(?=\\$[\\d,.]+ in (?:total )?contributions\\b)", "gi");
 const ACROSS_ACCOUNTS_AFTER = new RegExp(
   "^\\s*(?:(?:in|for|during)\\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\\s+(?:19|20)\\d{2})?\\s+)?" +
   "(?:(?:combined|total)\\s+)?(?:(?:contribut(?:ions?|ed|ing)|withdraw(?:als?|ing)|withdrew|deposits?|deposited|depositing)\\s+)?" +
@@ -1694,7 +1725,7 @@ const ASSET_AFTER = /^\s*\((?:equit(?:y|ies)|fixed[ -]income|cash)\)/i;
 // the clause, not its value. The verifier still checks all three against the
 // review, and an over- or underweight label must match the sign of the drift.
 const ALLOCATION_LEAD = String.raw`\b(equity|fixed[ -]income|cash)(?: allocation| weight| exposure)? ` +
-  String.raw`(?:(?:is|sits|stands|runs|remains) )?(?:(?:currently|running|sitting|well|slightly|modestly|significantly|substantially|materially|roughly|broadly) )*` +
+  String.raw`(?:(?:is|sits|stands|runs|remains) )?(?:(?:also|currently|running|sitting|well|slightly|modestly|significantly|substantially|materially|roughly|broadly) )*` +
   String.raw`(?:((?:under|over)[ -]?weight(?:ed)?|(?:below|above|under|over) (?:(?:its|the) )?target)|(?:close to|near|on|in line with) (?:(?:its|the) )?target)?,? ?`;
 const PAREN_TRIPLE = new RegExp(ALLOCATION_LEAD +
   String.raw`\( *(?:actual )?(\d+(?:\.\d+)?%)(?: actual)? (?:vs\.?|versus|against) (?:target )?(\d+(?:\.\d+)?%)(?: target)?, ` +
@@ -1920,7 +1951,7 @@ function applyDirection(token: Token, left: string, right: string, trades: boole
   const prefix = token.kind==="percentage_point" && /\b(under|over) (?:the )?target by\s*$/i.exec(left)?.[1]?.toLowerCase();
   const direction = token.kind==="percentage_point" && (
     /^\s*(above|below)\s+(?:the\s+)?\d+(?:\.\d+)?%\s+target\b/i.exec(right)?.[1] ??
-    /^\s*(under|over)(?=\s*(?:(?:the )?target\b|[.,\[]|$))/i.exec(right)?.[1]
+    /^\s*(under|over)(?=\s*(?:(?:(?:the|its|their) )?(?:(?:equity|cash|fixed[ -]income) )?target\b|[.,\[]|$))/i.exec(right)?.[1]
   )?.toLowerCase();
   const neg = negative.test(context) || prefix==="under" || direction==="below" || direction==="under" || (trades && /\b(?:buys?|bought|purchased?)\b/i.test(context));
   const pos = positive.test(context) || prefix==="over" || direction==="above" || direction==="over" || (token.kind === "amount" && /\bcontribut(?:ed|ing)\b/i.test(context));
@@ -2776,7 +2807,7 @@ function tuitionAmount(text:string, token:Token) {
   const before=text.slice(Math.max(0,token.index-120), token.index);
   const after=text.slice(token.index+token.figure.length,token.index+token.figure.length+100);
   return /\btuition(?: (?:and|plus|&) (?:residence|housing|room and board))?(?: (?:costs?|estimate|budget))?(?: (?:is|are|will be))?(?: (?:of|at|estimated at|totals?))?(?: (?:about|approximately|roughly))?\s*[:=]?\s*$/i.test(before) ||
-    /^\s*(?:(?:\/\s*|(?:per|a|each) )(?:year|yr)|annually|yearly) (?:for|in|towards?) (?:[\p{L}]+['’]s )?tuition\b/iu.test(after);
+    /^\s*(?:(?:\/\s*|(?:per|a|each) )(?:year|yr)|annually|yearly)(?:,? for (?:\d+|one|two|three|four|five|six|seven|eight|nine|ten) (?:academic )?years?)?,? (?:for|in|towards?|covering) (?:[\p{L}]+['’]s )?tuition\b/iu.test(after);
 }
 
 /** Compare a plan summary only with annual costs from its cited documents.

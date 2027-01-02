@@ -4,6 +4,7 @@ const household = z.object({row_id:z.string().regex(/^hh_[\w-]+$/), household_id
 const schedule = z.array(household.extend({next_review_date:z.iso.date()})).min(1);
 const accounts = z.array(household.extend({
   account_count:z.int().nonnegative(), custodians:z.array(z.string().trim().min(1)),
+  name:z.string().optional(), last_review_date:z.iso.date().nullish(),
 })).min(1);
 
 function completeList<T extends z.infer<typeof household>>(record:Record<string,unknown>, rows:T[]|undefined) {

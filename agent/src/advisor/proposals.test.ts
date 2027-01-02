@@ -130,6 +130,16 @@ describe("draft_follow_up funding summaries",()=>{
     await expect(draft(request+" Omit dollar amounts.").run(args)).rejects.toThrow("database reached");
     await expect(draft("Invite the family to a tuition review.").run(args)).rejects.toThrow("database reached");
   });
+
+  it("binds a duration between an annual cost and its tuition label without confusing the two",async()=>{
+    const line="Estimated cost: $19,500 per year for four years, covering tuition and residence.";
+    for(const body of [line,line.replace("year for four","year, for four"),line.replace("four","3 academic"),
+      line.replace("$19,500","an annual amount of $19,500")])
+      await expect(draft().run({...args,body})).rejects.toThrow("database reached");
+    for(const body of [line.replace("per year","in total"),line.replace("per year","per term"),line.replace("19,500","19,501"),
+      line.replace("covering","excluding"),line.replace("tuition","insurance"),line.replace("per year","")])
+      await expect(draft().run({...args,body})).rejects.toThrow("annual frequency");
+  });
 });
 
 describe("create_task saves only its title, priority and due date", () => {

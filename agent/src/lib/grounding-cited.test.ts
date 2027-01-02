@@ -24,6 +24,8 @@ describe("allocation comparisons in prose",()=>{
     const data={...review,risk_profile:"balanced"};
     for(const text of [
       "Allocation drift vs. target (% of total AUM): equity is 41% actual vs. 55% target, a drift of -14 pp",
+      "Actual vs. target weights (% of total AUM): equity 41% vs. 55% target, drift -14 pp",
+      "Ari Park's current allocation is tilted well below the balanced target: equity sits at 41% versus a 55% target, a drift of -14 percentage points",
       "Ari Park's current allocation sits well below the balanced target: equity is 41% versus a 55% target, a drift of -14 percentage points",
     ]) {
       expect(check(text,data).map(c=>c.field)).toEqual(["allocation.actual.equity_pct","allocation.target.equity_pct","allocation.drift_pct.equity"]);
@@ -34,6 +36,16 @@ describe("allocation comparisons in prose",()=>{
       for(const bad of [text.replace("41%","55%"),text.replace("55%","41%"),text.replace("-14","+14"),text.replace("equity","cash")])
         expect(check(bad,data).some(c=>c.status!=="verified"),bad).toBe(true);
     }
+  });
+  it("checks a supplementary tilt and a signed gap against the named asset",()=>{
+    const cash="Cash is also overweight at 26% versus a 15% target, a drift of +11 percentage points";
+    expect(check(cash).map(c=>c.status)).toEqual(["verified","verified","verified"]);
+    for(const bad of [cash.replace("overweight","underweight"),cash.replace("26%","15%"),cash.replace("+11","-11")])
+      expect(check(bad).some(c=>c.status!=="verified"),bad).toBe(true);
+    const gap="The portfolio is running 14pp under its equity target";
+    expect(check(gap)).toMatchObject([{status:"verified",value:-14,field:"allocation.drift_pct.equity"}]);
+    for(const bad of [gap.replace("under","over"),gap.replace("14pp","+14pp"),gap.replace("equity","cash"),gap.replace("14pp","14%")])
+      expect(check(bad)[0]?.status,bad).not.toBe("verified");
   });
   it("reads every asset in a parenthesized policy list only under the correct risk profile",()=>{
     const profile={...review,risk_profile:"balanced"};
@@ -528,6 +540,19 @@ describe("subjects in profiles and cited documents",()=>{
 
     // Positive controls: contributing/withdrawing gerunds, multi-account sums, verified meeting date header
     const confirmed="She mentioned contributing across her RRSP and TFSA in May, which May activity confirms totaled $900 in contributions [computed_activity_may2].";
+    const deposit="She mentioned putting money into her RRSP and TFSA in May, which the ledger confirms as $900 in total contributions for that month [computed_activity_may2].";
+    const recap="She mentioned contributing across her RRSP and TFSA in May, which is confirmed in the ledger as $900 in contributions that month [computed_activity_may2].";
+    for(const line of [deposit,recap]){
+      expect(verify(line)).toMatchObject([{status:"verified",method:"sum",field:"transactions.amount"}]);
+      for(const bad of [line.replace("TFSA","RRSP"),line.replace("TFSA","Taxable"),line.replace("May","April"),
+        line.replace("$900","$600"),line.replace("computed_activity_may2","note_checkin")])
+        expect(verify(bad)[0]?.status,bad).not.toBe("verified");
+    }
+    extractEvidence(JSON.stringify({...review,holdings:[{symbol:"KLM",market_value:200},{symbol:"XYZ",market_value:300}]}),ev);
+    const weight=recap.slice(0,-1)+", and asked that her KLM weight be checked — KLM currently stands at 20% of total AUM [computed_review_spring].";
+    expect(verify(weight).map(c=>c.status)).toEqual(["verified","verified"]);
+    for(const bad of [weight.replace("20%","30%"),weight.replaceAll("KLM","XYZ"),weight.replace("KLM currently","KLM and XYZ currently")])
+      expect(verify(bad).at(-1)?.status,bad).not.toBe("verified");
     expect(verify(confirmed)).toMatchObject([{status:"verified",method:"sum",field:"transactions.amount"}]);
     for(const bad of [confirmed.replace("TFSA","RRSP"),confirmed.replace("TFSA","Taxable"),
       confirmed.replaceAll("May","April"),confirmed.replace("which May","which June"),confirmed.replace("$900","$600")])
