@@ -6,9 +6,7 @@ I built a financial context agent that combines transaction, brokerage, and cale
 
 The strongest evidence is the iteration record: the agent produced plausible but incomplete answers, the harness sometimes rewarded the wrong behavior, and both needed correction. The project is a locally exercised, single-user portfolio prototype. It does not claim customer adoption or production-scale reliability.
 
-## Why it is relevant to Verlo
-
-The [Software Developer posting](https://jobs.ashbyhq.com/verlo/96a30e37-d08b-4c72-99cd-bae43ffcfb12) emphasizes ownership across React, TypeScript, Node.js and AWS, agent workflows, evaluation, observability, and effective use of coding agents.
+## What to look at
 
 | Area | Inspectable evidence |
 |---|---|
@@ -19,8 +17,6 @@ The [Software Developer posting](https://jobs.ashbyhq.com/verlo/96a30e37-d08b-4c
 | Data correctness | dbt source reconciliation, deleted-vector cleanup, and date-filter regressions described in [the audit](AUDIT.md) |
 | AWS design | [ECS/EFS/ALB Terraform](../infra/aws/README.md), containers, CI validation; a running deployment is not claimed |
 | AI-assisted development | [Engineering notes](../README.md#building-with-coding-agents): generated implementations checked against executable behavior and real failures |
-
-This is an independent project prepared for a job application; it is not a Verlo product or integration.
 
 ## A five-minute walkthrough
 
